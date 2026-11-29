@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-11-29
+
 ### Fixed
 
 - WebSocket close frames no longer get lost when the peer is still writing

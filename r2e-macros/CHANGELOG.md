@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-11-29
+
 ### Breaking
 
 - Codegen contract with `r2e-core` (#1500): a route method with an
