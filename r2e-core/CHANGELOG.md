@@ -39,6 +39,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   logs a warning at boot: it answers every unmatched request of the
   application in its own format, outside the error envelope. The behaviour is
   unchanged and now documented on `register_routes` / `merge_router`.
+- A route method's `#[inject(identity)]` parameter reuses the controller's
+  struct-level identity of the same type instead of extracting it a second
+  time (#1500) — one JWT validation / directory lookup per request instead of
+  two. Backed by the hidden `web::extract::IdentityReuse` probe, called by the
+  `r2e-macros` release that ships with this one.
 
 ### Added
 
