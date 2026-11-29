@@ -15,6 +15,10 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Changed
+
+- Crate README and crate-level rustdoc refreshed in the documentation audit (#171). No code change.
+
 ## [0.13.0] - 2026-11-24
 
 ### Added

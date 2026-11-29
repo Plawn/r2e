@@ -15,6 +15,10 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Changed
+
+- Crate README refreshed in the documentation audit (#171). No code change.
+
 ## [0.7.1] - 2026-11-22
 
 ### Added

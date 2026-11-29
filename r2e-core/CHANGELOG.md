@@ -45,6 +45,10 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   two. Backed by the hidden `web::extract::IdentityReuse` probe, called by the
   `r2e-macros` release that ships with this one.
 
+### Changed
+
+- Crate README and crate-level rustdoc refreshed in the documentation audit (#171). No code change.
+
 ### Added
 
 - `WsStream::close_with(code, reason)`: close with an application close code,

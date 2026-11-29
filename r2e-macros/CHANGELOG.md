@@ -22,6 +22,10 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   `r2e_core::web::extract::IdentityReuse`. The macro syntax is unchanged; this
   release needs the `r2e-core` release that ships with it.
 
+### Changed
+
+- Crate README and crate-level rustdoc refreshed in the documentation audit (#171). No code change.
+
 ### Fixed
 
 - An `#[inject(identity)]` parameter on a controller that also has a
