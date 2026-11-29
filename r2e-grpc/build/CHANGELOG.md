@@ -14,3 +14,10 @@ Up to 0.6.0 the whole workspace was released in lockstep; that history lives
 in the root [`CHANGELOG.md`](../../CHANGELOG.md).
 
 ## [Unreleased]
+
+## [0.6.1] - 2026-11-29
+
+### Changed
+
+- Crate README refreshed in the documentation audit (#171). No code change.
+

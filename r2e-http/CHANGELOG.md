@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.7.2] - 2026-11-29
+
 ### Added
 
 - `ws::is_message_too_big(&Error)`: whether a WebSocket receive error is a

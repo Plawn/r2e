@@ -15,12 +15,18 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-11-29
+
 ### Breaking
 
 - Codegen contract with `r2e-core` (#1500): a route method with an
   `#[inject(identity)]` parameter now calls
   `r2e_core::web::extract::IdentityReuse`. The macro syntax is unchanged; this
   release needs the `r2e-core` release that ships with it.
+
+### Changed
+
+- Crate README and crate-level rustdoc refreshed in the documentation audit (#171). No code change.
 
 ### Fixed
 

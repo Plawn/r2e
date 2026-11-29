@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.12.1] - 2026-11-29
+
 ### Fixed
 
 - WebSocket close frames no longer get lost when the peer is still writing
@@ -44,6 +46,10 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   time (#1500) — one JWT validation / directory lookup per request instead of
   two. Backed by the hidden `web::extract::IdentityReuse` probe, called by the
   `r2e-macros` release that ships with this one.
+
+### Changed
+
+- Crate README and crate-level rustdoc refreshed in the documentation audit (#171). No code change.
 
 ### Added
 
