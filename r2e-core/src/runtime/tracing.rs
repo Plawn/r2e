@@ -46,15 +46,17 @@ pub(crate) fn install_tracing(config: Option<&R2eConfig>, layers: Vec<BoxedLayer
     // Read before `install`, which puts the forwarder in place itself when
     // nobody did — and ends any capture.
     let captured = r2e_tracing::boot_logs_captured();
-    let source = match config {
-        Some(config) if bind_error.is_none() && config.has_prefix("tracing") => "config",
-        _ => "defaults",
-    };
+    let source = tracing_source(config, bind_error.is_none());
     let contributed = layers.len();
     let options = TracingOptions::from(&tracing);
     match r2e_tracing::install(&options, layers) {
         Ok(()) => {
-            tracing::info!("{}", install_summary(&options, contributed, source));
+            let rust_log = std::env::var("RUST_LOG").ok();
+            let tty = std::io::IsTerminal::is_terminal(&std::io::stdout());
+            tracing::info!(
+                "{}",
+                install_summary(&options, contributed, source, rust_log.as_deref(), tty)
+            );
             if !captured {
                 tracing::warn!("{NO_BOOT_CAPTURE}");
             }
@@ -91,6 +93,17 @@ const NO_BOOT_CAPTURE: &str = "r2e: no boot-log capture was active: anything log
      in App::setup), or call `let _boot = r2e::capture_boot_logs();` first in main — see \
      docs/migration/tracing-single-path.md";
 
+/// Where the effective tracing options came from, for [`install_summary`]:
+/// `config` when the loaded configuration has at least one `tracing.*` key
+/// and the section bound (`section_valid`), `defaults` otherwise.
+#[doc(hidden)]
+pub fn tracing_source(config: Option<&R2eConfig>, section_valid: bool) -> &'static str {
+    match config {
+        Some(config) if section_valid && config.has_prefix("tracing") => "config",
+        _ => "defaults",
+    }
+}
+
 /// The INFO line `build_state()` logs after installing the subscriber: the
 /// effective options and their provenance.
 ///
@@ -100,18 +113,27 @@ const NO_BOOT_CAPTURE: &str = "r2e: no boot-log capture was active: anything log
 /// the one the install applies: `RUST_LOG` when set and valid (marked
 /// `(RUST_LOG)`), else `tracing.filter`, else `info` when that is invalid.
 /// `ansi=auto:on|off` is the unset default resolved against stdout.
-fn install_summary(options: &TracingOptions, contributed: usize, source: &str) -> String {
+///
+/// `rust_log` (the `RUST_LOG` value) and `stdout_is_terminal` are read by the
+/// caller, so the line is a pure function of its inputs.
+#[doc(hidden)]
+pub fn install_summary(
+    options: &TracingOptions,
+    contributed: usize,
+    source: &str,
+    rust_log: Option<&str>,
+    stdout_is_terminal: bool,
+) -> String {
     use r2e_tracing::tracing_subscriber::EnvFilter;
     use r2e_tracing::{LogFormat, SpanEvents};
-    use std::io::IsTerminal;
 
     let format = match options.effective_format() {
         LogFormat::Json if options.json.flatten => "json(flat)",
         LogFormat::Json => "json",
         LogFormat::Pretty => "pretty",
     };
-    let filter = match std::env::var("RUST_LOG") {
-        Ok(env) if EnvFilter::try_from_default_env().is_ok() => format!("{env:?} (RUST_LOG)"),
+    let filter = match rust_log {
+        Some(env) if EnvFilter::try_new(env).is_ok() => format!("{env:?} (RUST_LOG)"),
         _ if EnvFilter::try_new(&options.filter).is_err() => {
             format!("\"info\" (invalid {:?})", options.filter)
         }
@@ -120,7 +142,7 @@ fn install_summary(options: &TracingOptions, contributed: usize, source: &str) -
     let ansi = match options.ansi {
         Some(true) => "on",
         Some(false) => "off",
-        None if std::io::stdout().is_terminal() => "auto:on",
+        None if stdout_is_terminal => "auto:on",
         None => "auto:off",
     };
     let span_events = match options.span_events.clone().unwrap_or_default() {

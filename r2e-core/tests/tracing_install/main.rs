@@ -113,7 +113,7 @@ async fn build_state_installs_the_section_and_the_contributed_layers() {
     let seen = Capture::default();
     let config = R2eConfig::from_yaml_str(
         "tracing:\n  console: false\n  ansi: false\n  span-events: none\n  \
-         filter: \"warn,noisy_lib=info,r2e_core::runtime::tracing=info\"\n",
+         filter: \"warn,noisy_lib=info,r2e_core::runtime::tracing=debug\"\n",
     )
     .unwrap();
     let _state = AppBuilder::new()
@@ -131,7 +131,7 @@ async fn build_state_installs_the_section_and_the_contributed_layers() {
     );
     assert_eq!(
         options.filter,
-        "warn,noisy_lib=info,r2e_core::runtime::tracing=info"
+        "warn,noisy_lib=info,r2e_core::runtime::tracing=debug"
     );
 
     // The buffered event is replayed first, then the install summary; no
@@ -142,7 +142,7 @@ async fn build_state_installs_the_section_and_the_contributed_layers() {
     assert_eq!(
         boot[1],
         "INFO r2e_core::runtime::tracing r2e: tracing installed: format=pretty \
-         filter=\"warn,noisy_lib=info,r2e_core::runtime::tracing=info\" ansi=off \
+         filter=\"warn,noisy_lib=info,r2e_core::runtime::tracing=debug\" ansi=off \
          span_events=none console=off layers=3 source=config"
     );
 
@@ -175,5 +175,19 @@ async fn build_state_installs_the_section_and_the_contributed_layers() {
     assert_eq!(installed(), Some(options), "the record never moves");
     tracing::error!(target: "noisy_lib", "after the second build");
     assert!(late.take().is_empty(), "the late layer was not added");
-    assert_eq!(seen.take(), ["ERROR noisy_lib after the second build"]);
+    assert_eq!(
+        seen.take(),
+        [
+            "DEBUG r2e_core::runtime::tracing r2e: the tracing subscriber is already installed; \
+             1 contributed tracing layer(s) ignored",
+            "ERROR noisy_lib after the second build",
+        ]
+    );
+
+    // Nothing contributed, nothing to report.
+    let _third = AppBuilder::new().build_state().await;
+    assert!(
+        seen.take().is_empty(),
+        "a build without layers stays silent"
+    );
 }

@@ -494,3 +494,45 @@ fn resolver_builder_fields_override_file_fields_individually() {
     assert!(s.headers.is_none());
     assert!(!s.allow_credentials);
 }
+
+#[test]
+fn resolver_builder_setters_fill_every_field() {
+    let s = Cors::new()
+        .allowed_origins(["https://app"])
+        .allowed_methods(["get", "post"])
+        .allowed_headers(["authorization"])
+        .expose_headers(["x-request-id", "x-trace"])
+        .allow_credentials(true)
+        .resolve_settings(None, "prod")
+        .unwrap();
+    assert_eq!(origins(&s), ["https://app"]);
+    let methods: Vec<&str> = s.methods.iter().flatten().map(|m| m.as_str()).collect();
+    assert_eq!(methods, ["GET", "POST"]);
+    let headers: Vec<&str> = s.headers.iter().flatten().map(|h| h.as_str()).collect();
+    assert_eq!(headers, ["authorization"]);
+    let expose: Vec<&str> = s.expose.iter().flatten().map(|h| h.as_str()).collect();
+    assert_eq!(expose, ["x-request-id", "x-trace"]);
+    assert!(s.allow_credentials);
+}
+
+#[r2e_core::test]
+async fn cors_custom_layer_is_installed_as_is_and_ignores_the_section() {
+    use r2e_core::http::layers::cors::{AllowOrigin, CorsLayer};
+
+    let layer = CorsLayer::new()
+        .allow_origin(AllowOrigin::exact(
+            "https://custom.example".parse().unwrap(),
+        ))
+        .allow_methods([r2e_core::http::Method::GET]);
+    // An invalid section would fail the boot if it were read.
+    let router = cors_app(
+        Cors::custom(layer),
+        "cors:\n  allowed-origins: [\"not an origin\"]\n",
+    )
+    .await;
+    let resp = preflight(router, "https://custom.example").await;
+    assert_eq!(
+        header(&resp, "access-control-allow-origin"),
+        Some("https://custom.example")
+    );
+}

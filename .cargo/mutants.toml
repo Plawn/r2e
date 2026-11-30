@@ -33,4 +33,7 @@ exclude_re = [
   "::poll_ready -> ",
   # Log-only helpers.
   "warn_unresolved_ip",
+  # Removed tracing entry points: their `TracingEntryPointRemoved` bound is
+  # unsatisfiable, so no code can call them.
+  "replace (ensure_tracing_installed|try_init_tracing_with_config) -> ",
 ]

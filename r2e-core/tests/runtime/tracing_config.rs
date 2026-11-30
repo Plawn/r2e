@@ -230,3 +230,72 @@ fn json_section_defaults_to_nested() {
         r2e_core::JsonOptions::default()
     );
 }
+
+// ── The install summary line (pure: env and tty are parameters) ────────────
+
+mod install_summary {
+    use r2e_core::config::R2eConfig;
+    use r2e_core::runtime::tracing::{install_summary, tracing_source};
+    use r2e_core::{LogFormat, TracingOptions};
+
+    fn opts() -> TracingOptions {
+        let mut o = TracingOptions::new("warn");
+        o.ansi = Some(false);
+        o
+    }
+
+    #[test]
+    fn json_format_marks_flattening() {
+        let mut o = opts();
+        o.format = Some(LogFormat::Json);
+        let nested = install_summary(&o, 0, "config", None, false);
+        assert!(nested.contains("format=json "), "{nested}");
+        o.json.flatten = true;
+        let flat = install_summary(&o, 0, "config", None, false);
+        assert!(flat.contains("format=json(flat) "), "{flat}");
+    }
+
+    #[test]
+    fn a_valid_rust_log_wins_and_an_invalid_one_is_ignored() {
+        let o = opts();
+        let env = install_summary(&o, 0, "config", Some("debug"), false);
+        assert!(env.contains("filter=\"debug\" (RUST_LOG) "), "{env}");
+        let bad = install_summary(&o, 0, "config", Some("=[="), false);
+        assert!(bad.contains("filter=\"warn\" "), "{bad}");
+    }
+
+    #[test]
+    fn an_invalid_filter_falls_back_to_info() {
+        let o = TracingOptions::new("=[=");
+        let line = install_summary(&o, 0, "config", None, false);
+        assert!(
+            line.contains("filter=\"info\" (invalid \"=[=\") "),
+            "{line}"
+        );
+    }
+
+    #[test]
+    fn unset_ansi_follows_the_terminal() {
+        let mut o = opts();
+        o.ansi = None;
+        assert!(install_summary(&o, 0, "config", None, true).contains(" ansi=auto:on "));
+        assert!(install_summary(&o, 0, "config", None, false).contains(" ansi=auto:off "));
+    }
+
+    #[test]
+    fn layers_are_listed_only_when_contributed() {
+        let o = opts();
+        assert!(!install_summary(&o, 0, "config", None, false).contains("layers="));
+        assert!(install_summary(&o, 1, "config", None, false).ends_with(" layers=1 source=config"));
+    }
+
+    #[test]
+    fn source_is_config_only_for_a_valid_tracing_section() {
+        let with = R2eConfig::from_yaml_str("tracing:\n  filter: warn\n").unwrap();
+        let without = R2eConfig::from_yaml_str("server:\n  port: 0\n").unwrap();
+        assert_eq!(tracing_source(Some(&with), true), "config");
+        assert_eq!(tracing_source(Some(&with), false), "defaults");
+        assert_eq!(tracing_source(Some(&without), true), "defaults");
+        assert_eq!(tracing_source(None, true), "defaults");
+    }
+}

@@ -634,3 +634,153 @@ fn an_invalid_capture_header_is_a_boot_error() {
         "unhelpful error: {err}"
     );
 }
+
+// ── Builder knobs and presets, observed end to end ─────────────────────────
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn builder_knobs_beat_the_file() {
+    // Every knob below is contradicted by the file; the builder must win.
+    let yaml = "trace:\n  exclude-paths: [\"/users\"]\n  request-id: true\n  \
+                record-path: false\n  record-query: false\n  capture-headers: [\"x-file\"]\n";
+    let plugin = HttpTrace::builder()
+        .exclude_paths(["/health"])
+        .request_id(false)
+        .record_path(true)
+        .record_query(true)
+        .capture_headers(["x-a", "x-b", "x-c"])
+        .build();
+    let router = app(plugin, yaml).await;
+    let (capture, response) = drive(
+        router,
+        "/users/7?debug=1",
+        &[("x-a", "1"), ("x-c", "3"), ("x-file", "f")],
+    )
+    .await;
+
+    assert!(response.headers().get("x-request-id").is_none());
+    let summaries = capture.summaries();
+    assert_eq!(summaries.len(), 1, "{summaries:?}");
+    assert_eq!(summaries[0].field("path"), Some("/users/7"));
+    assert_eq!(summaries[0].field("query"), Some("debug=1"));
+    let span = capture.request_span();
+    // Absent `x-b` is skipped, present ones are space-separated in order.
+    assert_eq!(span.field("headers"), Some("x-a=1 x-c=3"));
+    assert!(span.field("request_id").is_none());
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn captured_headers_that_are_all_absent_leave_the_field_unrecorded() {
+    let plugin = HttpTrace::builder()
+        .capture_header("x-a")
+        .capture_header("x-b")
+        .build();
+    let router = app(plugin, NO_CONFIG).await;
+    let (capture, _) = drive(router.clone(), "/users/7", &[]).await;
+    assert!(capture.request_span().field("headers").is_none());
+
+    let (capture, _) = drive(router, "/users/7", &[("x-b", "2")]).await;
+    assert_eq!(capture.request_span().field("headers"), Some("x-b=2"));
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn summary_off_and_request_event_on_from_the_builder() {
+    let yaml = "trace:\n  summary: true\n  request-event: false\n";
+    let plugin = HttpTrace::builder()
+        .summary(false)
+        .request_event(true)
+        .build();
+    let router = app(plugin, yaml).await;
+    let (capture, _) = drive(router, "/users/7", &[]).await;
+
+    assert!(capture.summaries().is_empty());
+    let started: Vec<_> = capture
+        .events()
+        .into_iter()
+        .filter(|e| e.field("message") == Some("request started"))
+        .collect();
+    assert_eq!(started.len(), 1, "{started:?}");
+    assert_eq!(started[0].level, Level::DEBUG);
+}
+
+fn path_preset() -> HttpTraceConfig {
+    HttpTraceConfig {
+        record_path: Some(true),
+        ..HttpTraceConfig::default()
+    }
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn a_preset_fills_the_default_slot_below_the_file() {
+    for plugin in [
+        HttpTrace::preset(path_preset()),
+        HttpTrace::builder().preset(path_preset()).build(),
+    ] {
+        let (capture, _) = drive(app(plugin, NO_CONFIG).await, "/users/7", &[]).await;
+        assert_eq!(capture.summaries()[0].field("path"), Some("/users/7"));
+    }
+    for plugin in [
+        HttpTrace::preset(path_preset()),
+        HttpTrace::builder().preset(path_preset()).build(),
+    ] {
+        let yaml = "trace:\n  record-path: false\n";
+        let (capture, _) = drive(app(plugin, yaml).await, "/users/7", &[]).await;
+        assert!(capture.summaries()[0].field("path").is_none());
+    }
+}
+
+// ── Runtime value types ────────────────────────────────────────────────────
+
+#[test]
+fn span_state_get_arc_downcasts_or_refuses() {
+    let state = SpanState::new(41_u32);
+    assert_eq!(state.get_arc::<u32>().as_deref(), Some(&41));
+    assert!(state.get_arc::<String>().is_none());
+}
+
+#[test]
+fn latency_ms_converts_seconds_to_milliseconds() {
+    let outcome = RequestOutcome {
+        status: Some(StatusCode::OK),
+        latency: std::time::Duration::from_micros(2_500),
+        path: None,
+        query: None,
+        emit_summary: true,
+    };
+    assert!(
+        (outcome.latency_ms() - 2.5).abs() < 1e-9,
+        "{}",
+        outcome.latency_ms()
+    );
+}
+
+/// A span maker relying on every default method of the trait.
+struct BareSpan;
+
+impl MakeRequestSpan for BareSpan {
+    fn make_span(&self, _: &RequestHead<'_>, _: &str, _: Option<&str>) -> tracing::Span {
+        tracing::info_span!("request")
+    }
+}
+
+fn probe_state(req: Request) -> &'static str {
+    match req.extensions().get::<SpanState>() {
+        Some(_) => "state",
+        None => "none",
+    }
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn the_default_make_state_publishes_no_state() {
+    let router = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str(NO_CONFIG).unwrap())
+        .load_config::<()>()
+        .plugin(HttpTrace::builder().make_span(BareSpan).build())
+        .build_state()
+        .await
+        .merge_router(
+            Routes::new().route("/s", get(|_, req: Request| async move { probe_state(req) })),
+        )
+        .build();
+    let (_, response) = drive(router, "/s", &[]).await;
+    assert_eq!(body_string(response).await, "none");
+}
