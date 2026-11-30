@@ -41,6 +41,7 @@ pub(crate) use registry::{
 };
 
 use registry::{
-    BeanRegistration, Factory, LazyBeanRegistration, PostConstructFn, RegMeta, ServiceConfigDecl,
+    BeanRegistration, Factory, LazyBeanRegistration, PostConstructFn, RegKey, RegMeta,
+    ServiceConfigDecl,
 };
 use reuse::{reuse_clone_none, reuse_clone_of, ReuseCloneFn};

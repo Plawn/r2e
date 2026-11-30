@@ -166,3 +166,89 @@ fn prefix_fingerprint_covers_the_subtree_only() {
         base.prefix_fingerprint("nope")
     );
 }
+
+// ── Lazy beans and cycles in the fingerprint graph ──────────────────────────
+
+/// A superseded lazy default is dropped from the fingerprint graph exactly as
+/// `resolve` drops it: the pair fingerprints like the winner alone.
+#[test]
+fn superseded_lazy_default_fingerprints_like_the_winner_alone() {
+    use crate::lazy_bean::{LazyCounter, Probe};
+
+    let probe = || Probe {
+        calls: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+    };
+    let mut pair = BeanRegistry::new();
+    pair.provide(probe());
+    pair.register_default::<LazyCounter>();
+    pair.register::<LazyCounter>();
+    let mut alone = BeanRegistry::new();
+    alone.provide(probe());
+    alone.register::<LazyCounter>();
+
+    let (fp_pair, per_pair) = pair.compute_fingerprint().unwrap();
+    let (fp_alone, per_alone) = alone.compute_fingerprint().unwrap();
+    assert_eq!(per_alone.len(), 1, "the lazy bean is part of the graph");
+    assert_eq!(per_pair, per_alone);
+    assert_eq!(fp_pair, fp_alone);
+}
+
+#[test]
+fn a_cycle_is_reported_by_bean_name() {
+    use crate::graph::{CycleA, CycleB};
+    use r2e_core::beans::BeanError;
+
+    let mut reg = BeanRegistry::new();
+    reg.register::<CycleA>();
+    reg.register::<CycleB>();
+    let Err(BeanError::CyclicDependency { cycle }) = reg.compute_fingerprint() else {
+        panic!("expected CyclicDependency");
+    };
+    assert!(cycle.iter().any(|n| n.ends_with("CycleA")), "{cycle:?}");
+    assert!(cycle.iter().any(|n| n.ends_with("CycleB")), "{cycle:?}");
+}
+
+/// Dev-reload partial rebuild: an unchanged lazy bean carries its slot — and
+/// the value already built inside it — into the next cycle.
+#[r2e_core::test]
+async fn an_unchanged_lazy_bean_keeps_its_built_value_across_a_reuse_cycle() {
+    use std::any::TypeId;
+    use std::collections::HashSet;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+
+    use crate::lazy_bean::{LazyCounter, Probe};
+    use r2e_core::beans::ReusePlan;
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let registry = || {
+        let mut reg = BeanRegistry::new();
+        reg.provide(Probe {
+            calls: calls.clone(),
+        });
+        reg.register::<LazyCounter>();
+        reg
+    };
+
+    let first = Arc::new(registry().resolve().await.unwrap());
+    let ctx = first.clone();
+    r2e_core::rt::spawn(async move { ctx.get::<LazyCounter>().n })
+        .await
+        .unwrap();
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let plan = ReusePlan {
+        old_ctx: first,
+        unchanged: HashSet::from([TypeId::of::<LazyCounter>()]),
+    };
+    let second = registry().resolve_reusing(Some(plan)).await.unwrap();
+    let n = r2e_core::rt::spawn(async move { second.get::<LazyCounter>().n })
+        .await
+        .unwrap();
+    assert_eq!(n, 5);
+    assert_eq!(
+        calls.load(Ordering::SeqCst),
+        1,
+        "the reused slot must not build the lazy bean again"
+    );
+}

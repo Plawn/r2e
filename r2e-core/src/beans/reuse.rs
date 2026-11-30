@@ -68,10 +68,6 @@ impl RegMeta for FingerprintReg<'_> {
     fn reg_dependencies(&self) -> &[(TypeId, &'static str)] {
         self.dependencies.as_slice()
     }
-    // Fingerprint snapshots are built after dedup; ordering never consults this.
-    fn reg_overridable(&self) -> bool {
-        false
-    }
 }
 
 impl BeanRegistry {

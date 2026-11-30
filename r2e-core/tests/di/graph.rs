@@ -60,9 +60,9 @@ async fn duplicate_provided_and_bean() {
 }
 
 #[derive(Clone)]
-struct CycleA;
+pub(crate) struct CycleA;
 #[derive(Clone)]
-struct CycleB;
+pub(crate) struct CycleB;
 
 impl Bean for CycleA {
     type Error = ::std::convert::Infallible;
@@ -141,6 +141,57 @@ async fn cyclic_dependency_reports_only_the_cycle() {
     assert_eq!(cycle.len(), 3);
     assert_eq!(cycle.first(), cycle.last());
     assert!(!cycle.iter().any(|n| n.contains("CycleDependent")));
+}
+
+/// A cycle member that also depends on a bean the sort did place: the
+/// reported path must skip that sorted dependency.
+#[derive(Clone)]
+struct CycleC;
+
+#[derive(Clone)]
+struct CycleD;
+
+impl Bean for CycleC {
+    type Error = ::std::convert::Infallible;
+    type Deps = TNil;
+    fn dependencies() -> Vec<(TypeId, &'static str)> {
+        vec![
+            (TypeId::of::<ServiceA>(), type_name::<ServiceA>()),
+            (TypeId::of::<CycleD>(), type_name::<CycleD>()),
+        ]
+    }
+    fn build(_ctx: &BeanContext) -> ::std::result::Result<Self, Self::Error> {
+        Ok(Self)
+    }
+}
+
+impl Bean for CycleD {
+    type Error = ::std::convert::Infallible;
+    type Deps = TNil;
+    fn dependencies() -> Vec<(TypeId, &'static str)> {
+        vec![(TypeId::of::<CycleC>(), type_name::<CycleC>())]
+    }
+    fn build(_ctx: &BeanContext) -> ::std::result::Result<Self, Self::Error> {
+        Ok(Self)
+    }
+}
+
+#[r2e_core::test]
+async fn cycle_path_skips_sorted_beans_and_dependencies() {
+    let mut reg = BeanRegistry::new();
+    reg.provide(Dep { value: 1 });
+    // Registered first, and sorted: the walk must not start from it.
+    reg.register::<ServiceA>();
+    reg.register::<CycleC>();
+    reg.register::<CycleD>();
+    let err = reg.resolve().await.unwrap_err();
+    let BeanError::CyclicDependency { cycle } = err else {
+        panic!("expected CyclicDependency, got: {err}");
+    };
+    assert_eq!(cycle.len(), 3, "{cycle:?}");
+    assert!(cycle[0].ends_with("CycleC"), "{cycle:?}");
+    assert!(cycle[1].ends_with("CycleD"), "{cycle:?}");
+    assert_eq!(cycle[2], cycle[0]);
 }
 
 #[r2e_core::test]

@@ -137,3 +137,15 @@ async fn non_overridable_duplicate_still_errors() {
     let err = reg.resolve().await.unwrap_err();
     assert!(matches!(err, BeanError::DuplicateBean { .. }));
 }
+
+#[r2e_core::test]
+async fn a_default_does_not_license_two_plain_registrations() {
+    // The default is superseded, but the two plain registrations behind it
+    // are still a duplicate.
+    let mut reg = BeanRegistry::new();
+    reg.register_default::<InMemoryCache>();
+    reg.register::<InMemoryCache>();
+    reg.register::<InMemoryCache>();
+    let err = reg.resolve().await.unwrap_err();
+    assert!(matches!(err, BeanError::DuplicateBean { .. }), "{err}");
+}

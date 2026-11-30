@@ -270,17 +270,32 @@ pub(super) struct BeanRegistration {
     pub(super) volatile: bool,
 }
 
-/// Read-only view shared by eager ([`BeanRegistration`]) and lazy
-/// ([`LazyBeanRegistration`]) registrations so that deduplication, alternative
-/// resolution, and topological sorting are written once instead of being
-/// duplicated per registration kind.
+/// What alternative resolution reads from a registration, eager
+/// ([`BeanRegistration`]) or lazy ([`LazyBeanRegistration`]): written once
+/// for both kinds.
+pub(super) trait RegKey {
+    fn reg_key(&self) -> TypeId;
+    /// Whether a later registration of the same `TypeId` may supersede this
+    /// one.
+    fn reg_overridable(&self) -> bool;
+}
+
+/// What the topological sort reads from a node: eager registrations, and the
+/// fingerprint snapshots of dev-reload. Lazy beans are not sorted — they
+/// resolve on first use.
 pub(super) trait RegMeta {
     fn reg_type_id(&self) -> TypeId;
     fn reg_type_name(&self) -> &'static str;
     fn reg_dependencies(&self) -> &[(TypeId, &'static str)];
-    /// Whether a later registration of the same `TypeId` may supersede this
-    /// one. Sorting-only views (e.g. fingerprint snapshots) return `false`.
-    fn reg_overridable(&self) -> bool;
+}
+
+impl RegKey for BeanRegistration {
+    fn reg_key(&self) -> TypeId {
+        self.type_id
+    }
+    fn reg_overridable(&self) -> bool {
+        self.overridable
+    }
 }
 
 impl RegMeta for BeanRegistration {
@@ -293,20 +308,11 @@ impl RegMeta for BeanRegistration {
     fn reg_dependencies(&self) -> &[(TypeId, &'static str)] {
         &self.dependencies
     }
-    fn reg_overridable(&self) -> bool {
-        self.overridable
-    }
 }
 
-impl RegMeta for LazyBeanRegistration {
-    fn reg_type_id(&self) -> TypeId {
+impl RegKey for LazyBeanRegistration {
+    fn reg_key(&self) -> TypeId {
         self.type_id
-    }
-    fn reg_type_name(&self) -> &'static str {
-        self.type_name
-    }
-    fn reg_dependencies(&self) -> &[(TypeId, &'static str)] {
-        &self.dependencies
     }
     fn reg_overridable(&self) -> bool {
         self.overridable

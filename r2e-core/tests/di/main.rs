@@ -13,6 +13,7 @@ mod fallible;
 mod fingerprint;
 mod fixtures;
 mod graph;
+mod hooks;
 mod lazy_bean;
 mod lazy_cell;
 mod lifecycle;

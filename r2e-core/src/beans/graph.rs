@@ -1,5 +1,6 @@
 use super::{
-    BeanError, BeanRegistration, BeanRegistry, LazyBeanRegistration, RegMeta, ServiceConfigDecl,
+    BeanError, BeanRegistration, BeanRegistry, LazyBeanRegistration, RegKey, RegMeta,
+    ServiceConfigDecl,
 };
 use crate::config::ConfigKeyKind;
 use std::any::{Any, TypeId};
@@ -29,8 +30,8 @@ impl BeanRegistry {
 
     /// Compute the set of indices whose registrations are overridable and
     /// have been superseded by a later registration of the same `TypeId`.
-    /// Works uniformly for eager and lazy registrations via [`RegMeta`].
-    pub(super) fn overridable_indices_to_remove<R: RegMeta>(regs: &[R]) -> HashSet<usize> {
+    /// Works uniformly for eager and lazy registrations via [`RegKey`].
+    pub(super) fn overridable_indices_to_remove<R: RegKey>(regs: &[R]) -> HashSet<usize> {
         if !regs.iter().any(|r| r.reg_overridable()) {
             return HashSet::new();
         }
@@ -38,7 +39,7 @@ impl BeanRegistry {
         let mut type_indices: HashMap<TypeId, Vec<(usize, bool)>> = HashMap::new();
         for (i, reg) in regs.iter().enumerate() {
             type_indices
-                .entry(reg.reg_type_id())
+                .entry(reg.reg_key())
                 .or_default()
                 .push((i, reg.reg_overridable()));
         }
@@ -63,8 +64,8 @@ impl BeanRegistry {
     ///
     /// This runs before the global duplicate-check so that the
     /// default/alternative pattern never trips it.
-    /// Works uniformly for eager and lazy registrations via [`RegMeta`].
-    pub(super) fn resolve_alternatives<R: RegMeta>(regs: &mut Vec<R>) {
+    /// Works uniformly for eager and lazy registrations via [`RegKey`].
+    pub(super) fn resolve_alternatives<R: RegKey>(regs: &mut Vec<R>) {
         let remove = Self::overridable_indices_to_remove(regs);
         if !remove.is_empty() {
             let mut idx = 0;
@@ -102,19 +103,20 @@ impl BeanRegistry {
         reg: &BeanRegistration,
         plugin_owners: &HashMap<TypeId, (&'static str, Vec<Option<&'static str>>)>,
     ) -> BeanError {
-        if let Some(&(plugin, ref owners)) = plugin_owners.get(&reg.type_id)
-            && owners.len() > 1 {
-                return BeanError::DuplicatePlugin {
-                    plugin,
-                    owners: owners
-                        .iter()
-                        .map(|owner| match owner {
-                            Some(module) => format!("module '{module}'"),
-                            None => "app".to_string(),
-                        })
-                        .collect(),
-                };
-            }
+        // A group node is only ever duplicated by a second install, so a
+        // duplicated one always has two owners or more.
+        if let Some(&(plugin, ref owners)) = plugin_owners.get(&reg.type_id) {
+            return BeanError::DuplicatePlugin {
+                plugin,
+                owners: owners
+                    .iter()
+                    .map(|owner| match owner {
+                        Some(module) => format!("module '{module}'"),
+                        None => "app".to_string(),
+                    })
+                    .collect(),
+            };
+        }
         BeanError::DuplicateBean {
             type_name: reg.type_name.to_string(),
         }
@@ -300,72 +302,42 @@ impl BeanRegistry {
     /// element (`[A, B, C, A]`).
     ///
     /// After Kahn's algorithm stalls, exactly the unsorted nodes have
-    /// `in_degree > 0`, and every cycle lies entirely within them, so the DFS
-    /// only follows edges between such nodes. The first back-edge to a node on
-    /// the current DFS path closes a cycle.
+    /// `in_degree > 0`, and each of them has at least one unsorted dependency
+    /// (its sorted ones were all decremented away). Following the first
+    /// unsorted dependency from any unsorted node therefore never gets stuck,
+    /// and in a finite graph it revisits a node: the walk from that first
+    /// visit is a cycle.
     fn find_cycle<R: RegMeta>(
         nodes: &[R],
         id_to_idx: &HashMap<TypeId, usize>,
         in_degree: &[usize],
     ) -> Vec<String> {
-        // 0 = unvisited, 1 = on the current DFS path, 2 = fully explored.
-        const ON_PATH: u8 = 1;
-        const DONE: u8 = 2;
+        let unsorted_dep = |i: usize| {
+            nodes[i]
+                .reg_dependencies()
+                .iter()
+                .filter_map(|(dep_id, _)| id_to_idx.get(dep_id).copied())
+                .find(|&j| in_degree[j] > 0)
+                .expect("an unsorted node has an unsorted dependency")
+        };
 
-        fn dfs<R: RegMeta>(
-            i: usize,
-            nodes: &[R],
-            id_to_idx: &HashMap<TypeId, usize>,
-            in_degree: &[usize],
-            color: &mut [u8],
-            path: &mut Vec<usize>,
-        ) -> Option<Vec<usize>> {
-            color[i] = ON_PATH;
-            path.push(i);
-            for (dep_id, _) in nodes[i].reg_dependencies() {
-                let Some(&j) = id_to_idx.get(dep_id) else {
-                    continue;
-                };
-                if in_degree[j] == 0 {
-                    continue; // sorted node — cannot be part of a cycle
-                }
-                match color[j] {
-                    ON_PATH => {
-                        let start = path.iter().position(|&x| x == j).unwrap();
-                        let mut cycle = path[start..].to_vec();
-                        cycle.push(j);
-                        return Some(cycle);
-                    }
-                    DONE => {}
-                    _ => {
-                        if let Some(cycle) = dfs(j, nodes, id_to_idx, in_degree, color, path) {
-                            return Some(cycle);
-                        }
-                    }
-                }
-            }
-            path.pop();
-            color[i] = DONE;
-            None
-        }
-
-        let mut color = vec![0u8; nodes.len()];
+        let mut current = (0..nodes.len())
+            .find(|&i| in_degree[i] > 0)
+            .expect("find_cycle is only called after a stalled sort");
         let mut path = Vec::new();
-        for i in 0..nodes.len() {
-            if in_degree[i] > 0 && color[i] == 0
-                && let Some(cycle) = dfs(i, nodes, id_to_idx, in_degree, &mut color, &mut path) {
-                    return cycle
-                        .into_iter()
-                        .map(|idx| nodes[idx].reg_type_name().to_string())
-                        .collect();
-                }
+        let mut position = HashMap::new();
+        loop {
+            if let Some(&start) = position.get(&current) {
+                path.drain(..start);
+                path.push(current);
+                return path
+                    .into_iter()
+                    .map(|idx| nodes[idx].reg_type_name().to_string())
+                    .collect();
+            }
+            position.insert(current, path.len());
+            path.push(current);
+            current = unsorted_dep(current);
         }
-
-        // Unreachable when called after a stalled Kahn sort, but degrade
-        // gracefully: report the stuck nodes as before.
-        (0..nodes.len())
-            .filter(|&i| in_degree[i] > 0)
-            .map(|i| nodes[i].reg_type_name().to_string())
-            .collect()
     }
 }
