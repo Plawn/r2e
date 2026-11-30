@@ -427,3 +427,58 @@ async fn serve_auto_returns_the_bind_error_of_the_configured_address() {
         .await;
     assert!(result.is_err(), "the configured address is the one bound");
 }
+
+#[test]
+fn dropping_an_app_aborts_every_live_tracked_task() {
+    // Tracking a second task prunes only *finished* handles: both stay
+    // tracked, so both are aborted (and counted) on drop.
+    let captured = captured(|| async {
+        let app = start_bare().await;
+        for name in ["first", "second"] {
+            let (started_tx, started_rx) = r2e_core::rt::sync::oneshot::channel();
+            app.track_named(name, async move {
+                let _ = started_tx.send(());
+                std::future::pending::<()>().await;
+            });
+            started_rx.await.unwrap();
+        }
+        drop(app);
+    });
+    assert!(captured.contains("aborted_tasks=2"), "{}", captured.dump());
+}
+
+struct IdleAfterDrain;
+
+impl ServiceComponent for IdleAfterDrain {
+    type Deps = TNil;
+
+    fn from_context(_ctx: &r2e_core::beans::BeanContext) -> Self {
+        IdleAfterDrain
+    }
+
+    fn stop_phase() -> StopPhase {
+        StopPhase::AfterDrain
+    }
+
+    #[allow(clippy::manual_async_fn)]
+    fn start(self, _shutdown: CancelToken) -> impl std::future::Future<Output = ()> + Send {
+        std::future::pending()
+    }
+}
+
+#[test]
+fn dropping_an_app_counts_its_live_after_drain_services() {
+    let captured = captured(|| async {
+        let app = AppBuilder::new()
+            .with_state(())
+            .spawn_service::<IdleAfterDrain>()
+            .prepare("127.0.0.1:0")
+            .start_in_process()
+            .await
+            .expect("boot");
+        r2e_core::rt::sleep(Duration::from_millis(20)).await;
+        drop(app);
+    });
+    assert!(captured.contains(DROP_WARNING), "{}", captured.dump());
+    assert!(captured.contains("aborted_tasks=1"), "{}", captured.dump());
+}
