@@ -9,6 +9,7 @@
 mod fallback_warning;
 mod post_drain_services;
 mod rt;
+mod running_app;
 mod sharded;
 mod shutdown_budget;
 mod tcp_nodelay;
