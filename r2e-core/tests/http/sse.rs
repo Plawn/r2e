@@ -467,3 +467,51 @@ mod shutdown {
         assert_eq!(stream.next().await, None, "the inner stream still ends it");
     }
 }
+
+#[r2e_core::test]
+async fn sse_broadcaster_len_and_is_empty_track_pending_messages() {
+    let broadcaster = SseBroadcaster::new(16);
+    let mut sub = broadcaster.subscribe();
+    assert_eq!(broadcaster.len(), 0);
+    assert!(broadcaster.is_empty());
+
+    broadcaster.send("one").unwrap();
+    broadcaster.send("two").unwrap();
+    assert_eq!(broadcaster.len(), 2);
+    assert!(!broadcaster.is_empty());
+
+    let _first = next_event(&mut sub).await.expect("first event");
+    let _second = next_event(&mut sub).await.expect("second event");
+    assert_eq!(broadcaster.len(), 0);
+    assert!(broadcaster.is_empty());
+}
+
+#[r2e_core::test]
+async fn sse_topic_reports_capacity_and_subscribers() {
+    let topic = r2e_core::web::sse::SseTopic::<SyncStatus>::new(32);
+    assert_eq!(topic.capacity(), 32);
+    assert_eq!(topic.subscriber_count(), 0);
+    let _a = topic.subscribe();
+    let _b = topic.subscribe();
+    assert_eq!(topic.subscriber_count(), 2);
+}
+
+#[r2e_core::test]
+async fn sse_rooms_is_empty_until_a_room_exists() {
+    let rooms: SseRooms<String> = SseRooms::new(16);
+    assert!(rooms.is_empty());
+    let _room = rooms.room("chat".to_string());
+    assert!(!rooms.is_empty());
+}
+
+#[r2e_core::test]
+async fn sse_rooms_reap_empty_keeps_only_the_rooms_with_subscribers() {
+    let rooms: SseRooms<String> = SseRooms::new(16);
+    let _sub = rooms.subscribe("kept".to_string());
+    let _a = rooms.room("a".to_string());
+    let _b = rooms.room("b".to_string());
+
+    assert_eq!(rooms.reap_empty(), 2);
+    assert_eq!(rooms.room_count(), 1);
+    assert_eq!(rooms.room("kept".to_string()).subscriber_count(), 1);
+}
