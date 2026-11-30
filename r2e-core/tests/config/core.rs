@@ -152,3 +152,32 @@ upstreams:
     assert_eq!(config.sub_keys("upstreams.docker"), vec!["auth", "url"]);
     assert!(config.sub_keys("missing").is_empty());
 }
+
+#[test]
+fn only_sections_are_prefix_keys() {
+    use r2e_core::config::ConfigKeyKind;
+    assert!(ConfigKeyKind::Section.is_prefix());
+    assert!(!ConfigKeyKind::Required.is_prefix());
+    assert!(!ConfigKeyKind::Optional.is_prefix());
+    assert!(!ConfigKeyKind::Live.is_prefix());
+}
+
+#[test]
+fn has_prefix_sees_a_non_empty_map_at_the_exact_key() {
+    let mut config = R2eConfig::empty();
+    let mut section = std::collections::HashMap::new();
+    section.insert("enabled".to_string(), ConfigValue::Bool(true));
+    config.set("tls", ConfigValue::Map(section));
+    assert!(config.has_prefix("tls"));
+    config.set("empty", ConfigValue::Map(Default::default()));
+    assert!(!config.has_prefix("empty"));
+}
+
+#[test]
+fn yaml_mappings_store_leaves_only() {
+    let config = R2eConfig::from_yaml_str("app:\n  name: demo\n").unwrap();
+    assert!(config.contains_key("app.name"));
+    assert!(!config.contains_key("app"), "a non-empty mapping is not stored at its own key");
+    let config = R2eConfig::from_yaml_str("{}\n").unwrap();
+    assert!(!config.contains_key(""), "the empty root mapping stores nothing");
+}

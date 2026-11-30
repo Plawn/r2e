@@ -467,3 +467,37 @@ async fn watch_is_not_started_when_shutdown_already_fired() {
 
     assert_eq!(entered.load(Ordering::SeqCst), 0);
 }
+
+/// A watch that keeps failing fast backs off exponentially: the delay is only
+/// reset after a watch that stayed up for a while.
+#[r2e_core::test]
+async fn fast_failing_watch_backs_off_exponentially() {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let provider: Arc<dyn ConfigProvider> = Arc::new(FlakyWatchProvider {
+        key: "db.url",
+        value: "never",
+        attempts: attempts.clone(),
+        fail_times: usize::MAX,
+    });
+
+    let token = CancelToken::new();
+    let ctx = ConfigWatchContext::new("test", token.clone());
+    let task = r2e_core::rt::spawn(r2e_core::config::supervise_config_watch_with_backoff(
+        provider,
+        ctx,
+        ConfigUpdateSink::new(LiveConfigRegistry::new()),
+        Duration::from_millis(10),
+        Duration::from_secs(10),
+    ));
+
+    // 10 + 20 + 40 + 80 + 160 ms: about six attempts in 400 ms. Without the
+    // backoff (delay reset after every quick failure) it would be ~40.
+    r2e_core::rt::sleep(Duration::from_millis(400)).await;
+    token.cancel();
+    r2e_core::rt::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("supervision stops on shutdown")
+        .unwrap();
+    let n = attempts.load(Ordering::SeqCst);
+    assert!((3..=12).contains(&n), "expected exponential backoff, got {n} attempts");
+}

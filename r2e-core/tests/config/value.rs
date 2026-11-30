@@ -169,3 +169,72 @@ fn test_from_config_value_struct() {
     assert_eq!(ep.host, "localhost");
     assert_eq!(ep.port, 8080);
 }
+
+// =========================================================================
+// FromConfigValue — scalar conversions from other representations
+// =========================================================================
+
+#[test]
+fn f64_from_integer_and_string() {
+    let mut config = R2eConfig::empty();
+    config.set("int", ConfigValue::Integer(3));
+    config.set("str", ConfigValue::String("2.5".into()));
+    config.set("bad", ConfigValue::String("abc".into()));
+    assert_eq!(config.get::<f64>("int").unwrap(), 3.0);
+    assert_eq!(config.get::<f64>("str").unwrap(), 2.5);
+    assert!(config.get::<f64>("bad").is_err());
+}
+
+#[test]
+fn bool_from_string_spellings() {
+    let mut config = R2eConfig::empty();
+    for (i, s) in ["true", "1", "yes", "TRUE", "Yes"].iter().enumerate() {
+        config.set(&format!("t{i}"), ConfigValue::String((*s).into()));
+        assert!(config.get::<bool>(&format!("t{i}")).unwrap(), "{s} must be true");
+    }
+    for (i, s) in ["false", "0", "no"].iter().enumerate() {
+        config.set(&format!("f{i}"), ConfigValue::String((*s).into()));
+        assert!(!config.get::<bool>(&format!("f{i}")).unwrap(), "{s} must be false");
+    }
+    config.set("bad", ConfigValue::String("maybe".into()));
+    assert!(config.get::<bool>("bad").is_err());
+}
+
+#[test]
+fn pathbuf_from_string() {
+    let mut config = R2eConfig::empty();
+    config.set("dir", ConfigValue::String("/var/data".into()));
+    assert_eq!(
+        config.get::<std::path::PathBuf>("dir").unwrap(),
+        std::path::PathBuf::from("/var/data")
+    );
+}
+
+#[test]
+fn duration_units() {
+    use std::time::Duration;
+    let cases = [
+        ("5", Duration::from_secs(5)),
+        ("5s", Duration::from_secs(5)),
+        ("250ms", Duration::from_millis(250)),
+        ("5m", Duration::from_secs(300)),
+        ("2min", Duration::from_secs(120)),
+        ("3mins", Duration::from_secs(180)),
+        ("2h", Duration::from_secs(7200)),
+        (" 7 s ", Duration::from_secs(7)),
+    ];
+    let mut config = R2eConfig::empty();
+    for (i, (raw, expected)) in cases.iter().enumerate() {
+        let key = format!("d{i}");
+        config.set(&key, ConfigValue::String((*raw).into()));
+        assert_eq!(config.get::<Duration>(&key).unwrap(), *expected, "{raw:?}");
+    }
+    config.set("secs", ConfigValue::Integer(9));
+    assert_eq!(config.get::<Duration>("secs").unwrap(), Duration::from_secs(9));
+    for bad in ["", "5x", "m", "-1s"] {
+        config.set("bad", ConfigValue::String(bad.into()));
+        assert!(config.get::<Duration>("bad").is_err(), "{bad:?} must be rejected");
+    }
+    config.set("neg", ConfigValue::Integer(-1));
+    assert!(config.get::<Duration>("neg").is_err());
+}

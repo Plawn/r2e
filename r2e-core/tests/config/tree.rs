@@ -375,3 +375,28 @@ tags: [a, b]
         ConfigValue::List(vec![s("a"), s("b")]),
     );
 }
+
+#[test]
+fn sparse_index_past_the_seed_pads_the_yaml_list_with_nulls() {
+    // Indices 0, 1, 3 are not dense: only the seeded-list arm keeps a list.
+    let mut config = R2eConfig::from_yaml_str("tags: [a, b]\n").unwrap();
+    config.set("tags.3", s("d"));
+    assert_tree(
+        config.tree(Some("tags")),
+        ConfigValue::List(vec![s("a"), s("b"), ConfigValue::Null, s("d")]),
+    );
+}
+
+#[test]
+fn list_under_a_dotted_map_key_stays_a_list() {
+    // The element paths end in index segments (not mapping keys): they must
+    // not mark the list node as keyed.
+    let config = R2eConfig::from_yaml_str("models:\n  \"gpt-4.1\": [10, 20]\n").unwrap();
+    assert_tree(
+        config.tree(Some("models")),
+        map(&[(
+            "gpt-4.1",
+            ConfigValue::List(vec![ConfigValue::Integer(10), ConfigValue::Integer(20)]),
+        )]),
+    );
+}

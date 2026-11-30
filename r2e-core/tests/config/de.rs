@@ -143,7 +143,11 @@ fn tuple_rejects_extra_elements() {
         ConfigValue::Integer(2),
         ConfigValue::Integer(3),
     ]);
-    assert!(de::<(u8, u8)>(three).is_err());
+    let message = de::<(u8, u8)>(three).unwrap_err();
+    assert!(
+        message.contains("invalid length 3"),
+        "the error counts consumed + remaining elements: {message}"
+    );
 }
 
 #[test]
@@ -324,4 +328,17 @@ fn coercion_error_names_the_key() {
         }
         other => panic!("expected a Deserialize error, got {other:?}"),
     }
+}
+
+#[test]
+fn externally_tagged_enum_needs_exactly_one_key() {
+    let two = map(&[("circle", s("1")), ("point", ConfigValue::Null)]);
+    assert!(de::<Shape>(two).is_err());
+    assert!(de::<Shape>(map(&[])).is_err());
+}
+
+#[test]
+fn unit_variant_rejects_a_payload() {
+    assert_eq!(de::<Shape>(map(&[("point", ConfigValue::Null)])).unwrap(), Shape::Point);
+    assert!(de::<Shape>(map(&[("point", ConfigValue::Integer(5))])).is_err());
 }

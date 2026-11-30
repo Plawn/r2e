@@ -95,3 +95,18 @@ root:
     root.register_children(&mut registry);
     // Both ChildWithNested and GrandchildConfig should be registered
 }
+
+#[test]
+fn register_section_records_prefix_and_properties() {
+    r2e_core::config::register_section::<AppConfig>(Some("mutants.probe"));
+    let sections = r2e_core::config::registered_sections();
+    let section = sections
+        .iter()
+        .find(|s| s.prefix == "mutants.probe")
+        .expect("the registered section is listed");
+    assert!(
+        section.properties.iter().any(|p| p.full_key == "mutants.probe.name"),
+        "{:?}",
+        section.properties
+    );
+}

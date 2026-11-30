@@ -195,6 +195,9 @@ fn preset_setters_never_outrank_the_file() {
     assert_eq!(l.preset().name.as_deref(), Some("preset"));
     assert_eq!(l.explicit().name, None);
     assert_eq!(l.clone().resolve(Some(knobs("file"))).name.as_deref(), Some("file"));
+    let mut set = l.clone();
+    set.set(|c| c.name = Some("explicit".into()));
+    assert_eq!(set.explicit().name.as_deref(), Some("explicit"));
 
     l.replace_preset(knobs("replaced"));
     assert_eq!(l.resolve(None).name.as_deref(), Some("replaced"));

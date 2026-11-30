@@ -257,3 +257,120 @@ async fn a_registered_config_provider_silences_the_diagnostic() {
         "a provider may fill the key in at runtime, so absence is not evidence of a typo"
     );
 }
+
+// ── snapshots, errors and receivers ─────────────────────────────────────
+
+#[test]
+fn set_error_marks_a_served_value_stale() {
+    let registry = LiveConfigRegistry::from_config(
+        &boot_config(&[("db.url", "postgres://boot")]),
+        HashSet::new(),
+    );
+    let boot = registry.snapshot("db.url");
+    assert_eq!(boot.version(), 1, "a boot value is published at version 1");
+    assert!(boot.last_error().is_none());
+    assert!(!boot.is_stale());
+
+    registry.set_error("db.url", "connection refused");
+    let failed = registry.snapshot("db.url");
+    assert_eq!(failed.last_error(), Some("connection refused"));
+    assert!(failed.is_stale(), "the boot value is still served");
+    assert_eq!(registry.get::<String>("db.url").unwrap(), "postgres://boot");
+
+    // A successful write clears the error.
+    registry.set("db.url", "postgres://new");
+    let fresh = registry.snapshot("db.url");
+    assert!(fresh.last_error().is_none());
+    assert!(!fresh.is_stale());
+    assert_eq!(fresh.version(), 2);
+}
+
+#[test]
+fn an_error_without_a_value_is_not_stale() {
+    let registry = LiveConfigRegistry::new();
+    let sink = ConfigUpdateSink::new(registry.clone());
+    sink.set_error("db.url", "no such key");
+    let snapshot = registry.snapshot("db.url");
+    assert_eq!(snapshot.last_error(), Some("no such key"));
+    assert!(!snapshot.is_stale());
+}
+
+#[test]
+fn sink_registry_is_the_shared_registry() {
+    let registry = LiveConfigRegistry::new();
+    let sink = ConfigUpdateSink::new(registry.clone());
+    assert!(sink.registry().set("feature.flag", "on"));
+    assert_eq!(registry.get::<String>("feature.flag").unwrap(), "on");
+}
+
+#[test]
+fn watch_context_exposes_its_profile() {
+    let ctx = r2e_core::config::ConfigWatchContext::new("prod", r2e_core::rt::CancelToken::new());
+    assert_eq!(ctx.profile(), "prod");
+}
+
+#[r2e_core::test]
+async fn receiver_changed_waits_for_a_write() {
+    let registry = LiveConfigRegistry::from_config(
+        &boot_config(&[("db.url", "postgres://boot")]),
+        HashSet::new(),
+    );
+    let handle: LiveConfig<String> = registry.live_config("db.url");
+    let mut rx = handle.subscribe();
+    assert_eq!(rx.snapshot().version(), 1);
+
+    let idle = r2e_core::rt::timeout(std::time::Duration::from_millis(50), rx.changed()).await;
+    assert!(idle.is_err(), "changed() must not resolve without a write");
+
+    registry.set("db.url", "postgres://runtime");
+    rx.changed().await.unwrap();
+    assert_eq!(rx.snapshot().version(), 2);
+}
+
+#[r2e_core::test]
+async fn drive_delivers_the_current_value_then_every_change() {
+    let registry = LiveConfigRegistry::from_config(
+        &boot_config(&[("db.url", "postgres://boot")]),
+        HashSet::new(),
+    );
+    let handle: LiveConfig<String> = registry.live_config("db.url");
+    let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+    let shutdown = r2e_core::rt::CancelToken::new();
+
+    let task = {
+        let seen = seen.clone();
+        let rx = handle.subscribe();
+        let shutdown = shutdown.clone();
+        r2e_core::rt::spawn(async move {
+            rx.drive(shutdown, |value| {
+                seen.lock().unwrap().push(value.unwrap());
+                async {}
+            })
+            .await;
+        })
+    };
+
+    // Wait for the initial delivery before writing.
+    for _ in 0..200 {
+        if !seen.lock().unwrap().is_empty() {
+            break;
+        }
+        r2e_core::rt::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    registry.set("db.url", "postgres://runtime");
+    for _ in 0..200 {
+        if seen.lock().unwrap().len() >= 2 {
+            break;
+        }
+        r2e_core::rt::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    shutdown.cancel();
+    r2e_core::rt::timeout(std::time::Duration::from_secs(1), task)
+        .await
+        .expect("drive stops on shutdown")
+        .unwrap();
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec!["postgres://boot".to_string(), "postgres://runtime".to_string()]
+    );
+}

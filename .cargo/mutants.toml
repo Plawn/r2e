@@ -33,4 +33,12 @@ exclude_re = [
   "::poll_ready -> ",
   # Log-only helpers.
   "warn_unresolved_ip",
+  # serde `size_hint`: a pre-allocation hint, never observable in the result.
+  "::size_hint -> ",
+  # Default trait-method bodies returning the empty declaration: every
+  # implementor that declares something overrides them (generated code), so
+  # the default itself is only ever the "nothing declared" answer.
+  "replace (Bean|AsyncBean|Producer|ContextConstruct|ServiceComponent)::config_keys -> ",
+  "replace (DecoratorSpec|ServiceComponent)::config_sections -> ",
+  "replace ConfigProperties::properties_metadata -> ",
 ]

@@ -143,3 +143,13 @@ fn test_property_meta_env_var() {
     let url_meta = meta.iter().find(|m| m.key == "url").unwrap();
     assert_eq!(url_meta.env_var.as_deref(), Some("TEST_R2E_DATABASE_URL"));
 }
+
+#[test]
+fn current_env_overlay_keys_maps_r2e_vars() {
+    let _env = crate::support::env_lock();
+    crate::support::set_env("R2E_MUTANTS_PROBE_KEY", "1");
+    let keys = R2eConfig::current_env_overlay_keys();
+    crate::support::remove_env("R2E_MUTANTS_PROBE_KEY");
+    assert!(keys.iter().any(|k| k == "mutants.probe.key"), "{keys:?}");
+    assert!(keys.iter().all(|k| !k.is_empty()));
+}

@@ -244,7 +244,7 @@ fn a_self_containing_variable_is_a_named_error() {
     let err = result.unwrap_err();
     assert!(
         matches!(&err, ConfigError::Load(msg)
-            if msg.contains("TEST_R2E_1472_SELF -> TEST_R2E_1472_SELF")),
+            if msg.starts_with("Placeholder cycle TEST_R2E_1472_SELF -> TEST_R2E_1472_SELF in:")),
         "expected a cycle error naming the chain, got: {err}"
     );
 }
@@ -330,4 +330,31 @@ fn unclosed_nested_placeholder_is_an_error() {
     let _env = crate::support::env_lock();
     let err = resolve("${TEST_R2E_1472_UNSET:${OTHER}").unwrap_err();
     assert!(matches!(&err, ConfigError::Load(msg) if msg.contains("Unclosed placeholder")));
+}
+
+#[test]
+fn a_dollar_without_brace_in_a_default_is_literal() {
+    let _env = crate::support::env_lock();
+    crate::support::remove_env("TEST_R2E_1472_UNSET");
+    assert_eq!(resolve("${TEST_R2E_1472_UNSET:cost$5}").unwrap(), "cost$5");
+}
+
+#[test]
+fn a_chain_deeper_than_the_limit_is_an_error() {
+    let _env = crate::support::env_lock();
+    // D0 -> D1 -> … -> D40: no cycle, but deeper than the 32-level limit.
+    let vars: Vec<String> = (0..=40).map(|i| format!("TEST_R2E_DEPTH_{i}")).collect();
+    for i in 0..40 {
+        crate::support::set_env(&vars[i], &format!("${{{}}}", vars[i + 1]));
+    }
+    crate::support::set_env(&vars[40], "bottom");
+    let result = resolve(&format!("${{{}}}", vars[0]));
+    for var in &vars {
+        crate::support::remove_env(var);
+    }
+    let err = result.unwrap_err();
+    assert!(
+        matches!(&err, ConfigError::Load(msg) if msg.starts_with("Placeholder cycle")),
+        "expected the depth limit to stop the chain, got: {err}"
+    );
 }

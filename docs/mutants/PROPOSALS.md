@@ -71,3 +71,24 @@ real hangs and count as caught.
 
 Lot 1 → 2 → 3.1/3.4/4.1/4.3/5.1/5.2 (all S, ~150 mutants for a few days)
 → 3.2/3.3/4.2 → Lot 6 by area.
+
+## r2e-core follow-up (2026-11-30)
+
+The r2e-core mutants left after lots 1–5, one PR per area. Each area is
+re-run in place over its old missed lines (`--re` per line).
+
+| area | status | left missed (equivalent) |
+|---|---|---|
+| config + live config (`config/*.rs`) | 40 caught, 1 timeout | see below |
+
+Equivalent mutants kept as missed (one each, not worth an `exclude_re`):
+
+- `config/loader.rs` `Flat::insert` `&&`→`||`: records the YAML path of
+  more keys; a recorded unambiguous path rebuilds the same tree.
+- `config/tree.rs` `is_index` → `true`: only read by `insert_path` to mark a
+  node keyed, and a keyed node with non-index children is a map anyway.
+- `config/secrets.rs` `closing_brace` `i += 1` after `${` → `*=`: the `{`
+  is then scanned on the next turn and matches no arm.
+
+`size_hint` and default `config_keys`/`config_sections`/
+`properties_metadata` bodies are now in `exclude_re`.

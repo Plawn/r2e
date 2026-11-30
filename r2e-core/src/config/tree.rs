@@ -80,9 +80,6 @@ fn below<'a>(path: &'a [Segment], prefix: &str) -> Option<&'a [Segment]> {
         if consumed == prefix.len() {
             return Some(&path[i + 1..]);
         }
-        if consumed > prefix.len() {
-            return None;
-        }
         consumed += 1; // the joining dot
     }
     None
