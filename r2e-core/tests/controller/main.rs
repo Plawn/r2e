@@ -19,6 +19,7 @@ mod live_config;
 mod peer_addr;
 mod proxy_routes;
 mod route_meta;
+mod schema_contracts;
 mod scope;
 mod streaming_meta;
 mod tuple;
