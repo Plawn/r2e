@@ -12,8 +12,8 @@ use serde_json::{json, Value};
 
 use crate::backends::mini_endpoint;
 use crate::fixtures::{
-    initialize_auth, offline_auth, post_auth, secured_app_with, secured_plugin_app, send,
-    test_jwt, tool_names, tools_call_auth, tools_list_auth, ISSUER, RESOURCE,
+    initialize_auth, offline_auth, post_auth, secured_app_with, secured_plugin_app, send, test_jwt,
+    tool_names, tools_call_auth, tools_list_auth, ISSUER, RESOURCE,
 };
 use crate::support;
 
@@ -88,7 +88,10 @@ async fn hosted_callback_gets_the_saas_client() {
 
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["client_id"], "mcp-saas");
-    assert_eq!(body["redirect_uris"], json!([CLAUDE, "https://dust.tt/oauth/cb"]));
+    assert_eq!(
+        body["redirect_uris"],
+        json!([CLAUDE, "https://dust.tt/oauth/cb"])
+    );
     // No per-entry scope policy: the advertised scopes, unchanged.
     assert_eq!(body["scope"], "mcp mcp:read mcp:write");
 }
@@ -98,7 +101,10 @@ async fn loopback_redirect_gets_the_local_cli_client() {
     let router = secured_app_with(multi_auth()).await;
     let (status, body) = register(
         &router,
-        &["http://127.0.0.1:51234/callback", "http://localhost:8080/cb"],
+        &[
+            "http://127.0.0.1:51234/callback",
+            "http://localhost:8080/cb",
+        ],
     )
     .await;
 
@@ -152,6 +158,13 @@ async fn a_redirect_no_client_covers_is_refused() {
         let (status, body) = register(&router, uris).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{uris:?}: {body}");
         assert_eq!(body["error"], "invalid_redirect_uri");
+        // Not the "split across clients" diagnosis: no client knows the URI.
+        assert_eq!(
+            body["error_description"],
+            "no pre-registered client covers every requested redirect_uri \
+             (`mcp.auth.public-clients`)",
+            "{uris:?}"
+        );
     }
 }
 
@@ -174,7 +187,11 @@ async fn register_raw(router: &r2e_core::http::Routes, body: Value) -> (StatusCo
 async fn a_non_string_redirect_uri_is_refused() {
     let router = secured_app_with(multi_auth()).await;
     // Dropping the `42` would answer for a request the caller did not make.
-    for uris in [json!([CLAUDE, 42]), json!([CLAUDE, null]), json!([["x"], CLAUDE])] {
+    for uris in [
+        json!([CLAUDE, 42]),
+        json!([CLAUDE, null]),
+        json!([["x"], CLAUDE]),
+    ] {
         let (status, body) = register_raw(&router, json!({ "redirect_uris": uris })).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "{body}");
         assert_eq!(body["error"], "invalid_redirect_uri", "{body}");
@@ -188,8 +205,7 @@ async fn the_single_client_form_still_ignores_non_string_redirect_uris() {
         ..offline_auth()
     })
     .await;
-    let (status, body) =
-        register_raw(&router, json!({ "redirect_uris": [CLAUDE, 42] })).await;
+    let (status, body) = register_raw(&router, json!({ "redirect_uris": [CLAUDE, 42] })).await;
     assert_eq!(status, StatusCode::CREATED, "{body}");
     assert_eq!(body["redirect_uris"], json!([CLAUDE]));
 }
@@ -377,7 +393,11 @@ async fn client_id_audience_accepts_exactly_the_declared_clients() {
         ("token-other", "some-other-client", StatusCode::UNAUTHORIZED),
     ] {
         *audience.lock().unwrap() = aud.to_string();
-        assert_eq!(initialize_status(&router, token).await, expected, "aud `{aud}`");
+        assert_eq!(
+            initialize_status(&router, token).await,
+            expected,
+            "aud `{aud}`"
+        );
     }
 }
 
@@ -546,6 +566,25 @@ async fn allowed_scopes_cap_the_effective_scopes() {
     let names = tool_names(&tools_list_auth(&router, "/mcp", &session, &token).await);
     assert!(names.contains(&"write_data".to_string()), "{names:?}");
     let call = tools_call_auth(&router, "/mcp", &session, &token, "write_data", json!({})).await;
+    assert!(call.get("error").is_none(), "{call}");
+}
+
+/// A token carrying ONLY scopes outside the client's cap keeps none of
+/// them: `flexible` (any of `mcp:admin`/`mcp:write`) is refused.
+#[r2e_core::test]
+async fn allowed_scopes_strip_a_grant_with_no_allowed_scope() {
+    let router = secured_app_with(enforcing()).await;
+    let token = token_for("mcp-local-cli", &["mcp:write"]);
+    let session = initialize_auth(&router, "/mcp", &token).await;
+    let names = tool_names(&tools_list_auth(&router, "/mcp", &session, &token).await);
+    assert!(!names.contains(&"flexible".to_string()), "{names:?}");
+    let call = tools_call_auth(&router, "/mcp", &session, &token, "flexible", json!({})).await;
+    assert_eq!(call["error"]["data"], "forbidden", "{call}");
+
+    // Uncapped client, same grant: allowed.
+    let token = token_for("mcp-saas", &["mcp:write"]);
+    let session = initialize_auth(&router, "/mcp", &token).await;
+    let call = tools_call_auth(&router, "/mcp", &session, &token, "flexible", json!({})).await;
     assert!(call.get("error").is_none(), "{call}");
 }
 

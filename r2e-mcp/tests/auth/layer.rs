@@ -338,3 +338,17 @@ async fn unreachable_jwks_gets_503_without_challenge() {
         ("unauthorized", "authorization server unavailable")
     );
 }
+
+/// Challenge parameters are quoted strings: quotes and backslashes are
+/// escaped, control characters (not representable in a header) dropped.
+#[test]
+fn challenge_values_escape_quotes_and_drop_control_characters() {
+    let value = r2e_mcp::auth::error::www_authenticate(&[
+        ("error", "invalid_token"),
+        ("error_description", "a\tb\n\"c\\d"),
+    ]);
+    assert_eq!(
+        value.to_str().unwrap(),
+        r#"Bearer error="invalid_token", error_description="ab\"c\\d""#
+    );
+}

@@ -599,3 +599,107 @@ async fn coalesced_concurrent_misses_all_share_one_identity() {
         );
     }
 }
+
+// ── Singleflight table bound ───────────────────────────────────────────────
+
+fn requests_for(log: &Mutex<Vec<String>>, token: &str) -> usize {
+    let needle = format!("token={token}&");
+    let tail = format!("token={token}");
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.contains(&needle) || r.ends_with(&tail))
+        .count()
+}
+
+/// A cancelled validation leaves a dead slot in the flight table; at the
+/// cap, the next miss prunes it and coalesces as usual instead of losing
+/// coalescing to a slot nobody holds.
+#[r2e_core::test]
+async fn a_cancelled_flight_does_not_block_coalescing_at_the_cap() {
+    let (base, log) = mini_endpoint(|_| (200, active_response())).await;
+    let backend =
+        introspection_backend(&format!("{base}/introspect")).with_cache(Duration::from_secs(60), 1);
+
+    // Polled once (flight registered, request started), then dropped.
+    let _ = r2e_core::rt::timeout(Duration::ZERO, backend.validate("tok-a")).await;
+
+    let (b1, b2) = r2e_core::rt::join!(backend.validate("tok-b"), backend.validate("tok-b"));
+    assert!(b1.is_ok() && b2.is_ok());
+    assert_eq!(requests_for(&log, "tok-b"), 1, "{:?}", log.lock().unwrap());
+}
+
+/// With the cap reached by a live flight, another token validates on its
+/// own (no coalescing) instead of growing the table; the live flight still
+/// coalesces its own waiters.
+#[r2e_core::test]
+async fn a_full_flight_table_validates_new_tokens_uncoalesced() {
+    let (base, log) = mini_endpoint(|_| (200, active_response())).await;
+    let backend =
+        introspection_backend(&format!("{base}/introspect")).with_cache(Duration::from_secs(60), 1);
+
+    let (a1, b1, b2, a2) = r2e_core::rt::join!(
+        backend.validate("tok-a"),
+        backend.validate("tok-b"),
+        backend.validate("tok-b"),
+        backend.validate("tok-a"),
+    );
+    assert!(a1.is_ok() && b1.is_ok() && b2.is_ok() && a2.is_ok());
+    assert_eq!(requests_for(&log, "tok-a"), 1, "{:?}", log.lock().unwrap());
+    assert_eq!(requests_for(&log, "tok-b"), 2, "{:?}", log.lock().unwrap());
+}
+
+/// `exp` is inclusive: a token expiring this very second (zero leeway) is
+/// still accepted. The IdP stamps `exp = now`; across a second boundary
+/// the token is legitimately expired, so a few attempts are allowed.
+#[r2e_core::test]
+async fn introspection_accepts_a_token_expiring_this_second() {
+    let (base, _log) = mini_endpoint(|_| {
+        let mut body = active_response();
+        body["exp"] = unix_now().into();
+        (200, body)
+    })
+    .await;
+    let backend = introspection_backend(&format!("{base}/introspect")).with_leeway(0);
+    let mut accepted = false;
+    for i in 0..5 {
+        if backend.validate(&format!("edge-{i}")).await.is_ok() {
+            accepted = true;
+            break;
+        }
+    }
+    assert!(accepted, "a token with exp == now must be accepted");
+}
+
+/// Re-inserting a token that is already cached (two uncoalesced validations
+/// of the same token, the flight table being full) overwrites its entry: it
+/// never evicts another live entry.
+#[r2e_core::test]
+async fn re_inserting_a_cached_token_evicts_nothing_else() {
+    let (base, log) = mini_endpoint(|_| (200, active_response())).await;
+    let backend =
+        introspection_backend(&format!("{base}/introspect")).with_cache(Duration::from_secs(60), 2);
+
+    // tok-c and tok-e fill the flight table; both tok-d validate alone.
+    let results = r2e_core::rt::join!(
+        backend.validate("tok-c"),
+        backend.validate("tok-e"),
+        backend.validate("tok-d"),
+        backend.validate("tok-d"),
+    );
+    assert!(results.0.is_ok() && results.1.is_ok() && results.2.is_ok() && results.3.is_ok());
+    assert_eq!(requests_for(&log, "tok-d"), 2, "{:?}", log.lock().unwrap());
+
+    // Inserted in completion order c, e, d, d (the endpoint answers one
+    // connection at a time): the first tok-d insert evicts tok-c, the
+    // second only overwrites tok-d — tok-e is still cached.
+    let before = log.lock().unwrap().len();
+    backend.validate("tok-e").await.unwrap();
+    backend.validate("tok-d").await.unwrap();
+    assert_eq!(
+        log.lock().unwrap().len(),
+        before,
+        "{:?}",
+        log.lock().unwrap()
+    );
+}

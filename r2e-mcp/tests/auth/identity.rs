@@ -518,3 +518,23 @@ async fn roles_gate_a_tool_on_the_principal() {
     let denied = tools_call_auth(&router, "/mcp", &session, &user, "admin_tool", json!({})).await;
     assert_eq!(denied["error"]["data"], "forbidden", "{denied}");
 }
+
+/// `#[roles]`/`#[guard]` read an `McpPrincipal` through `r2e_core::Identity`:
+/// every accessor delegates to the wrapped `AuthenticatedUser`.
+#[test]
+fn principal_identity_accessors_delegate_to_the_user() {
+    let claims = r2e_core::StandardClaims {
+        sub: "alice".into(),
+        email: Some("alice@example.org".into()),
+        ..Default::default()
+    };
+    let principal = McpPrincipal::trusted(AuthenticatedUser::from_claims(claims), []);
+    assert_eq!(r2e_core::Identity::sub(&principal), "alice");
+    assert_eq!(
+        r2e_core::Identity::email(&principal),
+        Some("alice@example.org")
+    );
+    let claims = r2e_core::Identity::claims(&principal).expect("claims");
+    assert_eq!(claims.sub, "alice");
+    assert_eq!(claims.email.as_deref(), Some("alice@example.org"));
+}

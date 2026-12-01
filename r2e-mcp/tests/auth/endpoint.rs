@@ -327,7 +327,10 @@ fn challenges(headers: &HeaderMap) -> Vec<String> {
         .collect()
 }
 
-async fn initialize_raw(router: &Routes, headers: &[(&str, &str)]) -> (StatusCode, HeaderMap, String) {
+async fn initialize_raw(
+    router: &Routes,
+    headers: &[(&str, &str)],
+) -> (StatusCode, HeaderMap, String) {
     let mut all = vec![
         ("content-type", "application/json"),
         ("accept", "application/json, text/event-stream"),
@@ -468,33 +471,49 @@ async fn challenges_are_parsed_per_rfc_9110_before_completion() {
         (
             "two challenges in one value: the Bearer gets the metadata, not the Basic",
             vec![r#"Bearer error="invalid_token", Basic realm="legacy""#],
-            vec![format!("Bearer error=\"invalid_token\", {prm}"), r#"Basic realm="legacy""#.into()],
+            vec![
+                format!("Bearer error=\"invalid_token\", {prm}"),
+                r#"Basic realm="legacy""#.into(),
+            ],
         ),
         (
             "same, Basic first",
             vec![r#"Basic realm="legacy", Bearer realm="api""#],
-            vec![r#"Basic realm="legacy""#.into(), format!("Bearer realm=\"api\", {prm}")],
+            vec![
+                r#"Basic realm="legacy""#.into(),
+                format!("Bearer realm=\"api\", {prm}"),
+            ],
         ),
         (
             "resource_metadata inside a quoted value is not the parameter",
             vec![r#"Bearer realm="resource_metadata=legacy""#],
-            vec![format!("Bearer realm=\"resource_metadata=legacy\", {prm}"), basic.into()],
+            vec![
+                format!("Bearer realm=\"resource_metadata=legacy\", {prm}"),
+                basic.into(),
+            ],
         ),
         (
             "parameter names are case-insensitive",
             vec![r#"Bearer RESOURCE_METADATA="https://example.org/meta""#],
-            vec![r#"Bearer RESOURCE_METADATA="https://example.org/meta""#.into(), basic.into()],
+            vec![
+                r#"Bearer RESOURCE_METADATA="https://example.org/meta""#.into(),
+                basic.into(),
+            ],
         ),
         (
             "whitespace around = is accepted",
             vec![r#"Bearer resource_metadata = "https://example.org/meta""#],
-            vec![r#"Bearer resource_metadata = "https://example.org/meta""#.into(), basic.into()],
+            vec![
+                r#"Bearer resource_metadata = "https://example.org/meta""#.into(),
+                basic.into(),
+            ],
         ),
         (
             "whitespace before = on a later parameter keeps it a parameter",
             vec![r#"Bearer error="invalid_token", resource_metadata = "https://example.org/meta""#],
             vec![
-                r#"Bearer error="invalid_token", resource_metadata = "https://example.org/meta""#.into(),
+                r#"Bearer error="invalid_token", resource_metadata = "https://example.org/meta""#
+                    .into(),
                 basic.into(),
             ],
         ),
@@ -509,12 +528,34 @@ async fn challenges_are_parsed_per_rfc_9110_before_completion() {
         (
             "a quoted comma does not split the challenge",
             vec![r#"Bearer error_description="expired, renew it""#],
-            vec![format!("Bearer error_description=\"expired, renew it\", {prm}"), basic.into()],
+            vec![
+                format!("Bearer error_description=\"expired, renew it\", {prm}"),
+                basic.into(),
+            ],
         ),
         (
             "an escaped quote stays inside the quoted string",
             vec![r#"Bearer error_description="say \"hi\", ok""#],
-            vec![format!("Bearer error_description=\"say \\\"hi\\\", ok\", {prm}"), basic.into()],
+            vec![
+                format!("Bearer error_description=\"say \\\"hi\\\", ok\", {prm}"),
+                basic.into(),
+            ],
+        ),
+        (
+            "a single escaped quote does not close the quoted string",
+            vec![r#"Bearer error_description="a \" b, c", realm="x""#],
+            vec![
+                format!("Bearer error_description=\"a \\\" b, c\", realm=\"x\", {prm}"),
+                basic.into(),
+            ],
+        ),
+        (
+            "a backslash outside quotes escapes nothing: the comma still splits",
+            vec![r#"Bearer realm=a\, Basic realm="x""#],
+            vec![
+                format!("Bearer realm=a\\, {prm}"),
+                r#"Basic realm="x""#.into(),
+            ],
         ),
         (
             "an unknown scheme is kept and both mcp.auth challenges are appended",
@@ -524,12 +565,20 @@ async fn challenges_are_parsed_per_rfc_9110_before_completion() {
         (
             "a token68 challenge is a challenge, not a parameter",
             vec![r#"Bearer realm="api""#, "Negotiate YWJj="],
-            vec![format!("Bearer realm=\"api\", {prm}"), "Negotiate YWJj=".into(), basic.into()],
+            vec![
+                format!("Bearer realm=\"api\", {prm}"),
+                "Negotiate YWJj=".into(),
+                basic.into(),
+            ],
         ),
         (
             "a parameter before any scheme is kept verbatim",
             vec![r#"realm="orphan""#],
-            vec![r#"realm="orphan""#.into(), format!("Bearer {prm}"), basic.into()],
+            vec![
+                r#"realm="orphan""#.into(),
+                format!("Bearer {prm}"),
+                basic.into(),
+            ],
         ),
         (
             "scheme matching is case-insensitive",

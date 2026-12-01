@@ -3,8 +3,9 @@
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use r2e_core::http::{Body, HeaderMap, Routes, StatusCode};
+use r2e_core::prelude::*;
 use r2e_mcp::auth::{McpAuthConfig, McpBasicAuthConfig};
-use r2e_mcp::McpServer;
+use r2e_mcp::{AppBuilderMcpExt, McpServer};
 use serde_json::{json, Value};
 
 use crate::fixtures::{
@@ -292,6 +293,77 @@ async fn an_empty_password_is_a_boot_error() {
 #[should_panic(expected = "mcp.auth.issuer must not be empty")]
 async fn neither_issuer_nor_basic_is_a_boot_error() {
     let _ = basic_only_app(McpAuthConfig::default()).await;
+}
+
+#[r2e_core::test]
+#[should_panic(expected = "mcp.auth.basic.realm must be a non-empty printable string")]
+async fn a_control_character_in_the_realm_is_a_boot_error() {
+    // A realm is echoed in the challenge: a control character would be a
+    // header-injection vector even though the realm is not empty.
+    let _ = basic_only_app(McpAuthConfig {
+        basic: Some(McpBasicAuthConfig {
+            realm: Some("bad\nrealm".into()),
+            ..basic_section()
+        }),
+        ..Default::default()
+    })
+    .await;
+}
+
+/// Echoes the claims the Basic principal carries.
+#[controller]
+pub struct BasicClaimsProbe;
+
+#[routes]
+impl BasicClaimsProbe {
+    /// The principal's claim set, one field per line.
+    #[tool]
+    async fn claims(&self, #[inject(identity)] principal: r2e_mcp::McpPrincipal) -> String {
+        let claims = &principal.user.claims;
+        format!(
+            "sub={} preferred_username={:?} scope={:?}",
+            claims.sub, claims.preferred_username, claims.scope
+        )
+    }
+}
+
+async fn claims_of(scopes: Option<Vec<String>>) -> String {
+    let router = r2e_core::AppBuilder::new()
+        .plugin(McpServer::new().with_auth(McpAuthConfig {
+            basic: Some(McpBasicAuthConfig {
+                scopes,
+                ..basic_section()
+            }),
+            ..Default::default()
+        }))
+        .build_state()
+        .await
+        .register_mcp_service::<BasicClaimsProbe>()
+        .build();
+    let auth = basic(USER, PASSWORD);
+    let session = initialize_basic(&router, &auth).await;
+    let reply = call(&router, &session, &auth, "claims").await;
+    reply["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap_or_else(|| panic!("no text: {reply}"))
+        .to_string()
+}
+
+/// The Basic principal's claims mirror the configured section: `sub` and
+/// `preferred_username` are the user-id, `scope` the space-joined scopes —
+/// absent, not empty, when none are configured.
+#[r2e_core::test]
+async fn the_basic_principal_carries_the_configured_claims() {
+    assert_eq!(
+        claims_of(Some(vec!["mcp:read".into(), "mcp:write".into()])).await,
+        format!(
+            "sub={USER} preferred_username=Some(\"{USER}\") scope=Some(\"mcp:read mcp:write\")"
+        )
+    );
+    assert_eq!(
+        claims_of(None).await,
+        format!("sub={USER} preferred_username=Some(\"{USER}\") scope=None")
+    );
 }
 
 // ── Basic next to OAuth ────────────────────────────────────────────────────

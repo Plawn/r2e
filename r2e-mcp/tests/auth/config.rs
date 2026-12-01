@@ -46,6 +46,18 @@ async fn introspection_without_client_credentials_is_a_boot_error() {
     .await;
 }
 
+/// Half a confidential client is no client: the secret alone is missing.
+#[r2e_core::test]
+#[should_panic(expected = "introspection requires a confidential client")]
+async fn introspection_with_a_client_id_but_no_secret_is_a_boot_error() {
+    let _ = secured_app_with(McpAuthConfig {
+        token_validation: Some(TokenValidationMode::Introspection),
+        client_id: Some("rs-client".to_string()),
+        ..offline_auth()
+    })
+    .await;
+}
+
 #[tokio::test]
 #[should_panic(expected = "an explicit `mcp.auth.introspection-endpoint`")]
 async fn offline_introspection_requires_an_explicit_endpoint() {
@@ -440,4 +452,58 @@ async fn port_wildcard_origins_boot() {
         .plugin(McpServer::new())
         .build_state()
         .await;
+}
+
+// ── Default CORS origins ───────────────────────────────────────────────────
+
+async fn preflight_allow_origin(profile: &str, origin: &str) -> Option<String> {
+    let router = AppBuilder::new()
+        .with_profile(profile)
+        .load_config::<()>()
+        .plugin(McpServer::new())
+        .build_state()
+        .await
+        .register_mcp_service::<crate::observability::OpenTools>()
+        .build();
+    let (_, headers, _) = fixtures::send(
+        &router,
+        "OPTIONS",
+        "/mcp",
+        &[
+            ("origin", origin),
+            ("access-control-request-method", "POST"),
+        ],
+        r2e_core::http::Body::empty(),
+    )
+    .await;
+    headers
+        .get("access-control-allow-origin")
+        .map(|v| v.to_str().unwrap().to_string())
+}
+
+/// Unset `mcp.cors.allowed-origins`: Claude's origins always, localhost on
+/// any port only under the `dev` profile.
+#[r2e_core::test]
+async fn default_cors_origins_add_localhost_only_under_dev() {
+    for profile in ["dev", "prod"] {
+        assert_eq!(
+            preflight_allow_origin(profile, "https://claude.ai")
+                .await
+                .as_deref(),
+            Some("https://claude.ai"),
+            "{profile}"
+        );
+    }
+    for origin in ["http://localhost:5173", "http://127.0.0.1:6274"] {
+        assert_eq!(
+            preflight_allow_origin("dev", origin).await.as_deref(),
+            Some(origin),
+            "dev: {origin}"
+        );
+        assert_eq!(
+            preflight_allow_origin("prod", origin).await,
+            None,
+            "prod: {origin}"
+        );
+    }
 }
