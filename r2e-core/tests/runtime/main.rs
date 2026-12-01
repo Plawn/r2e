@@ -15,6 +15,7 @@ mod shutdown_budget;
 mod tcp_nodelay;
 mod tracing_config;
 mod worker_scopes;
+mod worker_runtime;
 mod worker_services;
 #[cfg(feature = "ws")]
 mod ws_shutdown;
