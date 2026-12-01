@@ -580,3 +580,21 @@ fn attach_reuseport_cbpf_is_refused_off_linux() {
 fn _counter_service_is_a_valid_factory(mail: Mailboxes<Cmd>) -> PerWorkerServiceFactory {
     counter_service(mail)
 }
+
+/// The guard's plain `Drop` is the safety net for a worker whose services
+/// never shut down: it empties the slot and counts the drop.
+#[r2e_core::test(flavor = "current_thread")]
+async fn worker_local_guard_drop_releases_the_instance() {
+    let local: WorkerLocal<Cell<u64>> = WorkerLocal::new(|_| async { Ok(Cell::new(7)) });
+    assert_eq!(local.type_name(), std::any::type_name::<Cell<u64>>());
+
+    let ctx = WorkerContext::new(0, 1, None, r2e_core::rt::CancelToken::new());
+    let guard = local.install(ctx).await.unwrap();
+    assert!(local.is_installed());
+    assert_eq!(local.instances(), 1);
+
+    drop(guard);
+    assert!(!local.is_installed(), "dropping the guard empties the slot");
+    assert_eq!(local.dropped(), 1);
+    assert_eq!(local.instances(), 0);
+}

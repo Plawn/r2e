@@ -179,3 +179,16 @@ async fn collected_route_metadata_carries_the_mounted_path() {
         "an unprefixed leftover would publish a route nobody serves: {paths:?}"
     );
 }
+
+// ── join_path_prefix ────────────────────────────────────────────────────────
+
+#[test]
+fn join_path_prefix_inserts_exactly_one_slash() {
+    use r2e_core::di::module::join_path_prefix;
+    assert_eq!(join_path_prefix("/api", "/users"), "/api/users");
+    assert_eq!(join_path_prefix("/api/", "/users"), "/api/users");
+    assert_eq!(join_path_prefix("/api", "users"), "/api/users");
+    assert_eq!(join_path_prefix("/api", ""), "/api");
+    assert_eq!(join_path_prefix("/api", "/"), "/api");
+    assert_eq!(join_path_prefix("", "/"), "/");
+}

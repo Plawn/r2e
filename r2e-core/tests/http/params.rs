@@ -225,3 +225,13 @@ async fn rejection_projects_to_the_default_json_envelope() {
         "body: {body}"
     );
 }
+
+#[test]
+fn param_error_converts_into_its_400_projection() {
+    let err = ParamError {
+        location: r2e_core::web::params::ParamLocation::Query,
+        message: "invalid `limit`".into(),
+    };
+    let response = r2e_core::http::Response::from(err);
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}

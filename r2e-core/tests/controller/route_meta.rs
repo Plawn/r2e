@@ -258,3 +258,15 @@ fn status_attribute_declares_another_status() {
     assert_eq!(route(&routes, "POST", "/meta/created").response_status, 201);
     assert_eq!(route(&routes, "DELETE", "/meta/gone").response_status, 204);
 }
+
+#[test]
+fn meta_registry_push_appends_to_the_type_slot() {
+    let mut registry = MetaRegistry::new();
+    registry.push(1u8);
+    registry.extend([2u8, 3]);
+    registry.push(4u8);
+    registry.push("other type");
+    assert_eq!(registry.take::<u8>(), [1, 2, 3, 4]);
+    assert_eq!(registry.take::<&str>(), ["other type"]);
+    assert!(registry.take::<u8>().is_empty(), "take empties the slot");
+}

@@ -53,6 +53,20 @@ async fn dev_reload_ping() {
     let json: serde_json::Value = serde_json::from_str(&body).unwrap();
     assert!(json["boot_time"].is_number());
     assert_eq!(json["status"], "ok");
+    // Unix milliseconds of the process boot, and the same on every ping.
+    let boot = json["boot_time"].as_u64().unwrap();
+    assert!(boot > 1_600_000_000_000, "boot_time is unix millis: {boot}");
+    let (_, again) = send_get(router_again().await, "/__r2e_dev/ping").await;
+    let again: serde_json::Value = serde_json::from_str(&again).unwrap();
+    assert_eq!(again["boot_time"].as_u64(), Some(boot));
+}
+
+async fn router_again() -> Routes {
+    AppBuilder::new()
+        .plugin(DevReload)
+        .build_state()
+        .await
+        .build()
 }
 
 // ── E.1 CORS Plugin ──────────────────────────────────────────────────────
@@ -493,4 +507,27 @@ fn resolver_builder_fields_override_file_fields_individually() {
     assert_eq!(s.methods.as_deref().map(|m| m.len()), Some(1));
     assert!(s.headers.is_none());
     assert!(!s.allow_credentials);
+}
+
+#[r2e_core::test]
+async fn cors_custom_installs_the_given_layer() {
+    use r2e_core::http::layers::cors::CorsLayer;
+    use r2e_core::http::HeaderValue;
+
+    let layer = CorsLayer::new().allow_origin(HeaderValue::from_static("https://custom.example"));
+    let router = AppBuilder::new()
+        .plugin(Health)
+        .plugin(Cors::custom(layer))
+        .build_state()
+        .await
+        .build();
+    let resp = raw_get_with(router, "/health", &[("origin", "https://custom.example")]).await;
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get("access-control-allow-origin")
+            .and_then(|v| v.to_str().ok()),
+        Some("https://custom.example"),
+        "the hand-built layer is installed as-is, not the settings-derived one"
+    );
 }

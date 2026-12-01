@@ -288,3 +288,37 @@ async fn circular_lazy_dependency_panics_with_cycle_trace() {
     );
     assert!(msg.contains("CycleLazyA") && msg.contains("CycleLazyB"));
 }
+
+// ── Resolution guard ────────────────────────────────────────────────────────
+
+#[derive(Clone)]
+struct SoloLazy;
+
+impl Bean for SoloLazy {
+    type Error = ::std::convert::Infallible;
+    type Deps = TNil;
+    const LAZY: bool = true;
+    fn dependencies() -> Vec<(TypeId, &'static str)> {
+        vec![]
+    }
+    fn build(_ctx: &BeanContext) -> ::std::result::Result<Self, Self::Error> {
+        Ok(SoloLazy)
+    }
+}
+
+/// A finished lazy resolution leaves the per-thread "resolving" stack as it
+/// found it: resolving the same type again on the same thread (from another
+/// context, so the slot is cold) is not a cycle.
+#[r2e_core::test]
+async fn a_finished_lazy_resolution_is_not_a_cycle_for_the_next_one() {
+    let mut first = BeanRegistry::new();
+    first.register::<SoloLazy>();
+    let first = first.resolve().await.unwrap();
+    let mut second = BeanRegistry::new();
+    second.register::<SoloLazy>();
+    let second = second.resolve().await.unwrap();
+
+    // Same thread, no await in between: both resolutions share the stack.
+    let _ = first.get::<SoloLazy>();
+    let _ = second.get::<SoloLazy>();
+}

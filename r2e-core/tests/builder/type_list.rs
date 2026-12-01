@@ -219,3 +219,12 @@ async fn build_bean_state_wraps_the_materialized_list() {
     assert_eq!(state.get::<Alpha>(), Alpha(7));
     assert_eq!(state.head, Gamma(false));
 }
+
+#[test]
+fn arc_state_delegates_bean_lookup() {
+    // gRPC interceptors get `Arc<state>`: the same lookups must see through it.
+    let state = std::sync::Arc::new(BeanState::new(sample_state()));
+    assert_eq!(state.bean::<Beta>(), Some(Beta("two".into())));
+    assert!(state.lookup_bean(std::any::TypeId::of::<Alpha>()).is_some());
+    assert_eq!(state.bean::<u8>(), None);
+}
