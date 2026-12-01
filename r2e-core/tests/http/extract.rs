@@ -77,3 +77,28 @@ fn plain_axum_extractor_route_is_unambiguous() {
     // under the `ViaAxum` bridge (NOT through `ViaOpt`).
     assert_unambiguous_extractor::<TestState, Option<MatchedPath>, _>();
 }
+
+#[test]
+fn request_head_exposes_the_path_and_the_query_string() {
+    use r2e_core::http::{Extensions, Method, Uri};
+    use r2e_core::web::request_head::RequestHead;
+
+    let method = Method::GET;
+    let headers = HeaderMap::new();
+    let extensions = Extensions::new();
+    let with_query: Uri = "/items?page=2&q=x".parse().unwrap();
+    let head = RequestHead {
+        method: &method,
+        uri: &with_query,
+        headers: &headers,
+        extensions: &extensions,
+        path_params: r2e_core::PathParams::EMPTY,
+        peer_addr: None,
+    };
+    assert_eq!(head.path(), "/items");
+    assert_eq!(head.query_string(), Some("page=2&q=x"));
+
+    let bare: Uri = "/items".parse().unwrap();
+    let head = RequestHead { uri: &bare, ..head };
+    assert_eq!(head.query_string(), None);
+}

@@ -34,6 +34,31 @@ impl Plugin for NoProvider {
     }
 }
 
+/// `NoProvider` opted in to the all-pinned skip: with nothing to provide,
+/// "every provision is pinned" is vacuously true and must not cancel `build`.
+struct SkippableNoProvider {
+    probe: BuildProbe,
+}
+
+impl Plugin for SkippableNoProvider {
+    type Provided = ();
+    type Deps = ();
+    type Config = ();
+    type Controllers = ();
+
+    const SKIP_BUILD_WHEN_ALL_PINNED: bool = true;
+
+    async fn build(
+        self,
+        _deps: (),
+        _config: Option<()>,
+        _ctx: &mut PluginBuildContext,
+    ) -> Result<(), PluginBuildError> {
+        self.probe.mark();
+        Ok(())
+    }
+}
+
 struct SingleProvider;
 
 impl Plugin for SingleProvider {
@@ -132,6 +157,21 @@ async fn empty_provided_still_runs_build() {
         .build_state()
         .await;
     assert!(probe.ran(), "a Provided = () plugin must still build");
+}
+
+#[r2e_core::test]
+async fn empty_provided_still_runs_build_when_skippable() {
+    let probe = BuildProbe::default();
+    let _app = AppBuilder::new()
+        .plugin(SkippableNoProvider {
+            probe: probe.clone(),
+        })
+        .build_state()
+        .await;
+    assert!(
+        probe.ran(),
+        "an empty Provided tuple never takes the all-pinned skip"
+    );
 }
 
 #[r2e_core::test]

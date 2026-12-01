@@ -671,3 +671,33 @@ async fn the_keep_alive_layer_preserves_the_body_size_hint() {
         "the graph-carrying body must forward the inner size hint"
     );
 }
+
+#[r2e_core::test]
+async fn the_keep_alive_layer_preserves_end_of_stream() {
+    // An empty body is complete before the first poll; the wrapper must say
+    // so, or hyper waits for a frame that never comes to frame the response.
+    use http_body::Body as _;
+
+    let app = AppBuilder::new()
+        .provide(Alpha(1))
+        .build_state()
+        .await
+        .merge_router(
+            r2e_core::http::Routes::new()
+                .route("/empty", r2e_core::http::routing::get(|_, _| async { "" })),
+        );
+
+    let response = crate::support::raw(
+        app.build(),
+        "GET",
+        "/empty",
+        &[],
+        r2e_core::http::Body::empty(),
+    )
+    .await;
+
+    assert!(
+        response.body().is_end_stream(),
+        "the graph-carrying body must forward the inner end-of-stream"
+    );
+}

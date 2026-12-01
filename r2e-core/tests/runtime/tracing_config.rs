@@ -230,3 +230,13 @@ fn json_section_defaults_to_nested() {
         r2e_core::JsonOptions::default()
     );
 }
+
+#[test]
+fn with_enabled_and_with_format_set_their_knob() {
+    let cfg = TracingConfig::default().with_enabled(false);
+    assert!(!cfg.enabled);
+    assert_eq!(cfg.filter, "info", "the other knobs keep their defaults");
+
+    let cfg = TracingConfig::default().with_format(LogFormat::Json);
+    assert_eq!(cfg.effective_format(), LogFormat::Json);
+}

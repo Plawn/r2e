@@ -5,6 +5,7 @@
 mod support;
 
 mod accessors;
+mod audience;
 mod bean;
 mod config_keys;
 mod controller_level;

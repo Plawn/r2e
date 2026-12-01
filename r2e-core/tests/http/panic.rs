@@ -313,3 +313,19 @@ async fn the_panic_still_travels_the_instrumented_response_path() {
     assert_eq!(summaries[0].level, Level::ERROR);
     assert_eq!(summaries[0].field("status"), Some("500"));
 }
+
+/// `route_label()` is the matched template on the HTTP stack — the bounded
+/// metric label a panic counter shares with the RED series.
+#[r2e_core::test(flavor = "current_thread")]
+async fn the_report_route_label_is_the_matched_template() {
+    let seen: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen_h = Arc::clone(&seen);
+    let hook: PanicHook = Arc::new(move |report| {
+        seen_h.lock().unwrap().push(report.route_label().to_owned());
+    });
+
+    let (_capture, response) = drive("/panic/7", Some(hook)).await;
+
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(seen.lock().unwrap().as_slice(), ["/panic/{id}"]);
+}
