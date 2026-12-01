@@ -107,3 +107,17 @@ fn test_assert_sse_data_fails_on_typed_event() {
 fn test_assert_sse_data_fails_on_wrong_data() {
     sse_response("data: hello\n\n").assert_sse_data("other");
 }
+
+#[test]
+fn finite_stream_yields_its_items_then_ends() {
+    use futures_core::Stream;
+    use std::pin::Pin;
+    use std::task::{Context, Poll, Waker};
+
+    let mut stream = r2e_test::FiniteStream::new(vec![1, 2]);
+    let mut cx = Context::from_waker(Waker::noop());
+    let mut next = || Pin::new(&mut stream).poll_next(&mut cx);
+    assert_eq!(next(), Poll::Ready(Some(1)));
+    assert_eq!(next(), Poll::Ready(Some(2)));
+    assert_eq!(next(), Poll::Ready(None));
+}
