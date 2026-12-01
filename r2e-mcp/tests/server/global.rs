@@ -151,6 +151,30 @@ async fn collect_until(body: &mut Body, done: impl Fn(&str) -> bool) -> String {
     .expect("list_changed notifications timed out")
 }
 
+/// Only the template family changes (the fixed resources do not): still a
+/// `resources/list_changed`, and nothing for the other families.
+#[r2e_core::test]
+async fn a_new_resource_template_alone_notifies_resources_list_changed() {
+    let App {
+        router, registry, ..
+    } = app().await;
+    let session = initialize(&router, "/mcp").await;
+    let mut stream = sse_until(&router, &session, |_| true).await;
+
+    registry
+        .add_resource(
+            DynamicResource::new("notes://{topic}", "notes")
+                .handler(|call: ResourceCall| async move { call.uri }),
+        )
+        .unwrap();
+    let seen = collect_until(&mut stream, |seen| {
+        seen.contains("notifications/resources/list_changed")
+    })
+    .await;
+    assert!(!seen.contains("notifications/tools/list_changed"), "{seen}");
+    assert!(!seen.contains("notifications/prompts/list_changed"), "{seen}");
+}
+
 // ── Visibility across sessions ─────────────────────────────────────────────
 
 #[r2e_core::test]
