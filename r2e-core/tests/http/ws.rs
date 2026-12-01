@@ -766,3 +766,484 @@ fn requested_protocols_is_empty_without_the_header() {
     assert!(offered(&[]).is_empty());
     assert!(offered(&[" , "]).is_empty());
 }
+
+// ── WsBroadcaster / WsRooms: send variants, ids, emptiness ───────────────
+
+mod broadcast_surface {
+    use std::time::Duration;
+
+    use r2e_core::http::ws::Message;
+    use r2e_core::web::ws::{WsBroadcastReceiver, WsBroadcaster, WsRooms};
+
+    async fn next(rx: &mut WsBroadcastReceiver) -> Message {
+        let msg = tokio::time::timeout(Duration::from_secs(5), rx.recv())
+            .await
+            .expect("timed out waiting for a broadcast")
+            .expect("broadcaster closed");
+        (*msg).clone()
+    }
+
+    fn text(msg: &Message) -> String {
+        match msg {
+            Message::Text(t) => t.to_string(),
+            other => panic!("expected Text, got {other:?}"),
+        }
+    }
+
+    #[r2e_core::test]
+    async fn send_delivers_the_raw_message() {
+        let broadcaster = WsBroadcaster::new(16);
+        let mut rx = broadcaster.subscribe();
+        broadcaster.send(Message::Binary(vec![1u8, 2, 3].into()));
+        match next(&mut rx).await {
+            Message::Binary(b) => assert_eq!(b.to_vec(), vec![1, 2, 3]),
+            other => panic!("expected Binary, got {other:?}"),
+        }
+    }
+
+    #[r2e_core::test]
+    async fn send_json_delivers_the_serialized_payload() {
+        let broadcaster = WsBroadcaster::new(16);
+        let mut rx = broadcaster.subscribe();
+        broadcaster
+            .send_json(&serde_json::json!({ "k": 1 }))
+            .unwrap();
+        assert_eq!(text(&next(&mut rx).await), r#"{"k":1}"#);
+    }
+
+    #[r2e_core::test]
+    async fn send_from_skips_the_sender_and_reaches_the_others() {
+        let broadcaster = WsBroadcaster::new(16);
+        let mut rx = broadcaster.subscribe();
+        let me = rx.client_id();
+        broadcaster.send_from(me, Message::Text("mine".into()));
+        broadcaster.send_from(me + 1, Message::Text("theirs".into()));
+        assert_eq!(text(&next(&mut rx).await), "theirs");
+    }
+
+    #[r2e_core::test]
+    async fn send_json_from_skips_the_sender_and_reaches_the_others() {
+        let broadcaster = WsBroadcaster::new(16);
+        let mut rx = broadcaster.subscribe();
+        let me = rx.client_id();
+        broadcaster
+            .send_json_from(me, &serde_json::json!({ "from": "me" }))
+            .unwrap();
+        broadcaster
+            .send_json_from(me + 1, &serde_json::json!({ "from": "them" }))
+            .unwrap();
+        assert_eq!(text(&next(&mut rx).await), r#"{"from":"them"}"#);
+    }
+
+    #[r2e_core::test]
+    async fn every_subscriber_gets_its_own_client_id() {
+        let broadcaster = WsBroadcaster::new(16);
+        let first = broadcaster.subscribe();
+        let second = broadcaster.subscribe();
+        assert_ne!(first.client_id(), second.client_id());
+    }
+
+    #[r2e_core::test]
+    async fn is_empty_tracks_messages_pending_for_a_subscriber() {
+        let broadcaster = WsBroadcaster::new(16);
+        let mut rx = broadcaster.subscribe();
+        assert!(broadcaster.is_empty());
+        broadcaster.send_text("pending");
+        assert!(!broadcaster.is_empty());
+        next(&mut rx).await;
+        assert!(broadcaster.is_empty());
+    }
+
+    #[r2e_core::test]
+    async fn rooms_is_empty_until_a_room_exists() {
+        let rooms: WsRooms = WsRooms::new(16);
+        assert!(rooms.is_empty());
+        let _room = rooms.room("chat".to_string());
+        assert!(!rooms.is_empty());
+    }
+
+    #[r2e_core::test]
+    async fn rooms_reap_empty_keeps_only_the_rooms_with_subscribers() {
+        let rooms: WsRooms = WsRooms::new(16);
+        let kept = rooms.room("kept".to_string());
+        let _rx = kept.subscribe();
+        let _a = rooms.room("a".to_string());
+        let _b = rooms.room("b".to_string());
+
+        assert_eq!(rooms.reap_empty(), 2);
+        assert_eq!(rooms.room_count(), 1);
+        // The survivor is the subscribed room: re-fetching it reuses the
+        // existing broadcaster rather than creating a new one.
+        assert_eq!(rooms.room("kept".to_string()).subscriber_count(), 1);
+    }
+}
+
+// ── WsStream helpers over a live socket ──────────────────────────────────
+
+mod stream_surface {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use futures_util::{SinkExt, StreamExt};
+    use r2e_core::http::ws::{Message, WebSocketUpgrade};
+    use r2e_core::http::Routes;
+    use r2e_core::rt::CancelToken;
+    use r2e_core::web::ws::{run_ws_handler, WsError, WsHandler, WsStream};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+    use tokio_tungstenite::tungstenite::Message as ClientMessage;
+
+    type ClientStream = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    type Done = tokio::sync::oneshot::Receiver<Result<(), WsError>>;
+
+    /// How the `/ws` route is set up.
+    #[derive(Clone, Default)]
+    struct Setup {
+        /// Subprotocols the route supports.
+        supported: Vec<&'static str>,
+        /// The route's `max_message_size`.
+        limit: Option<usize>,
+        /// The shutdown token handed to `WsStream::with_shutdown`.
+        shutdown: Option<CancelToken>,
+        /// The subprotocol the client offers.
+        offer: Option<&'static str>,
+    }
+
+    async fn connect<F, Fut>(setup: Setup, f: F) -> (ClientStream, Done)
+    where
+        F: Fn(WsStream) -> Fut + Clone + Send + Sync + 'static,
+        Fut: std::future::Future<Output = Result<(), WsError>> + Send + 'static,
+    {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let tx = Arc::new(Mutex::new(Some(tx)));
+        let route_setup = setup.clone();
+        let router = Routes::new().route(
+            "/ws",
+            r2e_core::http::routing::get(move |_: (), req: r2e_core::http::Request| {
+                let f = f.clone();
+                let tx = tx.clone();
+                let setup = route_setup.clone();
+                async move {
+                    use r2e_core::http::extract::FromRequestParts;
+                    let (mut parts, _) = req.into_parts();
+                    let upgrade = WebSocketUpgrade::from_request_parts(&mut parts, &())
+                        .await
+                        .map_err(r2e_core::http::response::IntoResponse::into_response)?;
+                    let upgrade = r2e_core::web::ws::__limit_upgrade(upgrade, setup.limit, None)
+                        .protocols(setup.supported.clone());
+                    Ok::<_, r2e_core::http::Response>(upgrade.on_upgrade(
+                        move |socket| async move {
+                            let ws = WsStream::with_shutdown(socket, setup.shutdown.clone());
+                            let result = f(ws).await;
+                            if let Some(tx) = tx.lock().unwrap().take() {
+                                let _ = tx.send(result);
+                            }
+                        },
+                    ))
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        r2e_core::rt::spawn(async move {
+            r2e_core::http::server::serve(
+                listener,
+                router,
+                std::future::pending::<()>(),
+                Default::default(),
+            )
+            .await
+            .unwrap();
+        });
+        let mut request = format!("ws://{addr}/ws").into_client_request().unwrap();
+        if let Some(offer) = setup.offer {
+            request
+                .headers_mut()
+                .insert("Sec-WebSocket-Protocol", offer.parse().unwrap());
+        }
+        let (client, _) = tokio_tungstenite::connect_async(request)
+            .await
+            .expect("client connect");
+        (client, rx)
+    }
+
+    async fn recv(client: &mut ClientStream) -> ClientMessage {
+        tokio::time::timeout(Duration::from_secs(5), client.next())
+            .await
+            .expect("timed out waiting for a frame")
+            .expect("stream ended")
+            .expect("protocol error")
+    }
+
+    async fn recv_text(client: &mut ClientStream) -> String {
+        match recv(client).await {
+            ClientMessage::Text(t) => t.to_string(),
+            other => panic!("expected Text, got {other:?}"),
+        }
+    }
+
+    /// The handler's result; a handler that panicked (failed assertion)
+    /// drops the sender, which fails the test here.
+    async fn finished(done: Done) -> Result<(), WsError> {
+        tokio::time::timeout(Duration::from_secs(10), done)
+            .await
+            .expect("the handler never finished")
+            .expect("the handler panicked")
+    }
+
+    fn describe(protocol: Option<&str>) -> String {
+        match protocol {
+            Some(p) => format!("protocol={p}"),
+            None => "protocol=<none>".to_string(),
+        }
+    }
+
+    #[r2e_core::test]
+    async fn protocol_reports_the_negotiated_subprotocol() {
+        let setup = Setup {
+            supported: vec!["chat.v1"],
+            offer: Some("chat.v1"),
+            ..Setup::default()
+        };
+        let (mut client, done) = connect(setup, |mut ws: WsStream| async move {
+            let line = describe(ws.protocol());
+            ws.send_text(line).await
+        })
+        .await;
+        assert_eq!(recv_text(&mut client).await, "protocol=chat.v1");
+        finished(done).await.unwrap();
+    }
+
+    #[r2e_core::test]
+    async fn protocol_is_none_without_a_negotiated_subprotocol() {
+        let setup = Setup {
+            supported: vec!["chat.v1"],
+            ..Setup::default()
+        };
+        let (mut client, done) = connect(setup, |mut ws: WsStream| async move {
+            let line = describe(ws.protocol());
+            ws.send_text(line).await
+        })
+        .await;
+        assert_eq!(recv_text(&mut client).await, "protocol=<none>");
+        finished(done).await.unwrap();
+    }
+
+    #[r2e_core::test]
+    async fn shutdown_token_is_none_without_one() {
+        let (mut client, done) = connect(Setup::default(), |mut ws: WsStream| async move {
+            let line = format!("token={}", ws.shutdown_token().is_some());
+            ws.send_text(line).await
+        })
+        .await;
+        assert_eq!(recv_text(&mut client).await, "token=false");
+        finished(done).await.unwrap();
+    }
+
+    #[r2e_core::test]
+    async fn shutdown_token_is_the_one_given_at_construction() {
+        let token = CancelToken::new();
+        let setup = Setup {
+            shutdown: Some(token.clone()),
+            ..Setup::default()
+        };
+        let observed = token.clone();
+        let (mut client, done) = connect(setup, move |mut ws: WsStream| {
+            let observed = observed.clone();
+            async move {
+                let before = ws.shutdown_token().map(|t| t.is_cancelled());
+                observed.cancel();
+                let after = ws.shutdown_token().map(|t| t.is_cancelled());
+                ws.send_text(format!("{before:?}->{after:?}")).await
+            }
+        })
+        .await;
+        assert_eq!(recv_text(&mut client).await, "Some(false)->Some(true)");
+        finished(done).await.unwrap();
+    }
+
+    #[r2e_core::test]
+    async fn send_json_and_send_binary_reach_the_client() {
+        let (mut client, done) = connect(Setup::default(), |mut ws: WsStream| async move {
+            ws.send_json(&serde_json::json!({ "a": 1 })).await?;
+            ws.send_binary(vec![7u8, 8, 9]).await
+        })
+        .await;
+        assert_eq!(recv_text(&mut client).await, r#"{"a":1}"#);
+        match recv(&mut client).await {
+            ClientMessage::Binary(b) => assert_eq!(b.to_vec(), vec![7, 8, 9]),
+            other => panic!("expected Binary, got {other:?}"),
+        }
+        finished(done).await.unwrap();
+    }
+
+    #[r2e_core::test]
+    async fn next_text_skips_binary_frames_and_ends_on_close() {
+        let (mut client, done) = connect(Setup::default(), |mut ws: WsStream| async move {
+            let first = ws.next_text().await.expect("a text message")?;
+            ws.send_text(format!("got:{first}")).await?;
+            assert!(ws.next_text().await.is_none(), "close must end next_text");
+            Ok(())
+        })
+        .await;
+        client.send(ClientMessage::binary(vec![1u8])).await.unwrap();
+        client.send(ClientMessage::text("hello")).await.unwrap();
+        assert_eq!(recv_text(&mut client).await, "got:hello");
+        client.close(None).await.unwrap();
+        finished(done).await.unwrap();
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Payload {
+        n: u32,
+    }
+
+    #[r2e_core::test]
+    async fn next_json_skips_binary_frames_decodes_text_and_ends_on_close() {
+        let (mut client, done) = connect(Setup::default(), |mut ws: WsStream| async move {
+            let payload: Payload = ws.next_json().await.expect("a json message")?;
+            ws.send_text(format!("n={}", payload.n)).await?;
+            let bad = ws.next_json::<Payload>().await.expect("a second message");
+            assert!(matches!(bad, Err(WsError::Json(_))), "not JSON");
+            ws.send_text("bad-json").await?;
+            assert!(
+                ws.next_json::<Payload>().await.is_none(),
+                "close must end next_json"
+            );
+            Ok(())
+        })
+        .await;
+        client.send(ClientMessage::binary(vec![1u8])).await.unwrap();
+        client.send(ClientMessage::text(r#"{"n":7}"#)).await.unwrap();
+        assert_eq!(recv_text(&mut client).await, "n=7");
+        client.send(ClientMessage::text("not json")).await.unwrap();
+        assert_eq!(recv_text(&mut client).await, "bad-json");
+        client.close(None).await.unwrap();
+        finished(done).await.unwrap();
+    }
+
+    #[r2e_core::test]
+    async fn next_text_reports_an_oversized_message_as_an_error() {
+        let setup = Setup {
+            limit: Some(16),
+            ..Setup::default()
+        };
+        let (mut client, done) = connect(setup, |mut ws: WsStream| async move {
+            match ws.next_text().await {
+                Some(Err(WsError::Recv(_))) => Ok(()),
+                Some(Err(e)) => panic!("expected a receive error, got {e}"),
+                Some(Ok(t)) => panic!("expected a receive error, got text {t:?}"),
+                None => panic!("expected a receive error, got end-of-stream"),
+            }
+        })
+        .await;
+        let _ = client.send(ClientMessage::text("x".repeat(64))).await;
+        finished(done).await.unwrap();
+    }
+
+    #[r2e_core::test]
+    async fn next_json_reports_an_oversized_message_as_an_error() {
+        let setup = Setup {
+            limit: Some(16),
+            ..Setup::default()
+        };
+        let (mut client, done) = connect(setup, |mut ws: WsStream| async move {
+            match ws.next_json::<Payload>().await {
+                Some(Err(WsError::Recv(_))) => Ok(()),
+                Some(Err(e)) => panic!("expected a receive error, got {e}"),
+                Some(Ok(_)) => panic!("expected a receive error, got a payload"),
+                None => panic!("expected a receive error, got end-of-stream"),
+            }
+        })
+        .await;
+        let _ = client
+            .send(ClientMessage::text(format!(r#"{{"n":1,"pad":"{}"}}"#, "x".repeat(64))))
+            .await;
+        finished(done).await.unwrap();
+    }
+
+    #[r2e_core::test]
+    async fn on_each_replies_through_the_handler_and_stops_on_close() {
+        let (mut client, done) = connect(Setup::default(), |mut ws: WsStream| async move {
+            ws.on_each(|msg| async move {
+                match msg {
+                    Message::Text(t) => Some(Message::Text(format!("echo:{t}").into())),
+                    _ => None,
+                }
+            })
+            .await;
+            Ok(())
+        })
+        .await;
+        client.send(ClientMessage::text("a")).await.unwrap();
+        assert_eq!(recv_text(&mut client).await, "echo:a");
+        client.send(ClientMessage::binary(vec![0u8])).await.unwrap();
+        client.send(ClientMessage::text("b")).await.unwrap();
+        assert_eq!(recv_text(&mut client).await, "echo:b");
+        client.close(None).await.unwrap();
+        finished(done).await.unwrap();
+    }
+
+    struct Recorder(Arc<Mutex<Vec<String>>>);
+
+    impl WsHandler for Recorder {
+        async fn on_connect(&mut self, ws: &mut WsStream) {
+            self.0.lock().unwrap().push("connect".into());
+            ws.send_text("welcome").await.unwrap();
+        }
+
+        async fn on_message(&mut self, ws: &mut WsStream, msg: Message) {
+            if let Message::Text(t) = msg {
+                self.0.lock().unwrap().push(format!("message:{t}"));
+                ws.send_text(format!("echo:{t}")).await.unwrap();
+            }
+        }
+
+        async fn on_close(&mut self) {
+            self.0.lock().unwrap().push("close".into());
+        }
+    }
+
+    #[r2e_core::test]
+    async fn run_ws_handler_drives_connect_messages_and_close_in_order() {
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let handler_log = log.clone();
+        let (mut client, done) = connect(Setup::default(), move |ws: WsStream| {
+            let log = handler_log.clone();
+            async move {
+                run_ws_handler(ws, Recorder(log)).await;
+                Ok(())
+            }
+        })
+        .await;
+        assert_eq!(recv_text(&mut client).await, "welcome");
+        client.send(ClientMessage::text("x")).await.unwrap();
+        assert_eq!(recv_text(&mut client).await, "echo:x");
+        client.close(None).await.unwrap();
+        finished(done).await.unwrap();
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["connect".to_string(), "message:x".into(), "close".into()]
+        );
+    }
+
+    #[r2e_core::test]
+    async fn sink_close_sends_a_close_frame() {
+        let (mut client, done) = connect(Setup::default(), |mut ws: WsStream| async move {
+            ws.send_text("bye").await?;
+            SinkExt::close(&mut ws).await?;
+            // Keep the socket alive: only the close frame may end the session
+            // on the client side, not a dropped connection.
+            tokio::time::sleep(Duration::from_millis(200)).await;
+            Ok(())
+        })
+        .await;
+        assert_eq!(recv_text(&mut client).await, "bye");
+        assert!(
+            matches!(recv(&mut client).await, ClientMessage::Close(_)),
+            "the sink must close with a close frame"
+        );
+        finished(done).await.unwrap();
+    }
+}

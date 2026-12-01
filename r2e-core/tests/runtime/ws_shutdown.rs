@@ -98,6 +98,7 @@ async fn serve_and_connect(
     ClientStream,
     r2e_core::StopHandle,
     r2e_core::rt::JobHandle<Result<(), String>>,
+    r2e_core::builder::WsSessions,
 ) {
     let listener = r2e_core::rt::bind_tcp("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -105,7 +106,12 @@ async fn serve_and_connect(
     let app = AppBuilder::new()
         .build_state()
         .await
-        .register_controller::<WsShutdownController>()
+        .register_controller::<WsShutdownController>();
+    let sessions = app
+        .bean_context()
+        .try_get::<r2e_core::builder::WsSessions>()
+        .expect("WsSessions is provided by AppBuilder::new");
+    let app = app
         .shutdown_grace_period(grace)
         .on_stop(|_state| async {
             record("on-stop");
@@ -121,7 +127,7 @@ async fn serve_and_connect(
     let (client, _) = tokio_tungstenite::connect_async(format!("ws://{addr}{path}"))
         .await
         .expect("websocket upgrade");
-    (client, stop, server)
+    (client, stop, server, sessions)
 }
 
 /// The fixture's statics (`ORDER`, `STUBBORN_SESSION_STARTED`) are shared by
@@ -151,7 +157,7 @@ fn grace_period_bounds_a_stubborn_ws_session_and_names_it() {
     let rt = current_thread_rt();
     let elapsed = tracing::subscriber::with_default(subscriber, || {
         rt.block_on(async {
-            let (mut client, stop, server) =
+            let (mut client, stop, server, _sessions) =
                 serve_and_connect("/stubborn", Duration::from_millis(300)).await;
 
             // Wait until the session is actually running before stopping, so
@@ -213,8 +219,9 @@ fn cooperative_ws_session_is_closed_with_going_away_before_on_stop() {
 
     tracing::subscriber::with_default(subscriber, || {
         current_thread_rt().block_on(async {
-            let (mut client, stop, server) =
+            let (mut client, stop, server, sessions) =
                 serve_and_connect("/polite", Duration::from_secs(30)).await;
+            assert!(sessions.is_armed(), "a serving app arms the registry");
 
             // Round-trip once so the session is provably inside its loop.
             client
@@ -247,6 +254,10 @@ fn cooperative_ws_session_is_closed_with_going_away_before_on_stop() {
                 Ok(Ok(Ok(()))) => {}
                 other => panic!("server did not stop cleanly: {other:?}"),
             }
+            assert!(
+                !sessions.is_armed(),
+                "shutdown disarms the registry once the sessions are joined"
+            );
         })
     });
 
