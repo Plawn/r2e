@@ -405,6 +405,7 @@ fn finishing_a_suite_stops_its_tasks_and_drops_the_value_on_the_runtime() {
 fn finishing_twice_is_a_no_op() {
     let cell = suite::SuiteCell::<()>::new(1, multi_thread_runtime());
     let mut slot = cell.runtime();
+    assert!(slot.is_live(), "a suite runtime is live until it is finished");
     slot.finish(Some(()));
     slot.finish(Some(()));
     assert!(!slot.is_live());
@@ -547,4 +548,16 @@ fn panic_message(payload: &Box<dyn std::any::Any + Send>) -> String {
         .cloned()
         .or_else(|| payload.downcast_ref::<&str>().map(|s| (*s).to_string()))
         .unwrap_or_default()
+}
+
+#[test]
+fn an_ok_suite_outcome_passes() {
+    suite::SuiteOutcome::assert_passed(Ok::<(), &str>(()));
+    suite::SuiteOutcome::assert_passed(());
+}
+
+#[test]
+#[should_panic(expected = "R2E test suite method returned Err: \"boom\"")]
+fn an_err_suite_outcome_fails_the_case() {
+    suite::SuiteOutcome::assert_passed(Err::<(), &str>("boom"));
 }
