@@ -499,6 +499,51 @@ async fn rounds_are_capped() {
     );
 }
 
+/// `mrtr-max-rounds: 0` is not a cap of zero: it falls back to the default.
+#[r2e_core::test]
+async fn zero_max_rounds_uses_the_default() {
+    let router = AppBuilder::new()
+        .override_config(
+            r2e_core::R2eConfig::from_yaml_str(&format!(
+                "mcp:\n  request-state-key: {KEY}\n  mrtr-max-rounds: 0\n"
+            ))
+            .unwrap(),
+        )
+        .load_config::<()>()
+        .plugin(McpServer::new())
+        .build_state()
+        .await
+        .register_mcp_service::<RoundTools>()
+        .build();
+    let mut sealed = state(tool(&router, "sequence", json!({})).await.result(), &["step-0"]);
+    for step in 0..2 {
+        sealed = state(
+            tool(
+                &router,
+                "sequence",
+                json!({
+                    "inputResponses": { format!("step-{step}"): accept(true) },
+                    "requestState": sealed,
+                }),
+            )
+            .await
+            .result(),
+            &[&format!("step-{}", step + 1)],
+        );
+    }
+    let response = tool(
+        &router,
+        "sequence",
+        json!({ "inputResponses": { "step-2": accept(true) }, "requestState": sealed }),
+    )
+    .await;
+    assert_eq!(
+        response.result()["content"][0]["text"], "true,true,true",
+        "{}",
+        response.raw_body
+    );
+}
+
 #[r2e_core::test]
 async fn a_bad_answer_is_an_error_not_a_new_round() {
     let router = keyed().await;

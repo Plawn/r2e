@@ -680,3 +680,16 @@ async fn with_meta_sets_the_result_meta_on_tools_and_prompts() {
     assert_eq!(prompt.meta.as_ref().unwrap().get("rev"), Some(&json!(7)));
     assert_eq!(prompt.messages.len(), 1);
 }
+
+#[r2e_core::test]
+async fn resource_templates_are_listed() {
+    let app = cached_app().await;
+    let mcp = app.mcp().await;
+    let templates = mcp.list_resource_templates().await.unwrap();
+    assert!(
+        templates
+            .iter()
+            .any(|t| t.uri_template == "skill://{name}/SKILL.md"),
+        "{templates:?}"
+    );
+}

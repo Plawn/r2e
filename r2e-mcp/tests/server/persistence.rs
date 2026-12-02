@@ -71,6 +71,8 @@ struct Recording {
     hold_loads: Arc<AtomicBool>,
     held_loads: Arc<AtomicUsize>,
     release_loads: Arc<Notify>,
+    /// The `ttl` of every `store` call, in call order.
+    ttls: Arc<Mutex<Vec<Duration>>>,
 }
 
 impl Recording {
@@ -101,6 +103,7 @@ impl McpSessionStore for Recording {
 
     fn store(&self, id: &str, record: &[u8], ttl: Duration) -> McpSessionStoreFuture<'_, ()> {
         self.ops.lock().unwrap().push(format!("store {id}"));
+        self.ttls.lock().unwrap().push(ttl);
         if self.fail_store.load(Ordering::SeqCst) {
             return Box::pin(async { Err("backend down".into()) });
         }
@@ -206,6 +209,20 @@ async fn reached(counter: &AtomicUsize, expected: usize) -> bool {
 }
 
 const STORE: &str = "mcp:\n  session:\n    store-ttl-secs: 60\n";
+
+#[r2e_core::test(flavor = "current_thread", start_paused = true)]
+async fn an_unset_store_ttl_defaults_to_thirty_minutes() {
+    let store = Recording::default();
+    let probe = InitProbe::default();
+    let (router, _) = app("", McpServer::new().with_session_store(store.clone()), &probe).await;
+    support::initialize(&router, "/mcp").await;
+    let ttls = store.ttls.lock().unwrap().clone();
+    assert!(!ttls.is_empty(), "{:?}", store.ops());
+    assert!(
+        ttls.iter().all(|&ttl| ttl == Duration::from_secs(30 * 60)),
+        "{ttls:?}"
+    );
+}
 
 // ── Restore ────────────────────────────────────────────────────────────────
 
