@@ -12,7 +12,7 @@ Scope: the survivors that fit no other lot. They cover:
 - the test client (`testing/client.rs`);
 - the `McpService` default (`service.rs`).
 
-Run: `cargo mutants -p r2e-mcp` with all features, as set in `.cargo/mutants.toml`. It covered the 38 mutants of this scope that the 2026-12-01 baseline reported as missed.
+Run: `cargo mutants -p r2e-mcp` with all features, as set in `.cargo/mutants.toml`. It covered the 37 mutants of this scope that the 2026-12-01 baseline reported as missed.
 
 | | Missed |
 |---|---|
