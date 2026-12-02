@@ -13,6 +13,7 @@ mod dispatch;
 mod dynamic;
 mod elicitation;
 mod global;
+mod handler;
 mod identity;
 mod interceptors;
 mod lifecycle;
