@@ -47,6 +47,18 @@ impl Base {
     async fn file(&self, call: ResourceCall) -> String {
         call.variables["path"].clone()
     }
+
+    /// A catalog fixed resource.
+    #[resource(uri = "mem://fixed")]
+    async fn fixed(&self) -> &'static str {
+        "fixed"
+    }
+
+    /// A catalog prompt.
+    #[prompt]
+    async fn brief(&self) -> &'static str {
+        "be brief"
+    }
 }
 
 #[controller]
@@ -149,6 +161,30 @@ async fn collect_until(body: &mut Body, done: impl Fn(&str) -> bool) -> String {
     })
     .await
     .expect("list_changed notifications timed out")
+}
+
+/// Only the template family changes (the fixed resources do not): still a
+/// `resources/list_changed`, and nothing for the other families.
+#[r2e_core::test]
+async fn a_new_resource_template_alone_notifies_resources_list_changed() {
+    let App {
+        router, registry, ..
+    } = app().await;
+    let session = initialize(&router, "/mcp").await;
+    let mut stream = sse_until(&router, &session, |_| true).await;
+
+    registry
+        .add_resource(
+            DynamicResource::new("notes://{topic}", "notes")
+                .handler(|call: ResourceCall| async move { call.uri }),
+        )
+        .unwrap();
+    let seen = collect_until(&mut stream, |seen| {
+        seen.contains("notifications/resources/list_changed")
+    })
+    .await;
+    assert!(!seen.contains("notifications/tools/list_changed"), "{seen}");
+    assert!(!seen.contains("notifications/prompts/list_changed"), "{seen}");
 }
 
 // ── Visibility across sessions ─────────────────────────────────────────────
@@ -533,4 +569,271 @@ async fn pages_walk_catalog_then_global_members_without_gaps() {
     }
     names.sort();
     assert_eq!(names, vec!["g1", "g2", "g3", "ping", "pong"]);
+}
+
+// ── Registry API: replacement, membership, emptiness ───────────────────────
+
+fn resource_route(uri: &str, name: &'static str) -> r2e_mcp::ResourceRoute {
+    DynamicResource::new(uri.to_owned(), name).handler(move |_call: ResourceCall| async move { name })
+}
+
+fn prompt_route(name: &str, reply: &'static str) -> r2e_mcp::PromptRoute {
+    DynamicPrompt::new(name.to_owned())
+        .description(reply)
+        .handler(move |_p: EchoIn, _call: PromptCall| async move { reply })
+}
+
+#[r2e_core::test]
+async fn upserts_report_whether_they_replaced_a_member() {
+    let App { registry, .. } = app().await;
+    assert!(!registry.upsert_resource(resource_route("ui://r", "one")).unwrap());
+    assert!(registry.upsert_resource(resource_route("ui://r", "two")).unwrap());
+    assert!(!registry.upsert_prompt(prompt_route("p", "one")).unwrap());
+    assert!(registry.upsert_prompt(prompt_route("p", "two")).unwrap());
+    let err = registry.add_prompt(prompt_route("p", "three")).unwrap_err();
+    assert!(
+        matches!(&err, McpMemberError::Duplicate { kind: "prompt", key } if key == "p"),
+        "{err:?}"
+    );
+
+    registry
+        .edit(|edit| {
+            assert!(!edit.upsert_resource(resource_route("ui://s", "one"))?);
+            assert!(edit.upsert_resource(resource_route("ui://s", "two"))?);
+            assert!(!edit.upsert_prompt(prompt_route("q", "one"))?);
+            assert!(edit.upsert_prompt(prompt_route("q", "two"))?);
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[r2e_core::test]
+async fn membership_answers_no_for_an_absent_member() {
+    let App { registry, .. } = app().await;
+    registry
+        .add_resource(resource_route("ui://{app}/view", "view"))
+        .unwrap();
+    registry.add_prompt(prompt_route("present", "p")).unwrap();
+    assert!(registry.has_resource("ui://{app}/view"));
+    assert!(!registry.has_resource("ui://absent"));
+    assert!(!registry.has_resource("ui://{other}/view"));
+    assert!(registry.has_prompt("present"));
+    assert!(!registry.has_prompt("absent"));
+}
+
+#[r2e_core::test]
+async fn the_registry_is_empty_only_without_any_member_of_any_kind() {
+    let App { registry, .. } = app().await;
+    assert!(registry.is_empty());
+
+    registry.add_tool(echo_tool("t", "t")).unwrap();
+    assert!(!registry.is_empty(), "a tool alone");
+    assert!(registry.remove_tool("t"));
+    assert!(registry.is_empty());
+
+    registry.add_resource(resource_route("ui://r", "r")).unwrap();
+    assert!(!registry.is_empty(), "a resource alone");
+    assert!(registry.remove_resource("ui://r"));
+    assert!(registry.is_empty());
+
+    registry.add_prompt(prompt_route("p", "p")).unwrap();
+    assert!(!registry.is_empty(), "a prompt alone");
+    assert!(registry.remove_prompt("p"));
+    assert!(registry.is_empty());
+}
+
+// ── Shadowing of resources, templates and prompts ──────────────────────────
+
+fn entries<'a>(result: &'a Value, family: &str, key: &str, value: &str) -> Vec<&'a Value> {
+    result[family]
+        .as_array()
+        .unwrap_or_else(|| panic!("no {family} in {result}"))
+        .iter()
+        .filter(|entry| entry[key] == value)
+        .collect()
+}
+
+#[r2e_core::test]
+async fn session_private_resources_templates_and_prompts_shadow_global_namesakes() {
+    let App {
+        router,
+        registry,
+        sessions,
+    } = app().await;
+    let a = initialize(&router, "/mcp").await;
+    let b = initialize(&router, "/mcp").await;
+    registry
+        .edit(|edit| {
+            edit.add_resource(resource_route("ui://same", "global"))?;
+            edit.add_resource(resource_route("ui://{id}/same", "global"))?;
+            edit.add_resource(resource_route("ui://{id}/lone", "global"))?;
+            edit.add_prompt(prompt_route("same", "global"))
+        })
+        .unwrap();
+    let handle = sessions.get(&a).unwrap();
+    handle
+        .add_resource(resource_route("ui://same", "private"))
+        .unwrap();
+    handle
+        .add_resource(resource_route("ui://{id}/same", "private"))
+        .unwrap();
+    handle.add_prompt(prompt_route("same", "private")).unwrap();
+
+    for (session, owner) in [(&a, "private"), (&b, "global")] {
+        let resources = list(&router, session, "resources/list", json!({})).await;
+        let same = entries(&resources, "resources", "uri", "ui://same");
+        assert_eq!(same.len(), 1, "{resources}");
+        assert_eq!(same[0]["name"], owner, "{resources}");
+
+        let templates = list(&router, session, "resources/templates/list", json!({})).await;
+        let same = entries(&templates, "resourceTemplates", "uriTemplate", "ui://{id}/same");
+        assert_eq!(same.len(), 1, "{templates}");
+        assert_eq!(same[0]["name"], owner, "{templates}");
+        // A global template without a private namesake is not shadowed,
+        // whatever other templates the session's view holds.
+        assert_eq!(
+            entries(&templates, "resourceTemplates", "uriTemplate", "ui://{id}/lone").len(),
+            1,
+            "{templates}"
+        );
+        // The catalog template is not shadowed by anything.
+        assert_eq!(
+            entries(&templates, "resourceTemplates", "uriTemplate", "file://{path}").len(),
+            1,
+            "{templates}"
+        );
+
+        let prompts = list(&router, session, "prompts/list", json!({})).await;
+        let same = entries(&prompts, "prompts", "name", "same");
+        assert_eq!(same.len(), 1, "{prompts}");
+        assert_eq!(same[0]["description"], owner, "{prompts}");
+    }
+}
+
+// ── Session-private members against catalog keys ───────────────────────────
+
+#[r2e_core::test]
+async fn a_session_member_may_not_take_a_catalog_resource_or_prompt_key() {
+    let App {
+        router, sessions, ..
+    } = app().await;
+    let session = initialize(&router, "/mcp").await;
+    let handle = sessions.get(&session).unwrap();
+    let err = handle
+        .add_resource(resource_route("mem://fixed", "clash"))
+        .unwrap_err();
+    assert!(
+        matches!(&err, McpMemberError::Duplicate { kind: "resource", key } if key == "mem://fixed"),
+        "{err:?}"
+    );
+    let err = handle.add_prompt(prompt_route("brief", "clash")).unwrap_err();
+    assert!(
+        matches!(&err, McpMemberError::Duplicate { kind: "prompt", key } if key == "brief"),
+        "{err:?}"
+    );
+    // Other keys are free.
+    handle
+        .add_resource(resource_route("mem://other", "free"))
+        .unwrap();
+    handle.add_prompt(prompt_route("other", "free")).unwrap();
+}
+
+// ── Cursors over resources, templates and prompts ──────────────────────────
+
+async fn list_message(router: &Routes, session: &str, method: &str, params: Value) -> Value {
+    support::post(
+        router,
+        "/mcp",
+        Some(session),
+        &json!({ "jsonrpc": "2.0", "id": 7, "method": method, "params": params }),
+    )
+    .await
+    .message()
+    .clone()
+}
+
+#[r2e_core::test]
+async fn swapping_a_member_at_constant_length_invalidates_the_cursor() {
+    let App {
+        router, registry, ..
+    } = app_with(McpServer::new().with_page_size(1)).await;
+    let session = initialize(&router, "/mcp").await;
+    registry
+        .edit(|edit| {
+            edit.add_resource(resource_route("ui://a", "a"))?;
+            edit.add_resource(resource_route("ui://{a}/t", "a"))?;
+            edit.add_prompt(prompt_route("pa", "a"))
+        })
+        .unwrap();
+
+    let methods = ["resources/list", "resources/templates/list", "prompts/list"];
+    let mut cursors = Vec::new();
+    for method in methods {
+        let first = list(&router, &session, method, json!({})).await;
+        let cursor = first["nextCursor"]
+            .as_str()
+            .unwrap_or_else(|| panic!("{method}: {first}"))
+            .to_owned();
+        // Untouched list: the cursor is good.
+        let next = list_message(&router, &session, method, json!({ "cursor": cursor })).await;
+        assert!(next.get("result").is_some(), "{method}: {next}");
+        cursors.push(cursor);
+    }
+
+    // Same lengths, other keys.
+    registry
+        .edit(|edit| {
+            assert!(edit.remove_resource("ui://a"));
+            assert!(edit.remove_resource("ui://{a}/t"));
+            assert!(edit.remove_prompt("pa"));
+            edit.add_resource(resource_route("ui://b", "b"))?;
+            edit.add_resource(resource_route("ui://{b}/t", "b"))?;
+            edit.add_prompt(prompt_route("pb", "b"))
+        })
+        .unwrap();
+
+    for (method, cursor) in methods.iter().zip(&cursors) {
+        let stale = list_message(&router, &session, method, json!({ "cursor": cursor })).await;
+        assert_eq!(stale["error"]["code"], -32602, "{method}: {stale}");
+    }
+}
+
+// ── list_changed for templates and session-private resources ───────────────
+
+#[r2e_core::test]
+async fn every_added_global_template_notifies_resources_list_changed() {
+    let App {
+        router, registry, ..
+    } = app().await;
+    let session = initialize(&router, "/mcp").await;
+    let mut stream = sse_until(&router, &session, |_| true).await;
+    let changed = |seen: &str| seen.contains("notifications/resources/list_changed");
+
+    registry
+        .add_resource(resource_route("ui://{a}/one", "a"))
+        .unwrap();
+    collect_until(&mut stream, changed).await;
+    registry
+        .add_resource(resource_route("ui://{b}/two", "b"))
+        .unwrap();
+    collect_until(&mut stream, changed).await;
+}
+
+#[r2e_core::test]
+async fn a_session_private_resource_notifies_resources_list_changed() {
+    let App {
+        router, sessions, ..
+    } = app().await;
+    let session = initialize(&router, "/mcp").await;
+    let mut stream = sse_until(&router, &session, |_| true).await;
+    sessions
+        .get(&session)
+        .unwrap()
+        .add_resource(resource_route("ui://mine", "mine"))
+        .unwrap();
+    let seen = collect_until(&mut stream, |seen| {
+        seen.contains("notifications/resources/list_changed")
+    })
+    .await;
+    assert!(!seen.contains("notifications/tools/list_changed"), "{seen}");
 }

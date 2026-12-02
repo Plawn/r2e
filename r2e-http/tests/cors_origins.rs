@@ -84,3 +84,9 @@ fn star_matches_everything_and_empty_list_matches_nothing() {
     assert!(origin_allowed(&list(&["*"]), "http://anything.example"));
     assert!(!origin_allowed(&[], "http://anything.example"));
 }
+
+#[test]
+fn rejects_characters_after_an_ipv6_literal() {
+    let err = validate_origin("https://[::1]x").unwrap_err();
+    assert!(err.contains("after the IPv6 literal"), "{err}");
+}

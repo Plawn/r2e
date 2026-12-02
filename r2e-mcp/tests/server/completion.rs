@@ -53,6 +53,12 @@ impl Completer {
         format!("{}/{}", call.variables["dir"], call.variables["name"])
     }
 
+    /// Exactly as many suggestions as the cap.
+    #[resource(uri = "exact://{item}", complete(item = "hundred"))]
+    async fn exact(&self, call: ResourceCall) -> String {
+        call.variables["item"].clone()
+    }
+
     /// Far more matches than the wire allows.
     #[resource(uri = "big://{item}", complete(item = "many"))]
     async fn big(&self, call: ResourceCall) -> String {
@@ -92,6 +98,11 @@ impl Completer {
     #[completion]
     async fn many(&self, _c: Completion) -> Vec<String> {
         (0..150).map(|i| format!("item-{i}")).collect()
+    }
+
+    #[completion]
+    async fn hundred(&self, _c: Completion) -> Vec<String> {
+        (0..100).map(|i| format!("item-{i}")).collect()
     }
 
     #[completion]
@@ -307,6 +318,28 @@ async fn values_are_capped_at_one_hundred() {
     assert_eq!(completion["values"][0], "item-0");
     assert_eq!(completion["total"], 150);
     assert_eq!(completion["hasMore"], true);
+}
+
+#[r2e_core::test]
+async fn exactly_one_hundred_values_are_not_truncated() {
+    let router = app().await;
+    let session = support::initialize(&router, "/mcp").await;
+    let message = complete(
+        &router,
+        &session,
+        resource_ref("exact://{item}"),
+        arg("item", ""),
+    )
+    .await;
+    let completion = &message["result"]["completion"];
+    assert_eq!(
+        completion["values"].as_array().unwrap().len(),
+        100,
+        "{message}"
+    );
+    // Nothing was cut: no `total` invented, no `hasMore`.
+    assert!(completion.get("total").is_none(), "{message}");
+    assert!(completion.get("hasMore").is_none(), "{message}");
 }
 
 #[r2e_core::test]

@@ -13,7 +13,8 @@ use std::collections::BTreeMap;
 use percent_encoding::percent_decode_str;
 
 #[derive(Debug)]
-pub(crate) struct UriTemplate {
+#[doc(hidden)]
+pub struct UriTemplate {
     raw: String,
     tokens: Vec<Token>,
 }
@@ -31,7 +32,7 @@ struct Expression {
 }
 
 impl UriTemplate {
-    pub(crate) fn parse(raw: &str) -> Result<Self, String> {
+    pub fn parse(raw: &str) -> Result<Self, String> {
         let mut tokens = Vec::new();
         let mut rest = raw;
         while let Some(open) = rest.find('{') {
@@ -91,7 +92,7 @@ impl UriTemplate {
     /// `r2e://users/{uid}` both give `r2e://users/{}`): two templates with
     /// the same shape match exactly the same URIs, so registering both is a
     /// duplicate even though the raw strings differ.
-    pub(crate) fn shape(&self) -> String {
+    pub fn shape(&self) -> String {
         let mut shape = String::with_capacity(self.raw.len());
         for token in &self.tokens {
             match token {
@@ -118,7 +119,7 @@ impl UriTemplate {
         shape
     }
 
-    pub(crate) fn captures(&self, uri: &str) -> Option<BTreeMap<String, String>> {
+    pub fn captures(&self, uri: &str) -> Option<BTreeMap<String, String>> {
         let mut cursor = uri;
         let mut captures = BTreeMap::new();
         for (index, token) in self.tokens.iter().enumerate() {

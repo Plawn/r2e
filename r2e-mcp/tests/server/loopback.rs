@@ -1108,6 +1108,77 @@ async fn session_init_runs_once_for_a_loopback_session() {
     assert_eq!(init.calls.load(Ordering::SeqCst), 1);
 }
 
+/// What a `session_init` hook read from `SessionInit`'s identity accessors.
+#[derive(Clone, Debug, PartialEq)]
+struct IdentitySeen {
+    principal: Option<String>,
+    subject: Option<String>,
+    read_scope: bool,
+    write_scope: bool,
+    identity: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct IdentityInit(Arc<Mutex<Vec<IdentitySeen>>>);
+
+impl McpSessionInit for IdentityInit {
+    async fn init(&self, session: &SessionInit) -> Result<SessionToolset, McpError> {
+        self.0.lock().unwrap().push(IdentitySeen {
+            principal: session.principal().map(|p| p.user.sub.clone()),
+            subject: session.subject().map(str::to_owned),
+            read_scope: session.has_scope("mcp:read"),
+            write_scope: session.has_scope("mcp:write"),
+            identity: session.identity::<McpPrincipal>().map(|p| p.user.sub.clone()),
+        });
+        Ok(SessionToolset::new())
+    }
+}
+
+#[r2e_core::test]
+async fn session_init_reads_the_connect_principal() {
+    let init = IdentityInit::default();
+    let app = boot!(
+        AppBuilder::new()
+            .provide(init.clone())
+            .plugin(McpServer::new().session_init::<IdentityInit>()),
+        LoopTools
+    );
+
+    let _alice = app
+        .loopback
+        .connect(
+            "alice",
+            LoopbackIdentity::Principal(trusted("alice", &[], &["mcp:read"])),
+        )
+        .await
+        .unwrap();
+    let _anonymous = app
+        .loopback
+        .connect("anonymous", LoopbackIdentity::Anonymous)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *init.0.lock().unwrap(),
+        [
+            IdentitySeen {
+                principal: Some("alice".into()),
+                subject: Some("alice".into()),
+                read_scope: true,
+                write_scope: false,
+                identity: Some("alice".into()),
+            },
+            IdentitySeen {
+                principal: None,
+                subject: None,
+                read_scope: false,
+                write_scope: false,
+                identity: None,
+            },
+        ]
+    );
+}
+
 #[r2e_core::test]
 async fn session_private_members_reach_a_loopback_session() {
     let app = plain_app(McpServer::new()).await;
@@ -1213,4 +1284,80 @@ async fn app_shutdown_cancels_live_loopback_sessions() {
         "loopback session survived shutdown"
     );
     assert!(session.list_tools(None).await.is_err());
+}
+
+// ── Rejection bodies and error sources ─────────────────────────────────────
+
+/// An identity whose rejection carries a long message.
+#[derive(Clone)]
+struct Verbose;
+
+/// Well past a kilobyte, well under the 16 KiB the connect keeps.
+const LONG_REASON_LEN: usize = 4000;
+
+impl<S: Send + Sync> FromRequestParts<S> for Verbose {
+    type Rejection = Rejection;
+
+    async fn from_request_parts(_parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Err(Rejection::new(
+            RejectionKind::Unauthenticated,
+            "x".repeat(LONG_REASON_LEN),
+        ))
+    }
+}
+
+#[controller]
+struct VerboseTools {
+    #[inject(identity)]
+    _verbose: Verbose,
+}
+
+#[routes]
+impl VerboseTools {
+    #[tool]
+    async fn never(&self) -> &'static str {
+        "never"
+    }
+}
+
+#[r2e_core::test]
+async fn a_long_rejection_body_is_kept_whole() {
+    let app = boot!(AppBuilder::new().plugin(McpServer::new()), VerboseTools);
+    let err = app
+        .loopback
+        .connect("v", LoopbackIdentity::Anonymous)
+        .await
+        .map(drop)
+        .expect_err("the scope rejects every connect");
+    match err {
+        LoopbackError::Rejected(status, body) => {
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(
+                body.contains(&"x".repeat(LONG_REASON_LEN)),
+                "body of {} bytes",
+                body.len()
+            );
+        }
+        other => panic!("expected Rejected, got {other}"),
+    }
+}
+
+#[test]
+fn auth_and_handshake_failures_expose_their_cause() {
+    use std::error::Error as _;
+
+    let auth = LoopbackError::Unauthorized(r2e_mcp::auth::McpAuthError::InvalidToken("expired"));
+    let source = auth.source().expect("auth cause");
+    assert_eq!(
+        source.to_string(),
+        r2e_mcp::auth::McpAuthError::InvalidToken("expired").to_string()
+    );
+
+    let handshake = LoopbackError::Handshake(Box::new(
+        rmcp::service::ClientInitializeError::ExpectedInitResult(None),
+    ));
+    let source = handshake.source().expect("handshake cause");
+    assert!(source.to_string().contains("expect initialized result"), "{source}");
+
+    assert!(LoopbackError::NotMounted.source().is_none());
 }

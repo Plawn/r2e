@@ -439,3 +439,18 @@ async fn stateless_client_disconnect_logs_no_error() {
         "ERROR events after a client disconnect: {errors:?}"
     );
 }
+
+#[r2e_core::test]
+async fn transport_builders_keep_the_earlier_settings() {
+    let (router, _log) = fixture_app_with(
+        McpServer::new()
+            .with_instructions("call add")
+            .with_sse_keep_alive_secs(5)
+            .with_max_request_body_bytes(1024 * 1024),
+    )
+    .await;
+
+    let response = support::post(&router, "/mcp", None, &support::initialize_body()).await;
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.result()["instructions"], "call add");
+}

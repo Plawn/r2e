@@ -18,6 +18,7 @@ mod keycloak;
 mod layer;
 mod observability;
 mod pagination;
+mod registry;
 mod scopes;
 mod sessions;
 mod shim;

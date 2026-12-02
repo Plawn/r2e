@@ -423,6 +423,23 @@ async fn cache_cap_evicts_only_the_least_recently_used_entry() {
     );
 }
 
+/// Pruning a full flight table drops only finished flights: a token still
+/// in flight keeps coalescing even when a new token arrives meanwhile.
+#[r2e_core::test]
+async fn a_full_flight_table_keeps_the_live_flights() {
+    let (base, log) = mini_endpoint(|_| (200, active_response())).await;
+    let backend = introspection_backend(&format!("{base}/introspect"))
+        .with_cache(Duration::from_secs(3600), 1);
+
+    let (a, b, a_again) = r2e_core::rt::join!(
+        backend.validate("token-a"),
+        backend.validate("token-b"), // table full: validates on its own
+        backend.validate("token-a"), // joins token-a's flight
+    );
+    assert!(a.is_ok() && b.is_ok() && a_again.is_ok());
+    assert_eq!(log.lock().unwrap().len(), 2, "token-a must be introspected once");
+}
+
 // ── Userinfo ───────────────────────────────────────────────────────────────
 
 fn userinfo_backend(endpoint: &str) -> UserinfoBackend {

@@ -465,6 +465,52 @@ mod boot {
         }
     }
 
+    #[controller]
+    struct NotificationMethod;
+
+    #[routes]
+    impl NotificationMethod {
+        #[method(name = "notifications/acme")]
+        async fn notify(&self) -> Value {
+            json!({})
+        }
+    }
+
+    #[controller]
+    struct DirectoryRead;
+
+    #[routes]
+    impl DirectoryRead {
+        #[method(name = "resources/directory/read")]
+        async fn read(&self) -> Value {
+            json!({})
+        }
+    }
+
+    #[controller]
+    struct TaskMethods;
+
+    #[routes]
+    impl TaskMethods {
+        #[method(name = "tasks/get")]
+        async fn get(&self) -> Value {
+            json!({})
+        }
+    }
+
+    const TASKS: &str = "io.modelcontextprotocol/tasks";
+
+    macro_rules! boot {
+        ($service:ty, $server:expr $(,)?) => {
+            let _ = AppBuilder::new()
+                .plugin($server)
+                .build_state()
+                .await
+                .register_mcp_service::<$service>()
+                .build();
+        };
+    }
+
     #[r2e_core::test]
     #[should_panic(expected = "cannot be served")]
     async fn a_core_method_name_aborts_startup() {
@@ -485,6 +531,37 @@ mod boot {
             .await
             .register_mcp_service::<SkillMethods>()
             .build();
+    }
+
+    #[r2e_core::test]
+    #[should_panic(expected = "is not a request method name")]
+    async fn a_notification_method_name_aborts_startup() {
+        boot!(NotificationMethod, McpServer::new());
+    }
+
+    #[r2e_core::test]
+    #[should_panic(expected = "directoryRead")]
+    async fn directory_read_needs_the_skills_extension_to_allow_it() {
+        boot!(DirectoryRead, McpServer::new().with_extension(SKILLS, json!({})));
+    }
+
+    #[r2e_core::test]
+    async fn directory_read_is_served_once_the_skills_extension_allows_it() {
+        boot!(
+            DirectoryRead,
+            McpServer::new().with_extension(SKILLS, json!({ "directoryRead": true })),
+        );
+    }
+
+    #[r2e_core::test]
+    #[should_panic(expected = "io.modelcontextprotocol/tasks")]
+    async fn a_task_method_without_the_tasks_extension_aborts_startup() {
+        boot!(TaskMethods, McpServer::new());
+    }
+
+    #[r2e_core::test]
+    async fn a_task_method_is_served_once_the_tasks_extension_is_declared() {
+        boot!(TaskMethods, McpServer::new().with_extension(TASKS, json!({})));
     }
 
     #[r2e_core::test]

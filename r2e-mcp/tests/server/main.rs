@@ -8,11 +8,13 @@ mod support;
 mod fixtures;
 
 mod access;
+mod catalog;
 mod completion;
 mod dispatch;
 mod dynamic;
 mod elicitation;
 mod global;
+mod handler;
 mod identity;
 mod interceptors;
 mod lifecycle;
@@ -34,8 +36,10 @@ mod rejection;
 mod resources;
 mod schema;
 mod persistence;
+mod session_contracts;
 mod sessions;
 #[cfg(feature = "testing")]
 mod test_client;
+mod uri_template;
 mod view_filter;
 mod wire_golden;

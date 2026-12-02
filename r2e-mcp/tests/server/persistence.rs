@@ -71,6 +71,8 @@ struct Recording {
     hold_loads: Arc<AtomicBool>,
     held_loads: Arc<AtomicUsize>,
     release_loads: Arc<Notify>,
+    /// The `ttl` of every `store` call, in call order.
+    ttls: Arc<Mutex<Vec<Duration>>>,
 }
 
 impl Recording {
@@ -101,6 +103,7 @@ impl McpSessionStore for Recording {
 
     fn store(&self, id: &str, record: &[u8], ttl: Duration) -> McpSessionStoreFuture<'_, ()> {
         self.ops.lock().unwrap().push(format!("store {id}"));
+        self.ttls.lock().unwrap().push(ttl);
         if self.fail_store.load(Ordering::SeqCst) {
             return Box::pin(async { Err("backend down".into()) });
         }
@@ -207,6 +210,20 @@ async fn reached(counter: &AtomicUsize, expected: usize) -> bool {
 
 const STORE: &str = "mcp:\n  session:\n    store-ttl-secs: 60\n";
 
+#[r2e_core::test(flavor = "current_thread", start_paused = true)]
+async fn an_unset_store_ttl_defaults_to_thirty_minutes() {
+    let store = Recording::default();
+    let probe = InitProbe::default();
+    let (router, _) = app("", McpServer::new().with_session_store(store.clone()), &probe).await;
+    support::initialize(&router, "/mcp").await;
+    let ttls = store.ttls.lock().unwrap().clone();
+    assert!(!ttls.is_empty(), "{:?}", store.ops());
+    assert!(
+        ttls.iter().all(|&ttl| ttl == Duration::from_secs(30 * 60)),
+        "{ttls:?}"
+    );
+}
+
 // ── Restore ────────────────────────────────────────────────────────────────
 
 #[r2e_core::test(flavor = "current_thread", start_paused = true)]
@@ -299,6 +316,31 @@ async fn active_session_is_re_armed_at_half_life() {
     assert_eq!(store.count("store"), 4, "{:?}", store.ops());
     // t=10.5: a 4 s record written at t=0 would be long gone.
     assert_eq!(add(&b, &session).await, StatusCode::OK);
+}
+
+/// A record written under another layout version is treated as absent:
+/// the id is unknown to the restoring instance.
+#[r2e_core::test(flavor = "current_thread", start_paused = true)]
+async fn record_of_another_layout_version_is_not_restored() {
+    let store = Recording::default();
+    let (a, b, _, _) = pair(STORE, &store).await;
+    let session = support::initialize(&a, "/mcp").await;
+
+    let bytes = store.inner.load(&session).await.unwrap().expect("record written");
+    let mut record: serde_json::Value = r2e_core::json::from_slice(&bytes).unwrap();
+    let version = record["v"].as_u64().expect("versioned record");
+    record["v"] = json!(version + 1);
+    store
+        .inner
+        .store(
+            &session,
+            &r2e_core::json::to_vec(&record).unwrap(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(add(&b, &session).await, StatusCode::NOT_FOUND);
 }
 
 // ── Delete ─────────────────────────────────────────────────────────────────

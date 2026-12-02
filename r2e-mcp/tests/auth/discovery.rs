@@ -271,3 +271,44 @@ async fn a_metadata_document_over_the_bound_is_refused() {
         "{err}"
     );
 }
+
+/// A metadata document streamed in several chunks (no `content-length`) is
+/// bounded on its running total, not on anything larger: a few KiB pass.
+#[r2e_core::test]
+async fn a_chunked_document_under_the_limit_is_read_whole() {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let document = json!({
+        "issuer": base,
+        "jwks_uri": "http://j/x",
+        "padding": "p".repeat(8 * 1024),
+    })
+    .to_string();
+    r2e_core::rt::spawn(async move {
+        let Ok((mut stream, _)) = listener.accept().await else {
+            return;
+        };
+        let mut buf = vec![0u8; 4096];
+        let _ = stream.read(&mut buf).await;
+        let _ = stream
+            .write_all(
+                b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                  transfer-encoding: chunked\r\nconnection: close\r\n\r\n",
+            )
+            .await;
+        let (head, tail) = document.as_bytes().split_at(document.len() / 2);
+        for part in [head, tail] {
+            let _ = stream.write_all(format!("{:x}\r\n", part.len()).as_bytes()).await;
+            let _ = stream.write_all(part).await;
+            let _ = stream.write_all(b"\r\n").await;
+            let _ = stream.flush().await;
+            r2e_core::rt::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        let _ = stream.write_all(b"0\r\n\r\n").await;
+        let _ = stream.shutdown().await;
+    });
+
+    let client = DiscoveryClient::new(reqwest::Client::new(), &base, 3600);
+    let meta = client.get().await.expect("a chunked document is accepted");
+    assert_eq!(meta.issuer, base);
+}

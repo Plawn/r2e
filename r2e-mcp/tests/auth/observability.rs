@@ -871,3 +871,74 @@ async fn dcr_rejection_sample_is_the_first_three_uris_clipped() {
         "{lines:#?}"
     );
 }
+
+/// A request body delivered in several frames, as a client streaming it.
+struct Chunked(std::collections::VecDeque<r2e_core::http::Bytes>);
+
+impl http_body::Body for Chunked {
+    type Data = r2e_core::http::Bytes;
+    type Error = std::convert::Infallible;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Ready(self.0.pop_front().map(|data| Ok(http_body::Frame::data(data))))
+    }
+}
+
+/// POST `body` (authenticated, rmcp's required headers) and return the one
+/// request line it logged.
+async fn logged_post(captured: &Captured, router: &r2e_core::http::Routes, body: Body) -> Line {
+    let bearer = format!("Bearer {}", test_jwt().token("alice", &[]));
+    captured.take();
+    send(
+        router,
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", bearer.as_str()),
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+        ],
+        body,
+    )
+    .await;
+    let mut lines = captured.with_message(REQUEST);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    lines.remove(0)
+}
+
+/// A body read in several frames, exactly at `mcp.max-request-body-bytes`,
+/// is copied whole: the limit is on the running total and is inclusive.
+#[r2e_core::test(flavor = "current_thread")]
+async fn a_chunked_body_at_the_limit_is_logged() {
+    let captured = Captured::default();
+    let _guard = captured.install();
+    let body = support::initialize_body().to_string().into_bytes();
+    let router = crate::fixtures::secured_plugin_app(
+        r2e_mcp::McpServer::new()
+            .with_auth(offline_auth())
+            .with_token_validator(crate::fixtures::pinned(&test_jwt()))
+            .with_max_request_body_bytes(body.len() as u64),
+    )
+    .await;
+    let (head, tail) = body.split_at(body.len() / 2);
+    let chunks = [head, tail]
+        .map(r2e_core::http::Bytes::copy_from_slice)
+        .into_iter()
+        .collect();
+    let line = logged_post(&captured, &router, Body::new(Chunked(chunks))).await;
+    assert_eq!(line.field("status"), "200", "{line:#?}");
+    assert_eq!(line.field("rpc_method"), "initialize", "{line:#?}");
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn a_batch_body_logs_as_a_batch() {
+    let captured = Captured::default();
+    let _guard = captured.install();
+    let router = secured_app().await;
+    let batch = format!("  [{}]", support::initialize_body());
+    let line = logged_post(&captured, &router, Body::from(batch)).await;
+    assert_eq!(line.field("rpc_method"), "batch", "{line:#?}");
+}

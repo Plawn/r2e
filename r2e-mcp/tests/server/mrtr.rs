@@ -499,6 +499,51 @@ async fn rounds_are_capped() {
     );
 }
 
+/// `mrtr-max-rounds: 0` is not a cap of zero: it falls back to the default.
+#[r2e_core::test]
+async fn zero_max_rounds_uses_the_default() {
+    let router = AppBuilder::new()
+        .override_config(
+            r2e_core::R2eConfig::from_yaml_str(&format!(
+                "mcp:\n  request-state-key: {KEY}\n  mrtr-max-rounds: 0\n"
+            ))
+            .unwrap(),
+        )
+        .load_config::<()>()
+        .plugin(McpServer::new())
+        .build_state()
+        .await
+        .register_mcp_service::<RoundTools>()
+        .build();
+    let mut sealed = state(tool(&router, "sequence", json!({})).await.result(), &["step-0"]);
+    for step in 0..2 {
+        sealed = state(
+            tool(
+                &router,
+                "sequence",
+                json!({
+                    "inputResponses": { format!("step-{step}"): accept(true) },
+                    "requestState": sealed,
+                }),
+            )
+            .await
+            .result(),
+            &[&format!("step-{}", step + 1)],
+        );
+    }
+    let response = tool(
+        &router,
+        "sequence",
+        json!({ "inputResponses": { "step-2": accept(true) }, "requestState": sealed }),
+    )
+    .await;
+    assert_eq!(
+        response.result()["content"][0]["text"], "true,true,true",
+        "{}",
+        response.raw_body
+    );
+}
+
 #[r2e_core::test]
 async fn a_bad_answer_is_an_error_not_a_new_round() {
     let router = keyed().await;
@@ -619,4 +664,32 @@ async fn legacy_sessions_keep_the_live_channel() {
 #[should_panic(expected = "mcp.request-state-key")]
 async fn a_short_key_fails_the_boot() {
     app(McpServer::new().with_request_state_key("too-short")).await;
+}
+
+#[r2e_core::test]
+async fn a_state_tells_apart_arrays_whose_items_concatenate_alike() {
+    let router = keyed().await;
+    let sealed = state(
+        tool(
+            &router,
+            "delete",
+            json!({ "arguments": { "id": 1, "force": true, "tags": [1, 2] } }),
+        )
+        .await
+        .result(),
+        &["confirm"],
+    );
+    // `[1, 2]` and `[12]` are other arguments, even though their items
+    // print the same once the separators are gone.
+    let other = tool(
+        &router,
+        "delete",
+        json!({
+            "arguments": { "id": 1, "force": true, "tags": [12] },
+            "inputResponses": { "confirm": accept(true) },
+            "requestState": sealed,
+        }),
+    )
+    .await;
+    assert_eq!(error(&other)["code"], -32602, "{}", other.raw_body);
 }
