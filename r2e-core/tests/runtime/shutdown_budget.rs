@@ -461,41 +461,66 @@ mod sharded {
 
     /// Same guarantee as the single-listener path: each worker bounds its own
     /// drain, so the whole set finishes within `drain_timeout` of the signal.
+    ///
+    /// The sharded path only takes an address, so the port is picked by
+    /// binding `:0` and closing the probe socket — another test can take it in
+    /// between. The readiness wait therefore watches the server too: a server
+    /// that exits before accepting (a failed bind) is retried on a fresh port,
+    /// and its error is reported instead of a bare "never accepted" (#1547).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn drain_timeout_bounds_each_worker_and_on_stop_still_runs() {
-        let port = free_port();
-        let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
-        let yaml = format!("server:\n  workers: 2\n  port: {port}\n");
-        let config = R2eConfig::from_yaml_str(&yaml).unwrap();
-        let stopped = Arc::new(AtomicBool::new(false));
-        let stopped_hook = stopped.clone();
+        const ATTEMPTS: usize = 3;
+        const READY_WITHIN: Duration = Duration::from_secs(30);
 
-        let app = AppBuilder::new()
-            .override_config(config)
-            .load_config::<()>()
-            .with_state(())
-            .register_routes(slow_router())
-            .drain_timeout(Duration::from_millis(300))
-            .on_stop(move |_state| {
-                let stopped = stopped_hook.clone();
-                async move {
-                    stopped.store(true, Ordering::SeqCst);
+        let mut failures = Vec::new();
+        let (mut sock, stop, server, stopped) = 'boot: {
+            for _ in 0..ATTEMPTS {
+                let port = free_port();
+                let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+                let yaml = format!("server:\n  workers: 2\n  port: {port}\n");
+                let config = R2eConfig::from_yaml_str(&yaml).unwrap();
+                let stopped = Arc::new(AtomicBool::new(false));
+                let stopped_hook = stopped.clone();
+
+                let app = AppBuilder::new()
+                    .override_config(config)
+                    .load_config::<()>()
+                    .with_state(())
+                    .register_routes(slow_router())
+                    .drain_timeout(Duration::from_millis(300))
+                    .on_stop(move |_state| {
+                        let stopped = stopped_hook.clone();
+                        async move {
+                            stopped.store(true, Ordering::SeqCst);
+                        }
+                    })
+                    .prepare(&addr.to_string());
+                let stop = app.stop_handle();
+                let server =
+                    r2e_core::rt::spawn(async move { app.run().await.map_err(|e| e.to_string()) });
+
+                // Wait for the workers to bind (or the server to give up).
+                let deadline = Instant::now() + READY_WITHIN;
+                loop {
+                    if let Ok(s) = r2e_core::rt::TcpStream::connect(addr).await {
+                        break 'boot (s, stop, server, stopped);
+                    }
+                    if server.is_finished() {
+                        failures.push(format!("port {port}: {:?}", server.await));
+                        break;
+                    }
+                    assert!(
+                        Instant::now() < deadline,
+                        "sharded server on port {port} neither accepted a connection nor \
+                         exited within {READY_WITHIN:?}; earlier attempts: {failures:?}"
+                    );
+                    r2e_core::rt::sleep(Duration::from_millis(25)).await;
                 }
-            })
-            .prepare(&addr.to_string());
-        let stop = app.stop_handle();
-        let server = r2e_core::rt::spawn(async move { app.run().await.map_err(|e| e.to_string()) });
-
-        // Wait for the workers to bind, then pin one of them on a slow handler.
-        let mut sock = None;
-        for _ in 0..200 {
-            if let Ok(s) = r2e_core::rt::TcpStream::connect(addr).await {
-                sock = Some(s);
-                break;
             }
-            r2e_core::rt::sleep(Duration::from_millis(25)).await;
-        }
-        let mut sock = sock.expect("sharded server never accepted a connection");
+            panic!("sharded server exited before accepting, {ATTEMPTS} times: {failures:?}");
+        };
+
+        // Pin one worker on a slow handler.
         {
             use r2e_core::rt::io::AsyncWriteExt as _;
             sock.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
