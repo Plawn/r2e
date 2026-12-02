@@ -708,6 +708,9 @@ async fn introspection_accepts_a_token_expiring_this_second() {
 /// and then held without ever completing (the endpoint serves each
 /// connection on its own task, so they block nothing). Only the two tok-d
 /// validations insert.
+///
+/// History and an unexplained CI signature (second tok-d never reached the
+/// endpoint): `docs/mutants/r2e-mcp-2026-12-01/auth.md` § Follow-up.
 #[r2e_core::test]
 async fn re_inserting_a_cached_token_evicts_nothing_else() {
     let (base, log) = concurrent_endpoint(|_| (200, active_response())).await;

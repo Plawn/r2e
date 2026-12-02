@@ -36,7 +36,7 @@ All in `r2e-mcp/tests/auth/` (target `auth`).
 | `error.rs:148` control-char guard | `layer::challenge_values_escape_quotes_and_drop_control_characters` |
 | `error.rs:250/251` escape / quote guards | `endpoint::challenges_are_parsed_per_rfc_9110_before_completion` (2 new cases) |
 | `extract.rs:80/84/88` `Identity` accessors (×7) | `identity::principal_identity_accessors_delegate_to_the_user` |
-| `opaque.rs:127` `&&`→`\|\|` | `backends::re_inserting_a_cached_token_evicts_nothing_else` (detected as a timeout under cargo-mutants' 120 s bound, not a plain failure) |
+| `opaque.rs:127` `&&`→`\|\|` | `backends::re_inserting_a_cached_token_evicts_nothing_else` (a plain failure since d0f27ce9; it used to deadlock on failure, see below) |
 | `opaque.rs:182/183` dead-slot prune | `backends::a_cancelled_flight_does_not_block_coalescing_at_the_cap` |
 | `opaque.rs:194` flight-table hard bound | `backends::a_full_flight_table_validates_new_tokens_uncoalesced` |
 | `opaque.rs:398` `<`→`<=` (exp inclusive) | `backends::introspection_accepts_a_token_expiring_this_second` |
@@ -70,3 +70,46 @@ All in `r2e-mcp/tests/auth/` (target `auth`).
   parses the header itself and logs `malformed_header` before it calls the
   validator (`observability::each_rejection_logs_its_cause`). The arm only
   keeps the match total over a `#[non_exhaustive]` enum.
+
+## Follow-up: flaky `re_inserting_a_cached_token_evicts_nothing_else` (2026-12-02)
+
+The first version of this test went red once in CI on #191 (run
+46763131756). Commit d0f27ce9 rewrote it. Two problems were understood and
+fixed. One CI signature is still unexplained.
+
+**Understood and fixed:**
+
+- **Order-dependent setup.** The old test ran `join!(c, e, d, d)` and assumed
+  the cache saw the inserts in the order the endpoint answered. `join!` can
+  process e's response before c's. The first tok-d insert then evicts tok-e,
+  and the final check fails with one extra request. This reproduced locally
+  in about 5 % of runs. The new test caches tok-c and tok-e sequentially. It
+  fills the flight table with tok-f and tok-g, which are polled exactly once
+  and held. A per-connection `concurrent_endpoint` serves them so they block
+  nothing.
+- **Deadlock on failure.** `assert_eq!(log.lock().unwrap().len(), .., "{:?}",
+  log.lock().unwrap())` keeps the operand's guard alive through the message,
+  so a failure hung instead of panicking. That is why cargo-mutants reported
+  the mutant as a timeout.
+- **Trap: `rt::timeout(Duration::ZERO, fut)` is not "poll once".** The timer
+  only fires on the next ~1 ms tick, which is long enough for a localhost
+  validation to complete. Use `std::future::poll_fn` to poll exactly once.
+
+**Unexplained: the CI failure itself.** CI failed on the precondition, not
+on the final check. The endpoint logged only three requests (tok-c, tok-e,
+tok-d), all four validations returned `Ok`, so the second tok-d was answered
+without reaching the IdP. Reading `TokenCache::singleflight` does not show
+how. Flight registration is synchronous on the first poll, and `join!` polls
+c, e, d1, d2 in that order on its first pass (tokio 1.52.3 `Rotator` starts at
+0). With c and e in flight, both tok-d should hit the hard bound and validate
+alone. The only mechanism seen to produce this signature is c/e completing
+before the d's are first polled (the `timeout(ZERO)` trap above), and the old
+test did not use it.
+
+**If it comes back:** the new test asserts the same precondition
+(`requests_for(tok-d) == 2`, with the request log in the message), so the
+signature would show up there. Check whether a flight can be freed or missed
+before the hard bound is evaluated: log `flights.len()` and the
+`strong_count` of each slot in `singleflight` at the moment a tok-d registers.
+Loop the test on the CI runner, not locally: the sandbox proxy makes local
+reqwest-to-localhost runs hang intermittently.
