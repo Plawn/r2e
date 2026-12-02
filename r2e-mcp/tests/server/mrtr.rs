@@ -665,3 +665,31 @@ async fn legacy_sessions_keep_the_live_channel() {
 async fn a_short_key_fails_the_boot() {
     app(McpServer::new().with_request_state_key("too-short")).await;
 }
+
+#[r2e_core::test]
+async fn a_state_tells_apart_arrays_whose_items_concatenate_alike() {
+    let router = keyed().await;
+    let sealed = state(
+        tool(
+            &router,
+            "delete",
+            json!({ "arguments": { "id": 1, "force": true, "tags": [1, 2] } }),
+        )
+        .await
+        .result(),
+        &["confirm"],
+    );
+    // `[1, 2]` and `[12]` are other arguments, even though their items
+    // print the same once the separators are gone.
+    let other = tool(
+        &router,
+        "delete",
+        json!({
+            "arguments": { "id": 1, "force": true, "tags": [12] },
+            "inputResponses": { "confirm": accept(true) },
+            "requestState": sealed,
+        }),
+    )
+    .await;
+    assert_eq!(error(&other)["code"], -32602, "{}", other.raw_body);
+}
