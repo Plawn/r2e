@@ -3,7 +3,7 @@
 //! status is only a fallback for unknown kinds).
 
 use r2e_core::http::StatusCode;
-use r2e_core::{Rejection, RejectionKind};
+use r2e_core::{HttpError, Rejection, RejectionKind};
 use r2e_mcp::McpError;
 use serde_json::json;
 
@@ -93,5 +93,99 @@ fn unlisted_statuses_keep_their_classification() {
     assert!(matches!(
         McpError::from(Rejection::from_status(StatusCode::BAD_GATEWAY, "up")),
         McpError::Internal(_)
+    ));
+}
+
+#[test]
+fn the_kind_wins_over_a_remapped_status() {
+    // An envelope may answer a kind with another status (a 403 hidden as a
+    // 404, a timeout as a 408): MCP still projects the kind.
+    let remapped = |kind, status| McpError::from(Rejection::with_status(kind, status, "boom"));
+    assert!(matches!(
+        remapped(RejectionKind::Unauthenticated, StatusCode::FORBIDDEN),
+        McpError::Unauthorized(m) if m == "boom"
+    ));
+    assert!(matches!(
+        remapped(RejectionKind::Forbidden, StatusCode::NOT_FOUND),
+        McpError::Forbidden(m) if m == "boom"
+    ));
+    assert!(matches!(
+        remapped(RejectionKind::NotFound, StatusCode::GONE),
+        McpError::NotFound(m) if m == "boom"
+    ));
+    for kind in [
+        RejectionKind::Internal,
+        RejectionKind::Unavailable,
+        RejectionKind::Timeout,
+    ] {
+        assert!(
+            matches!(
+                remapped(kind, StatusCode::REQUEST_TIMEOUT),
+                McpError::Internal(ref m) if m == "boom"
+            ),
+            "{kind:?}"
+        );
+    }
+}
+
+/// The status fallback: an `Opaque` rejection and an `HttpError::Custom`
+/// are only known by their status.
+fn by_status(status: StatusCode) -> [McpError; 2] {
+    [
+        McpError::from(Rejection::with_status(RejectionKind::Opaque, status, "m")),
+        McpError::from(HttpError::Custom {
+            status,
+            body: json!({ "error": "m" }),
+        }),
+    ]
+}
+
+#[test]
+fn an_opaque_status_maps_like_an_http_error() {
+    for error in by_status(StatusCode::UNAUTHORIZED) {
+        assert!(matches!(error, McpError::Unauthorized(ref m) if m == "m"), "{error:?}");
+    }
+    for error in by_status(StatusCode::FORBIDDEN) {
+        assert!(matches!(error, McpError::Forbidden(ref m) if m == "m"), "{error:?}");
+    }
+    for error in by_status(StatusCode::NOT_FOUND) {
+        assert!(matches!(error, McpError::NotFound(ref m) if m == "m"), "{error:?}");
+    }
+    for status in [StatusCode::BAD_REQUEST, StatusCode::UNPROCESSABLE_ENTITY] {
+        for error in by_status(status) {
+            assert!(matches!(error, McpError::InvalidParams(ref m) if m == "m"), "{error:?}");
+        }
+    }
+    for status in [StatusCode::INTERNAL_SERVER_ERROR, StatusCode::SERVICE_UNAVAILABLE] {
+        for error in by_status(status) {
+            assert!(matches!(error, McpError::Internal(ref m) if m == "m"), "{error:?}");
+        }
+    }
+    for error in by_status(StatusCode::IM_A_TEAPOT) {
+        assert!(matches!(error, McpError::Tool { ref message, .. } if message == "m"), "{error:?}");
+    }
+}
+
+#[test]
+fn named_http_errors_keep_their_message() {
+    assert!(matches!(
+        McpError::from(HttpError::not_found("gone")),
+        McpError::NotFound(m) if m == "gone"
+    ));
+    assert!(matches!(
+        McpError::from(HttpError::unauthorized("who")),
+        McpError::Unauthorized(m) if m == "who"
+    ));
+    assert!(matches!(
+        McpError::from(HttpError::forbidden("no")),
+        McpError::Forbidden(m) if m == "no"
+    ));
+    assert!(matches!(
+        McpError::from(HttpError::bad_request("bad")),
+        McpError::InvalidParams(m) if m == "bad"
+    ));
+    assert!(matches!(
+        McpError::from(HttpError::internal("oops")),
+        McpError::Internal(m) if m == "oops"
     ));
 }

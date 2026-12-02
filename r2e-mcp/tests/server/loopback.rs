@@ -1214,3 +1214,79 @@ async fn app_shutdown_cancels_live_loopback_sessions() {
     );
     assert!(session.list_tools(None).await.is_err());
 }
+
+// ── Rejection bodies and error sources ─────────────────────────────────────
+
+/// An identity whose rejection carries a long message.
+#[derive(Clone)]
+struct Verbose;
+
+/// Well past a kilobyte, well under the 16 KiB the connect keeps.
+const LONG_REASON_LEN: usize = 4000;
+
+impl<S: Send + Sync> FromRequestParts<S> for Verbose {
+    type Rejection = Rejection;
+
+    async fn from_request_parts(_parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        Err(Rejection::new(
+            RejectionKind::Unauthenticated,
+            "x".repeat(LONG_REASON_LEN),
+        ))
+    }
+}
+
+#[controller]
+struct VerboseTools {
+    #[inject(identity)]
+    _verbose: Verbose,
+}
+
+#[routes]
+impl VerboseTools {
+    #[tool]
+    async fn never(&self) -> &'static str {
+        "never"
+    }
+}
+
+#[r2e_core::test]
+async fn a_long_rejection_body_is_kept_whole() {
+    let app = boot!(AppBuilder::new().plugin(McpServer::new()), VerboseTools);
+    let err = app
+        .loopback
+        .connect("v", LoopbackIdentity::Anonymous)
+        .await
+        .map(drop)
+        .expect_err("the scope rejects every connect");
+    match err {
+        LoopbackError::Rejected(status, body) => {
+            assert_eq!(status, StatusCode::UNAUTHORIZED);
+            assert!(
+                body.contains(&"x".repeat(LONG_REASON_LEN)),
+                "body of {} bytes",
+                body.len()
+            );
+        }
+        other => panic!("expected Rejected, got {other}"),
+    }
+}
+
+#[test]
+fn auth_and_handshake_failures_expose_their_cause() {
+    use std::error::Error as _;
+
+    let auth = LoopbackError::Unauthorized(r2e_mcp::auth::McpAuthError::InvalidToken("expired"));
+    let source = auth.source().expect("auth cause");
+    assert_eq!(
+        source.to_string(),
+        r2e_mcp::auth::McpAuthError::InvalidToken("expired").to_string()
+    );
+
+    let handshake = LoopbackError::Handshake(Box::new(
+        rmcp::service::ClientInitializeError::ExpectedInitResult(None),
+    ));
+    let source = handshake.source().expect("handshake cause");
+    assert!(source.to_string().contains("expect initialized result"), "{source}");
+
+    assert!(LoopbackError::NotMounted.source().is_none());
+}

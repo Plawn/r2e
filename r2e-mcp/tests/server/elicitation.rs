@@ -371,6 +371,16 @@ async fn url_mode_alongside_the_raw_call() {
 }
 
 #[r2e_core::test]
+async fn a_declined_url_elicitation_is_a_decline() {
+    let router = app(McpServer::new()).await;
+    let session = initialize(&router, json!({ "elicitation": { "url": {} } })).await;
+    let mut stream = Stream::open(&router, Some(&session), &tool("consent")).await;
+    let request = stream.elicitation().await;
+    answer(&router, &session, &request, json!({ "action": "decline" })).await;
+    assert_eq!(text(&stream.response().await), "Decline id=9");
+}
+
+#[r2e_core::test]
 async fn url_only_clients_do_not_get_forms() {
     let router = app(McpServer::new()).await;
     let session = initialize(&router, json!({ "elicitation": { "url": {} } })).await;
