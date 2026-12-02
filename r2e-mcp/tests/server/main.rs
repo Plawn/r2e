@@ -8,6 +8,7 @@ mod support;
 mod fixtures;
 
 mod access;
+mod catalog;
 mod completion;
 mod dispatch;
 mod dynamic;
