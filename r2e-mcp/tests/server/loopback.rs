@@ -1108,6 +1108,77 @@ async fn session_init_runs_once_for_a_loopback_session() {
     assert_eq!(init.calls.load(Ordering::SeqCst), 1);
 }
 
+/// What a `session_init` hook read from `SessionInit`'s identity accessors.
+#[derive(Clone, Debug, PartialEq)]
+struct IdentitySeen {
+    principal: Option<String>,
+    subject: Option<String>,
+    read_scope: bool,
+    write_scope: bool,
+    identity: Option<String>,
+}
+
+#[derive(Clone, Default)]
+struct IdentityInit(Arc<Mutex<Vec<IdentitySeen>>>);
+
+impl McpSessionInit for IdentityInit {
+    async fn init(&self, session: &SessionInit) -> Result<SessionToolset, McpError> {
+        self.0.lock().unwrap().push(IdentitySeen {
+            principal: session.principal().map(|p| p.user.sub.clone()),
+            subject: session.subject().map(str::to_owned),
+            read_scope: session.has_scope("mcp:read"),
+            write_scope: session.has_scope("mcp:write"),
+            identity: session.identity::<McpPrincipal>().map(|p| p.user.sub.clone()),
+        });
+        Ok(SessionToolset::new())
+    }
+}
+
+#[r2e_core::test]
+async fn session_init_reads_the_connect_principal() {
+    let init = IdentityInit::default();
+    let app = boot!(
+        AppBuilder::new()
+            .provide(init.clone())
+            .plugin(McpServer::new().session_init::<IdentityInit>()),
+        LoopTools
+    );
+
+    let _alice = app
+        .loopback
+        .connect(
+            "alice",
+            LoopbackIdentity::Principal(trusted("alice", &[], &["mcp:read"])),
+        )
+        .await
+        .unwrap();
+    let _anonymous = app
+        .loopback
+        .connect("anonymous", LoopbackIdentity::Anonymous)
+        .await
+        .unwrap();
+
+    assert_eq!(
+        *init.0.lock().unwrap(),
+        [
+            IdentitySeen {
+                principal: Some("alice".into()),
+                subject: Some("alice".into()),
+                read_scope: true,
+                write_scope: false,
+                identity: Some("alice".into()),
+            },
+            IdentitySeen {
+                principal: None,
+                subject: None,
+                read_scope: false,
+                write_scope: false,
+                identity: None,
+            },
+        ]
+    );
+}
+
 #[r2e_core::test]
 async fn session_private_members_reach_a_loopback_session() {
     let app = plain_app(McpServer::new()).await;

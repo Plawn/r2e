@@ -318,6 +318,31 @@ async fn active_session_is_re_armed_at_half_life() {
     assert_eq!(add(&b, &session).await, StatusCode::OK);
 }
 
+/// A record written under another layout version is treated as absent:
+/// the id is unknown to the restoring instance.
+#[r2e_core::test(flavor = "current_thread", start_paused = true)]
+async fn record_of_another_layout_version_is_not_restored() {
+    let store = Recording::default();
+    let (a, b, _, _) = pair(STORE, &store).await;
+    let session = support::initialize(&a, "/mcp").await;
+
+    let bytes = store.inner.load(&session).await.unwrap().expect("record written");
+    let mut record: serde_json::Value = r2e_core::json::from_slice(&bytes).unwrap();
+    let version = record["v"].as_u64().expect("versioned record");
+    record["v"] = json!(version + 1);
+    store
+        .inner
+        .store(
+            &session,
+            &r2e_core::json::to_vec(&record).unwrap(),
+            Duration::from_secs(60),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(add(&b, &session).await, StatusCode::NOT_FOUND);
+}
+
 // ── Delete ─────────────────────────────────────────────────────────────────
 
 #[r2e_core::test(flavor = "current_thread", start_paused = true)]

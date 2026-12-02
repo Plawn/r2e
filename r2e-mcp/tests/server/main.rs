@@ -36,6 +36,7 @@ mod rejection;
 mod resources;
 mod schema;
 mod persistence;
+mod session_contracts;
 mod sessions;
 #[cfg(feature = "testing")]
 mod test_client;
