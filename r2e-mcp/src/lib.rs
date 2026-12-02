@@ -90,6 +90,8 @@ pub use params::{ObjectParams, Params, ToolParams};
 pub use plugin::McpServer;
 #[doc(hidden)]
 pub use plugin::RMCP_NOISE;
+#[doc(hidden)]
+pub use uri_template::UriTemplate;
 pub use progress::Progress;
 pub use registry::{McpServiceRegistry, RegisteredMcpService};
 pub use resource_updates::McpResourceUpdates;

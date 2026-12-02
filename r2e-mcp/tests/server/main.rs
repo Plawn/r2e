@@ -38,5 +38,6 @@ mod persistence;
 mod sessions;
 #[cfg(feature = "testing")]
 mod test_client;
+mod uri_template;
 mod view_filter;
 mod wire_golden;
