@@ -175,6 +175,103 @@ async fn metadata_without_issuer_is_rejected() {
     );
 }
 
+#[r2e_core::test]
+async fn fresh_primed_metadata_is_served_without_a_round_trip() {
+    let (base, log) = mini_idp(|_| (404, json!({}))).await;
+    let client = DiscoveryClient::new(reqwest::Client::new(), &base, 3600);
+    client
+        .prime(OAuthServerMetadata::from_endpoints(
+            &base,
+            Some(format!("{base}/jwks")),
+            None,
+            None,
+            None,
+            None,
+        ))
+        .await;
+    let got = client.get().await.expect("primed and fresh");
+    assert_eq!(got.issuer, base);
+    assert!(log.lock().unwrap().is_empty(), "{:?}", log.lock().unwrap());
+}
+
+// ── Metadata size bound ────────────────────────────────────────────────────
+
+const MAX_BODY: usize = 1024 * 1024;
+
+/// An IdP serving, on every path, a metadata document of exactly `len`
+/// bytes — with a `content-length` header, or delimited by connection close.
+async fn sized_idp(len: usize, with_length: bool) -> String {
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let prefix = format!(r#"{{"issuer":"{base}","pad":""#);
+    let body = format!("{prefix}{}\"}}", "x".repeat(len - prefix.len() - 2));
+    assert_eq!(body.len(), len);
+    r2e_core::rt::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                break;
+            };
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 4096];
+            while !String::from_utf8_lossy(&buf).contains("\r\n\r\n") {
+                match stream.read(&mut tmp).await {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => buf.extend_from_slice(&tmp[..n]),
+                }
+            }
+            let length = if with_length {
+                format!("content-length: {}\r\n", body.len())
+            } else {
+                String::new()
+            };
+            let head = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n{length}\
+                 connection: close\r\n\r\n"
+            );
+            let _ = stream.write_all(head.as_bytes()).await;
+            let _ = stream.write_all(body.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    });
+    base
+}
+
+async fn discover_sized(len: usize, with_length: bool) -> Result<String, String> {
+    let base = sized_idp(len, with_length).await;
+    let client = DiscoveryClient::new(reqwest::Client::new(), &base, 3600);
+    match client.get().await {
+        Ok(meta) => Ok(meta.issuer.clone()),
+        Err(McpAuthError::Upstream(message)) => Err(message),
+        Err(other) => Err(format!("{other:?}")),
+    }
+}
+
+/// The bound is inclusive: a document of exactly 1 MiB is accepted, whether
+/// its length is declared up front or only known once the body has streamed.
+#[r2e_core::test]
+async fn a_metadata_document_of_exactly_the_bound_is_accepted() {
+    for with_length in [true, false] {
+        let got = discover_sized(MAX_BODY, with_length).await;
+        assert!(got.is_ok(), "with_length={with_length}: {got:?}");
+    }
+}
+
+/// One byte over: refused up front on the declared length, mid-stream
+/// otherwise.
+#[r2e_core::test]
+async fn a_metadata_document_over_the_bound_is_refused() {
+    let err = discover_sized(MAX_BODY + 1, true).await.unwrap_err();
+    assert!(
+        err.contains(&format!("body too large: {} bytes", MAX_BODY + 1)),
+        "{err}"
+    );
+    let err = discover_sized(MAX_BODY + 1, false).await.unwrap_err();
+    assert!(
+        err.contains(&format!("body exceeded {MAX_BODY} bytes")),
+        "{err}"
+    );
+}
+
 /// A metadata document streamed in several chunks (no `content-length`) is
 /// bounded on its running total, not on anything larger: a few KiB pass.
 #[r2e_core::test]

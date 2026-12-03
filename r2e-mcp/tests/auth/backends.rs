@@ -6,7 +6,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use r2e_core::rt::io::{AsyncReadExt, AsyncWriteExt};
-use r2e_core::rt::TcpListener;
+use r2e_core::rt::{TcpListener, TcpStream};
 use r2e_mcp::auth::{
     DiscoveryClient, IntrospectionBackend, McpAuthError, OAuthServerMetadata,
     TokenValidatorBackend, UserinfoBackend,
@@ -30,53 +30,80 @@ fn unix_now() -> u64 {
 pub(crate) async fn mini_endpoint(
     respond: impl Fn(&str) -> (u16, Value) + Send + Sync + 'static,
 ) -> (String, Arc<Mutex<Vec<String>>>) {
+    canned_endpoint(respond, false).await
+}
+
+/// [`mini_endpoint`] serving every connection on its own task: a client that
+/// connects and never sends its request does not block the others.
+async fn concurrent_endpoint(
+    respond: impl Fn(&str) -> (u16, Value) + Send + Sync + 'static,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    canned_endpoint(respond, true).await
+}
+
+type Responder = dyn Fn(&str) -> (u16, Value) + Send + Sync;
+
+async fn canned_endpoint(
+    respond: impl Fn(&str) -> (u16, Value) + Send + Sync + 'static,
+    concurrent: bool,
+) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
     let log = Arc::new(Mutex::new(Vec::new()));
     let requests = Arc::clone(&log);
+    let respond: Arc<Responder> = Arc::new(respond);
     r2e_core::rt::spawn(async move {
         loop {
-            let Ok((mut stream, _)) = listener.accept().await else {
+            let Ok((stream, _)) = listener.accept().await else {
                 break;
             };
-            let mut buf = Vec::new();
-            let mut tmp = [0u8; 4096];
-            let request = loop {
-                let n = match stream.read(&mut tmp).await {
-                    Ok(0) | Err(_) => break String::from_utf8_lossy(&buf).into_owned(),
-                    Ok(n) => n,
-                };
-                buf.extend_from_slice(&tmp[..n]);
-                let text = String::from_utf8_lossy(&buf).into_owned();
-                if let Some(header_end) = text.find("\r\n\r\n") {
-                    let content_length = text
-                        .lines()
-                        .find_map(|line| {
-                            let (name, value) = line.split_once(':')?;
-                            name.eq_ignore_ascii_case("content-length")
-                                .then(|| value.trim().parse::<usize>().ok())?
-                        })
-                        .unwrap_or(0);
-                    if buf.len() >= header_end + 4 + content_length {
-                        break text;
-                    }
-                }
-            };
-            let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
-            requests.lock().unwrap().push(request);
-            let (status, body) = respond(&path);
-            let body = body.to_string();
-            let reason = if status == 200 { "OK" } else { "Error" };
-            let response = format!(
-                "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n\
-                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            let _ = stream.write_all(response.as_bytes()).await;
-            let _ = stream.shutdown().await;
+            if concurrent {
+                let (respond, requests) = (Arc::clone(&respond), Arc::clone(&requests));
+                r2e_core::rt::spawn(async move { serve_one(stream, &*respond, &requests).await });
+            } else {
+                serve_one(stream, &*respond, &requests).await;
+            }
         }
     });
     (base, log)
+}
+
+async fn serve_one(mut stream: TcpStream, respond: &Responder, requests: &Mutex<Vec<String>>) {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let request = loop {
+        let n = match stream.read(&mut tmp).await {
+            Ok(0) | Err(_) => break String::from_utf8_lossy(&buf).into_owned(),
+            Ok(n) => n,
+        };
+        buf.extend_from_slice(&tmp[..n]);
+        let text = String::from_utf8_lossy(&buf).into_owned();
+        if let Some(header_end) = text.find("\r\n\r\n") {
+            let content_length = text
+                .lines()
+                .find_map(|line| {
+                    let (name, value) = line.split_once(':')?;
+                    name.eq_ignore_ascii_case("content-length")
+                        .then(|| value.trim().parse::<usize>().ok())?
+                })
+                .unwrap_or(0);
+            if buf.len() >= header_end + 4 + content_length {
+                break text;
+            }
+        }
+    };
+    let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
+    requests.lock().unwrap().push(request);
+    let (status, body) = respond(&path);
+    let body = body.to_string();
+    let reason = if status == 200 { "OK" } else { "Error" };
+    let response = format!(
+        "HTTP/1.1 {status} {reason}\r\ncontent-type: application/json\r\n\
+         content-length: {}\r\nconnection: close\r\n\r\n{body}",
+        body.len()
+    );
+    let _ = stream.write_all(response.as_bytes()).await;
+    let _ = stream.shutdown().await;
 }
 
 /// Fixed (`discovery: off`-style) metadata carrying only the given opaque
@@ -615,4 +642,134 @@ async fn coalesced_concurrent_misses_all_share_one_identity() {
             "a coalesced waiter got its own copy of the identity",
         );
     }
+}
+
+// ── Singleflight table bound ───────────────────────────────────────────────
+
+fn requests_for(log: &Mutex<Vec<String>>, token: &str) -> usize {
+    let needle = format!("token={token}&");
+    let tail = format!("token={token}");
+    log.lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r.contains(&needle) || r.ends_with(&tail))
+        .count()
+}
+
+/// A cancelled validation leaves a dead slot in the flight table; at the
+/// cap, the next miss prunes it and coalesces as usual instead of losing
+/// coalescing to a slot nobody holds.
+#[r2e_core::test]
+async fn a_cancelled_flight_does_not_block_coalescing_at_the_cap() {
+    let (base, log) = mini_endpoint(|_| (200, active_response())).await;
+    let backend =
+        introspection_backend(&format!("{base}/introspect")).with_cache(Duration::from_secs(60), 1);
+
+    // Polled once (flight registered, request started), then dropped.
+    let _ = r2e_core::rt::timeout(Duration::ZERO, backend.validate("tok-a")).await;
+
+    let (b1, b2) = r2e_core::rt::join!(backend.validate("tok-b"), backend.validate("tok-b"));
+    assert!(b1.is_ok() && b2.is_ok());
+    assert_eq!(requests_for(&log, "tok-b"), 1, "{:?}", log.lock().unwrap());
+}
+
+/// With the cap reached by a live flight, another token validates on its
+/// own (no coalescing) instead of growing the table; the live flight still
+/// coalesces its own waiters.
+///
+/// The assertion does not depend on which token registers first. CI (Linux)
+/// twice produced the mirror image of the expected log: tok-b coalesced and
+/// tok-a went out twice. That is the result you get when the flights
+/// register in rotated order, although tokio's `join!` polls its first pass
+/// in declaration order. So the test checks only the shape: one token
+/// coalesced (1 request), the other validated alone (2 requests). Without
+/// the hard bound, both tokens coalesce and only 2 requests go out.
+#[r2e_core::test]
+async fn a_full_flight_table_validates_new_tokens_uncoalesced() {
+    let (base, log) = mini_endpoint(|_| (200, active_response())).await;
+    let backend =
+        introspection_backend(&format!("{base}/introspect")).with_cache(Duration::from_secs(60), 1);
+
+    let (a1, b1, b2, a2) = r2e_core::rt::join!(
+        backend.validate("tok-a"),
+        backend.validate("tok-b"),
+        backend.validate("tok-b"),
+        backend.validate("tok-a"),
+    );
+    assert!(a1.is_ok() && b1.is_ok() && b2.is_ok() && a2.is_ok());
+    let mut counts = [requests_for(&log, "tok-a"), requests_for(&log, "tok-b")];
+    counts.sort_unstable();
+    let requests = log.lock().unwrap().clone();
+    assert_eq!(
+        counts,
+        [1, 2],
+        "one token must coalesce, the other validate alone: {requests:?}"
+    );
+    assert_eq!(requests.len(), 3, "{requests:?}");
+}
+
+/// `exp` is inclusive: a token expiring this very second (zero leeway) is
+/// still accepted. The IdP stamps `exp = now`; across a second boundary
+/// the token is legitimately expired, so a few attempts are allowed.
+#[r2e_core::test]
+async fn introspection_accepts_a_token_expiring_this_second() {
+    let (base, _log) = mini_endpoint(|_| {
+        let mut body = active_response();
+        body["exp"] = unix_now().into();
+        (200, body)
+    })
+    .await;
+    let backend = introspection_backend(&format!("{base}/introspect")).with_leeway(0);
+    let mut accepted = false;
+    for i in 0..5 {
+        if backend.validate(&format!("edge-{i}")).await.is_ok() {
+            accepted = true;
+            break;
+        }
+    }
+    assert!(accepted, "a token with exp == now must be accepted");
+}
+
+/// Re-inserting a token that is already cached (two uncoalesced validations
+/// of the same token, the flight table being full) overwrites its entry: it
+/// never evicts another live entry.
+///
+/// Nothing here depends on the order in which concurrent validations
+/// complete: tok-c and tok-e are cached one after the other (tok-c is the
+/// LRU entry), and the flight table is filled by tok-f and tok-g, polled once
+/// and then held without ever completing (the endpoint serves each
+/// connection on its own task, so they block nothing). Only the two tok-d
+/// validations insert.
+///
+/// History and an unexplained CI signature (second tok-d never reached the
+/// endpoint): `docs/mutants/r2e-mcp-2026-12-01/auth.md` § Follow-up.
+#[r2e_core::test]
+async fn re_inserting_a_cached_token_evicts_nothing_else() {
+    let (base, log) = concurrent_endpoint(|_| (200, active_response())).await;
+    let backend =
+        introspection_backend(&format!("{base}/introspect")).with_cache(Duration::from_secs(60), 2);
+    backend.validate("tok-c").await.unwrap();
+    backend.validate("tok-e").await.unwrap();
+
+    let mut f = Box::pin(backend.validate("tok-f"));
+    let mut g = Box::pin(backend.validate("tok-g"));
+    // Exactly one poll each (registers the flight, starts the request).
+    // Not `timeout(Duration::ZERO, ..)`: its timer only fires on the next
+    // ~1 ms tick, long enough for a localhost validation to complete.
+    std::future::poll_fn(|cx| {
+        assert!(f.as_mut().poll(cx).is_pending() && g.as_mut().poll(cx).is_pending());
+        std::task::Poll::Ready(())
+    })
+    .await;
+
+    // The flight table is full: both tok-d validate alone.
+    let (d1, d2) = r2e_core::rt::join!(backend.validate("tok-d"), backend.validate("tok-d"));
+    assert!(d1.is_ok() && d2.is_ok());
+    assert_eq!(requests_for(&log, "tok-d"), 2, "{:?}", log.lock().unwrap());
+    drop((f, g));
+
+    // The first tok-d insert evicted tok-c (LRU); the second only overwrote
+    // tok-d, so tok-e is still cached.
+    backend.validate("tok-e").await.unwrap();
+    assert_eq!(requests_for(&log, "tok-e"), 1, "{:?}", log.lock().unwrap());
 }

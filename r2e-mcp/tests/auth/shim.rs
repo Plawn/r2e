@@ -16,7 +16,11 @@ fn shim_auth() -> McpAuthConfig {
     }
 }
 
-async fn post_register(router: &r2e_core::http::Routes, path: &str, body: &str) -> (StatusCode, Value) {
+async fn post_register(
+    router: &r2e_core::http::Routes,
+    path: &str,
+    body: &str,
+) -> (StatusCode, Value) {
     let (status, _, raw) = send(
         router,
         "POST",
@@ -97,14 +101,14 @@ async fn register_rejects_non_json_bodies() {
 #[tokio::test]
 async fn register_caps_the_body_at_16_kib() {
     let router = secured_app_with(shim_auth()).await;
-    let huge = format!(
-        "{{\"client_name\":\"{}\"}}",
-        "x".repeat(17 * 1024)
-    );
+    let huge = format!("{{\"client_name\":\"{}\"}}", "x".repeat(17 * 1024));
     let (status, body) = post_register(&router, REGISTER, &huge).await;
     assert_eq!(status, StatusCode::PAYLOAD_TOO_LARGE);
     assert_eq!(body["error"], "invalid_client_metadata");
-    assert_eq!(body["error_description"], "registration request body too large");
+    assert_eq!(
+        body["error_description"],
+        "registration request body too large"
+    );
 }
 
 #[tokio::test]
@@ -178,8 +182,7 @@ async fn mirror_keeps_the_idp_issuer_and_adds_shim_capabilities() {
         // deliberate).
         assert_eq!(doc["issuer"], ISSUER, "{path}");
         assert_eq!(
-            doc["registration_endpoint"],
-            "http://localhost:3000/mcp/oauth/register",
+            doc["registration_endpoint"], "http://localhost:3000/mcp/oauth/register",
             "{path}"
         );
         let s256 = doc["code_challenge_methods_supported"]
@@ -190,7 +193,9 @@ async fn mirror_keeps_the_idp_issuer_and_adds_shim_capabilities() {
             .as_array()
             .expect("token_endpoint_auth_methods_supported");
         assert!(auth_methods.contains(&json!("none")), "{path}: {doc}");
-        let scopes = doc["scopes_supported"].as_array().expect("scopes_supported");
+        let scopes = doc["scopes_supported"]
+            .as_array()
+            .expect("scopes_supported");
         assert!(scopes.contains(&json!("mcp:read")), "{path}: {doc}");
     }
 }
@@ -280,7 +285,10 @@ async fn mirror_keeps_the_idp_authorize_endpoint_without_extra_params() {
     let (status, _, raw) = get(&router, "/.well-known/oauth-authorization-server", &[]).await;
     assert_eq!(status, StatusCode::OK, "{raw}");
     let doc: Value = serde_json::from_str(&raw).unwrap();
-    assert_eq!(doc["authorization_endpoint"], "http://idp.test/protocol/auth");
+    assert_eq!(
+        doc["authorization_endpoint"],
+        "http://idp.test/protocol/auth"
+    );
     // And the redirect endpoint is not mounted at all.
     let (status, _, _) = get(&router, AUTHORIZE, &[]).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -310,4 +318,110 @@ async fn authorize_answers_503_without_an_advertised_endpoint() {
             .contains("mcp.auth.authorization-endpoint"),
         "{doc}"
     );
+}
+
+// ── Redirect allowlist: the `:*` port wildcard ─────────────────────────────
+
+/// `http://localhost:*` means "a port, then a path or nothing": an empty
+/// port or a port followed by anything but `/` is not on the allowlist.
+#[r2e_core::test]
+async fn port_wildcard_requires_a_numeric_port_then_a_path() {
+    let router = secured_app_with(shim_auth()).await;
+    for uri in [
+        "http://localhost:/cb",
+        "http://localhost:",
+        "http://localhost:8080evil.example/cb",
+        "http://localhost:8080@evil.example/cb",
+    ] {
+        let request = json!({ "redirect_uris": [uri] });
+        let (status, body) = post_register(&router, REGISTER, &request.to_string()).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{uri}: {body}");
+        assert_eq!(body["error"], "invalid_redirect_uri", "{uri}");
+    }
+    for uri in ["http://localhost:8080", "http://localhost:8080/cb"] {
+        let request = json!({ "redirect_uris": [uri] });
+        let (status, body) = post_register(&router, REGISTER, &request.to_string()).await;
+        assert_eq!(status, StatusCode::CREATED, "{uri}: {body}");
+    }
+}
+
+// ── Mirror: merging into what the IdP already advertises ───────────────────
+
+/// Boot a lazy-discovery shim against a mini IdP serving `doc` (plus the
+/// echoed `issuer`), and fetch the mirrored metadata.
+async fn mirror_of(doc: Value) -> Value {
+    use std::sync::{Arc, Mutex};
+
+    let issuer_slot = Arc::new(Mutex::new(String::new()));
+    let issuer_in = Arc::clone(&issuer_slot);
+    let (base, _) = crate::backends::mini_endpoint(move |_| {
+        let mut doc = doc.clone();
+        doc["issuer"] = json!(*issuer_in.lock().unwrap());
+        (200, doc)
+    })
+    .await;
+    *issuer_slot.lock().unwrap() = base.clone();
+
+    let router = secured_app_with(McpAuthConfig {
+        issuer: base,
+        discovery: Some(DiscoveryMode::Lazy),
+        scopes_supported: Some(vec!["mcp:read".into(), "mcp:write".into()]),
+        ..shim_auth()
+    })
+    .await;
+    let (status, _, raw) = get(&router, "/.well-known/oauth-authorization-server", &[]).await;
+    assert_eq!(status, StatusCode::OK, "{raw}");
+    serde_json::from_str(&raw).unwrap()
+}
+
+#[r2e_core::test]
+async fn mirror_appends_what_the_idp_lacks_next_to_what_it_has() {
+    let doc = mirror_of(json!({
+        "code_challenge_methods_supported": ["plain"],
+        "token_endpoint_auth_methods_supported": ["client_secret_basic"],
+        "scopes_supported": ["openid"],
+    }))
+    .await;
+    assert_eq!(
+        doc["code_challenge_methods_supported"],
+        json!(["plain", "S256"])
+    );
+    assert_eq!(
+        doc["token_endpoint_auth_methods_supported"],
+        json!(["client_secret_basic", "none"])
+    );
+    assert_eq!(
+        doc["scopes_supported"],
+        json!(["openid", "mcp:read", "mcp:write"])
+    );
+}
+
+#[r2e_core::test]
+async fn mirror_never_duplicates_what_the_idp_already_advertises() {
+    let doc = mirror_of(json!({
+        "code_challenge_methods_supported": ["S256"],
+        "token_endpoint_auth_methods_supported": ["none"],
+        "scopes_supported": ["mcp:read"],
+    }))
+    .await;
+    assert_eq!(doc["code_challenge_methods_supported"], json!(["S256"]));
+    assert_eq!(
+        doc["token_endpoint_auth_methods_supported"],
+        json!(["none"])
+    );
+    assert_eq!(doc["scopes_supported"], json!(["mcp:read", "mcp:write"]));
+}
+
+/// Without `extra-authorize-params` there is no authorize-redirect endpoint,
+/// so its path is free for the registration endpoint.
+#[r2e_core::test]
+async fn registration_may_take_the_authorize_path_when_no_redirect_shim_is_mounted() {
+    let router = secured_app_with(McpAuthConfig {
+        registration_path: Some("/oauth/authorize".into()),
+        ..shim_auth()
+    })
+    .await;
+    let request = json!({ "redirect_uris": ["http://localhost:6274/cb"] });
+    let (status, body) = post_register(&router, "/mcp/oauth/authorize", &request.to_string()).await;
+    assert_eq!(status, StatusCode::CREATED, "{body}");
 }

@@ -14,6 +14,7 @@ use r2e_core::prelude::*;
 use r2e_core::AppBuilder;
 use r2e_mcp::auth::McpAuthConfig;
 use r2e_mcp::{AppBuilderMcpExt, McpServer};
+use r2e_security::AuthenticatedUser;
 use serde_json::Value;
 use tracing::field::{Field, Visit};
 use tracing::{Event, Level, Subscriber};
@@ -500,7 +501,10 @@ async fn chosen_client_and_azp_are_logged() {
     initialize_auth(&router, "/mcp", &token).await;
     let lines = captured.with_message(REQUEST);
     assert_eq!(lines.len(), 2, "{lines:#?}");
-    assert!(lines[0].field("azp").contains("mcp-local-cli"), "{lines:#?}");
+    assert!(
+        lines[0].field("azp").contains("mcp-local-cli"),
+        "{lines:#?}"
+    );
 
     // An undeclared client: 401 with the `claims` cause.
     let token = test_jwt()
@@ -518,7 +522,10 @@ async fn chosen_client_and_azp_are_logged() {
     assert_one_warn(&lines, "claims");
     assert!(lines[0].field("detail").contains("rogue"), "{lines:#?}");
     // The token was genuine: the request line still names its client.
-    let requests: Vec<&Line> = all.iter().filter(|line| line.message() == REQUEST).collect();
+    let requests: Vec<&Line> = all
+        .iter()
+        .filter(|line| line.message() == REQUEST)
+        .collect();
     assert_eq!(requests.len(), 1, "{all:#?}");
     assert!(requests[0].field("azp").contains("rogue"), "{all:#?}");
 }
@@ -555,7 +562,10 @@ async fn azp_is_logged_when_required_scopes_refuse_the_token() {
     assert_eq!(response.status, StatusCode::FORBIDDEN);
     let lines = captured.with_message(REQUEST);
     assert_eq!(lines.len(), 1, "{lines:#?}");
-    assert!(lines[0].field("azp").contains("mcp-local-cli"), "{lines:#?}");
+    assert!(
+        lines[0].field("azp").contains("mcp-local-cli"),
+        "{lines:#?}"
+    );
 }
 
 /// No scope requirement: mountable without `mcp.auth`.
@@ -588,6 +598,278 @@ async fn unauthenticated_server_logs_auth_none() {
     assert_eq!(lines.len(), 2, "{lines:#?}");
     assert_eq!(lines[0].field("rpc_method"), "initialize");
     assert_eq!(lines[0].field("auth"), "none");
+}
+
+/// A struct-level identity on an MCP service, with no `mcp.auth` layer: the
+/// request line says `identity` exactly when that scope resolved a caller.
+#[controller]
+pub struct OptionalIdentityTools {
+    #[inject(identity)]
+    user: Option<AuthenticatedUser>,
+}
+
+#[routes]
+impl OptionalIdentityTools {
+    /// Who is calling.
+    #[tool]
+    async fn maybe_whoami(&self) -> String {
+        self.user
+            .as_ref()
+            .map_or_else(|| "anonymous".to_string(), |u| u.sub.clone())
+    }
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn a_service_identity_logs_auth_identity_only_for_a_resolved_caller() {
+    let captured = Captured::default();
+    let _guard = captured.install();
+    let jwt = r2e_test::TestJwt::new();
+    let router = AppBuilder::new()
+        .provide(Arc::new(jwt.claims_validator()))
+        .plugin(McpServer::new())
+        .build_state()
+        .await
+        .register_mcp_service::<OptionalIdentityTools>()
+        .build();
+    captured.take();
+
+    let bearer = format!("Bearer {}", jwt.token("alice", &[]));
+    support::initialize_with_headers(&router, "/mcp", &[("authorization", &bearer)]).await;
+    let lines = captured.with_message(REQUEST);
+    assert_eq!(lines[0].field("rpc_method"), "initialize", "{lines:#?}");
+    assert_eq!(lines[0].field("auth"), "identity", "{lines:#?}");
+
+    support::initialize(&router, "/mcp").await;
+    let lines = captured.with_message(REQUEST);
+    assert_eq!(lines[0].field("rpc_method"), "initialize", "{lines:#?}");
+    assert_eq!(lines[0].field("auth"), "none", "{lines:#?}");
+}
+
+// ── JWKS-backed JWT causes ─────────────────────────────────────────────────
+
+/// An RS256 token with the given header extras and a fake signature: the
+/// kid lookup happens before the signature check, so the signature is
+/// never reached by these cases.
+fn rs256_token(kid: Option<&str>) -> String {
+    use base64::engine::general_purpose::URL_SAFE_NO_PAD;
+    use base64::Engine;
+    let mut header = serde_json::json!({ "alg": "RS256", "typ": "JWT" });
+    if let Some(kid) = kid {
+        header["kid"] = kid.into();
+    }
+    let claims = serde_json::json!({
+        "sub": "alice",
+        "iss": crate::fixtures::ISSUER,
+        "aud": crate::fixtures::RESOURCE,
+        "exp": 4_102_444_800u64,
+    });
+    format!(
+        "{}.{}.{}",
+        URL_SAFE_NO_PAD.encode(header.to_string()),
+        URL_SAFE_NO_PAD.encode(claims.to_string()),
+        URL_SAFE_NO_PAD.encode(b"not-a-signature"),
+    )
+}
+
+/// Boot a JWKS-backed validator against a local JWKS endpoint serving one
+/// EC key (`kid: "ec"`, unusable for RS256). `down` makes every later
+/// fetch answer 500.
+async fn jwks_app(down: Arc<std::sync::atomic::AtomicBool>) -> r2e_core::http::Routes {
+    use std::sync::atomic::Ordering;
+    let (base, _log) = crate::backends::mini_endpoint(move |_| {
+        if down.load(Ordering::SeqCst) {
+            (500, serde_json::json!({ "error": "down" }))
+        } else {
+            (
+                200,
+                serde_json::json!({ "keys": [{ "kid": "ec", "kty": "EC", "crv": "P-256",
+                    "x": "AAAA", "y": "AAAA" }] }),
+            )
+        }
+    })
+    .await;
+    let mut config = r2e_security::SecurityConfig::new(
+        format!("{base}/jwks"),
+        crate::fixtures::ISSUER,
+        crate::fixtures::RESOURCE,
+    );
+    config.allow_insecure_jwks_url = true;
+    config.jwks_min_refresh_interval_secs = 0;
+    let cache = r2e_security::JwksCache::new(config.clone()).await.unwrap();
+    let validator = r2e_security::JwtClaimsValidator::new(Arc::new(cache), config);
+    crate::fixtures::secured_plugin_app(
+        McpServer::new()
+            .with_auth(offline_auth())
+            .with_token_validator(r2e_mcp::McpTokenValidator::jwt(
+                Arc::new(validator),
+                r2e_mcp::auth::ScopePolicy::default(),
+            )),
+    )
+    .await
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn jwks_key_resolution_failures_log_their_cause() {
+    let captured = Captured::default();
+    let _guard = captured.install();
+    let down = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let router = jwks_app(Arc::clone(&down)).await;
+
+    for (token, cause) in [
+        (rs256_token(None), "missing_kid"),
+        (rs256_token(Some("nope")), "unknown_kid"),
+        (rs256_token(Some("ec")), "signing_key_unusable"),
+    ] {
+        captured.take();
+        let response = post_auth(&router, "/mcp", None, &token, &support::initialize_body()).await;
+        assert_eq!(response.status, StatusCode::UNAUTHORIZED, "{cause}");
+        assert_one_warn(&captured.with_message(REJECTED), cause);
+    }
+
+    // The IdP is down: an outage is a 503 with no re-auth challenge, not a
+    // bad token.
+    down.store(true, std::sync::atomic::Ordering::SeqCst);
+    captured.take();
+    let bearer = format!("Bearer {}", rs256_token(Some("rotated")));
+    let (status, headers, body) = send(
+        &router,
+        "POST",
+        "/mcp",
+        &[
+            ("authorization", bearer.as_str()),
+            ("content-type", "application/json"),
+            ("accept", "application/json, text/event-stream"),
+        ],
+        Body::from(support::initialize_body().to_string()),
+    )
+    .await;
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{body}");
+    assert!(headers.get("www-authenticate").is_none(), "{headers:?}");
+    let lines = captured.with_message(REJECTED);
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    assert_eq!(lines[0].field("cause"), "jwks_unavailable", "{lines:#?}");
+}
+
+// ── Boot warnings ──────────────────────────────────────────────────────────
+
+const AZP_UNENFORCED: &str =
+    "mcp.auth.public-clients: `allowed-scopes` is set without `mcp.auth.enforce-azp: true`";
+
+async fn boot_warnings(captured: &Captured, auth: McpAuthConfig) -> Vec<Line> {
+    captured.take();
+    let _ = secured_app_with(auth).await;
+    captured
+        .take()
+        .into_iter()
+        .filter(|line| line.level == Level::WARN)
+        .collect()
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn allowed_scopes_without_enforce_azp_warns_at_boot() {
+    use r2e_mcp::auth::McpPublicClientConfig;
+
+    let captured = Captured::default();
+    let _guard = captured.install();
+    let auth = |enforce_azp| McpAuthConfig {
+        public_clients: Some(vec![McpPublicClientConfig {
+            client_id: "mcp-local-cli".into(),
+            redirect_uri_allowlist: vec!["http://127.0.0.1:*".into()],
+            allowed_scopes: Some(vec!["mcp".into()]),
+            ..Default::default()
+        }]),
+        enforce_azp,
+        scopes_supported: Some(vec!["mcp".into()]),
+        ..offline_auth()
+    };
+    let warned = |lines: &[Line]| {
+        lines
+            .iter()
+            .any(|l| l.message().starts_with(AZP_UNENFORCED))
+    };
+
+    let lines = boot_warnings(&captured, auth(None)).await;
+    assert!(warned(&lines), "{lines:#?}");
+    let lines = boot_warnings(&captured, auth(Some(true))).await;
+    assert!(!warned(&lines), "{lines:#?}");
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn skipping_the_audience_warns_unless_userinfo_validates() {
+    use r2e_mcp::auth::{AudienceMode, TokenValidationMode};
+
+    let captured = Captured::default();
+    let _guard = captured.install();
+    let warned = |lines: &[Line]| {
+        lines
+            .iter()
+            .any(|l| l.message().starts_with("mcp.auth.audience: skip"))
+    };
+
+    let lines = boot_warnings(
+        &captured,
+        McpAuthConfig {
+            audience: Some(AudienceMode::Skip),
+            ..offline_auth()
+        },
+    )
+    .await;
+    assert!(warned(&lines), "{lines:#?}");
+
+    let lines = boot_warnings(
+        &captured,
+        McpAuthConfig {
+            audience: Some(AudienceMode::Skip),
+            token_validation: Some(TokenValidationMode::Userinfo),
+            userinfo_endpoint: Some("http://127.0.0.1:1/userinfo".into()),
+            ..offline_auth()
+        },
+    )
+    .await;
+    assert!(!warned(&lines), "{lines:#?}");
+}
+
+/// The dropped-URI sample is the first three URIs, each clipped to 128
+/// characters plus an ellipsis; the client name to 64.
+#[r2e_core::test(flavor = "current_thread")]
+async fn dcr_rejection_sample_is_the_first_three_uris_clipped() {
+    let captured = Captured::default();
+    let _guard = captured.install();
+    let router = secured_app_with(shim_auth()).await;
+    captured.take();
+
+    let long = format!("https://evil.example/{}", "x".repeat(300));
+    let body = serde_json::json!({
+        "client_name": "n".repeat(70),
+        "redirect_uris": [long, "https://evil.example/b", "https://evil.example/c",
+                          "https://evil.example/d"],
+    });
+    let (status, doc) = register(&router, &body.to_string()).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{doc}");
+
+    let lines: Vec<Line> = captured
+        .take()
+        .into_iter()
+        .filter(|line| line.message().starts_with("DCR shim"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{lines:#?}");
+    let clipped: String = long.chars().take(128).collect::<String>() + "…";
+    let expected = vec![
+        clipped,
+        "https://evil.example/b".to_string(),
+        "https://evil.example/c".to_string(),
+    ];
+    assert_eq!(
+        lines[0].field("rejected_sample"),
+        format!("{expected:?}"),
+        "{lines:#?}"
+    );
+    assert!(
+        lines[0]
+            .field("client_name")
+            .contains(&format!("{}…", "n".repeat(64))),
+        "{lines:#?}"
+    );
 }
 
 /// A request body delivered in several frames, as a client streaming it.
