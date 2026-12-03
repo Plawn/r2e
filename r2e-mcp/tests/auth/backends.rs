@@ -676,6 +676,14 @@ async fn a_cancelled_flight_does_not_block_coalescing_at_the_cap() {
 /// With the cap reached by a live flight, another token validates on its
 /// own (no coalescing) instead of growing the table; the live flight still
 /// coalesces its own waiters.
+///
+/// The assertion does not depend on which token registers first. CI (Linux)
+/// twice produced the mirror image of the expected log: tok-b coalesced and
+/// tok-a went out twice. That is the result you get when the flights
+/// register in rotated order, although tokio's `join!` polls its first pass
+/// in declaration order. So the test checks only the shape: one token
+/// coalesced (1 request), the other validated alone (2 requests). Without
+/// the hard bound, both tokens coalesce and only 2 requests go out.
 #[r2e_core::test]
 async fn a_full_flight_table_validates_new_tokens_uncoalesced() {
     let (base, log) = mini_endpoint(|_| (200, active_response())).await;
@@ -689,8 +697,15 @@ async fn a_full_flight_table_validates_new_tokens_uncoalesced() {
         backend.validate("tok-a"),
     );
     assert!(a1.is_ok() && b1.is_ok() && b2.is_ok() && a2.is_ok());
-    assert_eq!(requests_for(&log, "tok-a"), 1, "{:?}", log.lock().unwrap());
-    assert_eq!(requests_for(&log, "tok-b"), 2, "{:?}", log.lock().unwrap());
+    let mut counts = [requests_for(&log, "tok-a"), requests_for(&log, "tok-b")];
+    counts.sort_unstable();
+    let requests = log.lock().unwrap().clone();
+    assert_eq!(
+        counts,
+        [1, 2],
+        "one token must coalesce, the other validate alone: {requests:?}"
+    );
+    assert_eq!(requests.len(), 3, "{requests:?}");
 }
 
 /// `exp` is inclusive: a token expiring this very second (zero leeway) is

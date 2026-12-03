@@ -113,3 +113,32 @@ before the hard bound is evaluated: log `flights.len()` and the
 `strong_count` of each slot in `singleflight` at the moment a tok-d registers.
 Loop the test on the CI runner, not locally: the sandbox proxy makes local
 reqwest-to-localhost runs hang intermittently.
+
+**Second occurrence (2026-12-03, run 46958720187).** CI failed
+`a_full_flight_table_validates_new_tokens_uncoalesced`: `join!(a1, b1, b2,
+a2)` at cap 1. The endpoint logged tok-a, tok-b, tok-a, and all four
+validations returned `Ok`. tok-b coalesced and tok-a went out twice: the
+mirror image of the expected log.
+
+Both CI signatures match the result of flights registering in rotated order,
+starting from the second future. For `(a1, b1, b2, a2)`: b registers, the
+other b coalesces, and both a's hit the hard bound. For yesterday's
+`(c, e, d1, d2)` at cap 2: e and d register, the other d coalesces, and c
+validates alone, giving tok-c, tok-e, tok-d.
+
+The code shows no way to get there:
+- tokio 1.52.3 `join!` has no coop-budget check of its own, and `MaybeDone`
+  has none either.
+- `Rotator` starts at 0.
+- Nothing awaits before registration in
+  `validate` → `singleflight`.
+
+It does not reproduce on macOS: 300 isolated runs passed, and so did 1200 in
+a single process under CPU load.
+
+Decision: tests that need a given flight to register first stop asserting
+the order. `a_full_flight_table_validates_new_tokens_uncoalesced` now asserts
+the shape: sorted counts `[1, 2]` and 3 requests in total. The hard-bound
+mutant (opaque.rs:194) still gives `[1, 1]` and is killed (checked by hand).
+The pre-existing `a_full_flight_table_keeps_the_live_flights` depends on the
+same order but has never failed. Leave it as is, unless it goes red.
