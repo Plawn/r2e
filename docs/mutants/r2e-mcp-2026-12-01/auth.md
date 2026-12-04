@@ -155,3 +155,19 @@ tok-f and tok-g, never answers them and keeps the connection open, so both
 flights stay registered no matter how the scheduler interleaves the tasks.
 The precondition message now prints both poll outcomes. If an `Err` ever
 shows up there, that points to a failure before the request is sent.
+
+**Root cause (2026-12-04, run 47397459447).** Right after that fix,
+`a_full_flight_table_validates_new_tokens_uncoalesced` failed with `[1, 1]`:
+the endpoint logged one request for tok-a and one for tok-b. That shape
+means tok-a's flight completed, was cached and freed its slot before tok-b
+was first polled. All the CI signatures so far share one cause: under the
+multi-thread test runtime, a validation against an endpoint that answers
+immediately can finish inside its first poll. The "rotated order" and the
+"second tok-d never reached the endpoint" signatures are consistent with
+that cause.
+
+Fix: the two flight-table tests that need tok-a to stay in flight
+(`a_full_flight_table_validates_new_tokens_uncoalesced` and
+`a_full_flight_table_keeps_the_live_flights`) now use `delayed_endpoint`,
+which answers after 50 ms. The hard-bound mutant (opaque.rs:194) still
+yields `[1, 1]`, so it is still killed.
