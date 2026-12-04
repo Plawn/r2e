@@ -6,7 +6,11 @@
 //! cargo test -p r2e-openfga --test plugin -- --ignored
 //! ```
 
+mod fake_fga;
+
 use std::sync::atomic::{AtomicU32, Ordering};
+
+use fake_fga::FakeFga;
 
 use r2e_core::{AppBuilder, BeanAccess, R2eConfig};
 use r2e_devservices::DevOpenFga;
@@ -281,4 +285,202 @@ async fn typed_grant_and_check_through_plugin_beans() {
         .check("user:alice", "viewer", "document:readme")
         .await
         .unwrap());
+}
+
+// ── Boot lifecycle (in-process fake server) ────────────────────────────
+
+fn compiled() -> r2e_openfga::model_convert::CompiledModel {
+    r2e_openfga::model_convert::compile_model(authz::MODEL).expect("test model compiles")
+}
+
+async fn boot_raw(yaml: &str) -> (OpenFgaHandle, OpenFgaRegistry) {
+    let app = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str(yaml).unwrap())
+        .load_config::<()>()
+        .plugin(OpenFga::model(authz::MODEL))
+        .build_state()
+        .await;
+    let state = app.state();
+    (state.get::<OpenFgaHandle>(), state.get::<OpenFgaRegistry>())
+}
+
+#[r2e_core::test]
+#[should_panic(expected = "requires `openfga.endpoint`")]
+async fn boot_fails_on_empty_endpoint() {
+    boot_raw("openfga:\n  endpoint: \"\"\n  store: \"x\"\n").await;
+}
+
+#[r2e_core::test]
+#[should_panic(expected = "requires `openfga.store`")]
+async fn boot_fails_on_empty_store_name() {
+    boot_raw("openfga:\n  endpoint: \"http://127.0.0.1:1\"\n  store: \"\"\n").await;
+}
+
+#[r2e_core::test]
+async fn fake_apply_creates_missing_store_and_writes_model() {
+    let fake = FakeFga::default();
+    // Unrelated stores, one per `ListStores` page: none may match.
+    fake.add_store("01A", "other-a");
+    fake.add_store("01B", "other-b");
+    let endpoint = fake.start().await;
+
+    let (handle, _) = boot_raw(&format!(
+        "openfga:\n  endpoint: \"{endpoint}\"\n  store: \"app\"\n"
+    ))
+    .await;
+
+    let st = fake.state.lock().unwrap();
+    assert_eq!(st.created, vec!["app".to_owned()]);
+    assert_eq!(st.written_models, 1);
+    let created_id = st.stores.iter().find(|s| s.name == "app").unwrap().id.clone();
+    let model_id = st.models[&created_id][0].id.clone();
+    drop(st);
+
+    assert!(handle.try_backend().is_some());
+    assert_eq!(handle.store_id(), created_id);
+    assert_eq!(handle.model_id(), model_id);
+    assert_eq!(handle.backend().store_id(), created_id);
+    assert_eq!(handle.backend().model_id(), Some(model_id.as_str()));
+}
+
+#[r2e_core::test]
+async fn fake_apply_reuses_existing_store_and_identical_model() {
+    let fake = FakeFga::default();
+    fake.add_store("01OTHER", "other");
+    // On the second `ListStores` page.
+    fake.add_store("01APP", "app");
+    fake.add_model("01APP", "01M1", &compiled());
+    let endpoint = fake.start().await;
+
+    let (handle, _) = boot_raw(&format!(
+        "openfga:\n  endpoint: \"{endpoint}\"\n  store: \"app\"\n"
+    ))
+    .await;
+
+    let st = fake.state.lock().unwrap();
+    assert!(st.created.is_empty(), "existing store reused: {:?}", st.created);
+    assert_eq!(st.written_models, 0, "identical latest model reused");
+    drop(st);
+    assert_eq!(handle.store_id(), "01APP");
+    assert_eq!(handle.model_id(), "01M1");
+}
+
+#[r2e_core::test]
+async fn fake_apply_picks_the_oldest_of_same_named_stores() {
+    let fake = FakeFga::default();
+    fake.add_store("01Z", "app");
+    fake.add_store("01B", "app");
+    let endpoint = fake.start().await;
+
+    let (handle, _) = boot_raw(&format!(
+        "openfga:\n  endpoint: \"{endpoint}\"\n  store: \"app\"\n"
+    ))
+    .await;
+    assert_eq!(handle.store_id(), "01B");
+    assert!(fake.state.lock().unwrap().created.is_empty());
+}
+
+#[r2e_core::test]
+#[should_panic(expected = "stores are named `app`")]
+async fn fake_verify_refuses_same_named_stores() {
+    let fake = FakeFga::default();
+    fake.add_store("01Z", "app");
+    fake.add_store("01B", "app");
+    let endpoint = fake.start().await;
+    boot_raw(&format!(
+        "openfga:\n  endpoint: \"{endpoint}\"\n  store: \"app\"\n  apply_model: false\n"
+    ))
+    .await;
+}
+
+#[r2e_core::test]
+#[should_panic(expected = "does not exist and verify mode")]
+async fn fake_verify_never_creates_a_missing_store() {
+    let fake = FakeFga::default();
+    let endpoint = fake.start().await;
+    boot_raw(&format!(
+        "openfga:\n  endpoint: \"{endpoint}\"\n  store: \"app\"\n  apply_model: false\n"
+    ))
+    .await;
+}
+
+#[r2e_core::test]
+async fn fake_verify_pins_the_matching_latest_model() {
+    let fake = FakeFga::default();
+    fake.add_store("01APP", "app");
+    fake.add_model("01APP", "01M1", &compiled());
+    let endpoint = fake.start().await;
+
+    let (handle, _) = boot_raw(&format!(
+        "openfga:\n  endpoint: \"{endpoint}\"\n  store: \"app\"\n  apply_model: false\n"
+    ))
+    .await;
+    assert_eq!(handle.model_id(), "01M1");
+    assert_eq!(fake.state.lock().unwrap().written_models, 0);
+}
+
+#[r2e_core::test]
+#[should_panic(expected = "does not match store")]
+async fn fake_verify_rejects_a_mismatched_latest_model() {
+    let fake = FakeFga::default();
+    fake.add_store("01APP", "app");
+    let v2 = r2e_openfga::model_convert::compile_model(authz_v2::MODEL).unwrap();
+    fake.add_model("01APP", "01M2", &v2);
+    let endpoint = fake.start().await;
+    boot_raw(&format!(
+        "openfga:\n  endpoint: \"{endpoint}\"\n  store: \"app\"\n  apply_model: false\n"
+    ))
+    .await;
+}
+
+#[r2e_core::test]
+async fn fake_store_id_wins_over_store_name() {
+    let fake = FakeFga::default();
+    fake.add_store("01APP", "app");
+    let endpoint = fake.start().await;
+
+    let (handle, _) = boot_raw(&format!(
+        "openfga:\n  endpoint: \"{endpoint}\"\n  store_id: \"01APP\"\n  store: \"elsewhere\"\n"
+    ))
+    .await;
+    assert_eq!(handle.store_id(), "01APP");
+    assert!(fake.state.lock().unwrap().created.is_empty());
+}
+
+#[r2e_core::test]
+async fn fake_empty_store_id_falls_back_to_store_name() {
+    let fake = FakeFga::default();
+    fake.add_store("01APP", "app");
+    let endpoint = fake.start().await;
+
+    let (handle, _) = boot_raw(&format!(
+        "openfga:\n  endpoint: \"{endpoint}\"\n  store_id: \"\"\n  store: \"app\"\n"
+    ))
+    .await;
+    assert_eq!(handle.store_id(), "01APP");
+}
+
+#[r2e_core::test]
+async fn fake_check_sends_store_pinned_model_and_tuple() {
+    let fake = FakeFga::default();
+    fake.add_store("01APP", "app");
+    fake.add_model("01APP", "01M1", &compiled());
+    let endpoint = fake.start().await;
+
+    let (_, registry) = boot_raw(&format!(
+        "openfga:\n  endpoint: \"{endpoint}\"\n  store: \"app\"\n  cache_enabled: false\n"
+    ))
+    .await;
+    assert!(registry.check("user:alice", "viewer", "document:1").await.unwrap());
+
+    let st = fake.state.lock().unwrap();
+    assert_eq!(st.checks.len(), 1);
+    let req = &st.checks[0];
+    assert_eq!(req.store_id, "01APP");
+    assert_eq!(req.authorization_model_id, "01M1");
+    let key = req.tuple_key.as_ref().expect("tuple key sent");
+    assert_eq!(
+        (key.user.as_str(), key.relation.as_str(), key.object.as_str()),
+        ("user:alice", "viewer", "document:1")
+    );
 }
