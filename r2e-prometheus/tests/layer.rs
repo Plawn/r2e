@@ -156,3 +156,13 @@ async fn non_standard_methods_collapse_into_the_other_label() {
         );
     }
 }
+
+#[r2e_core::test]
+async fn the_status_label_is_the_numeric_status_code() {
+    let router = test_router(MetricsConfig::default());
+    assert_eq!(send(&router, "/users/7").await, StatusCode::OK);
+    assert_eq!(send(&router, "/nope/at/all").await, StatusCode::NOT_FOUND);
+    let statuses = recorded_label_values("status");
+    assert!(statuses.contains("200"), "{statuses:?}");
+    assert!(statuses.contains("404"), "{statuses:?}");
+}
