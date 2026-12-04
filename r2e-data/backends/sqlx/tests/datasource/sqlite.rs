@@ -177,3 +177,64 @@ async fn missing_url_fails_with_a_pointed_error() {
         "boot error should name the missing key, got: {error}"
     );
 }
+
+/// Collects the message of every `WARN` event emitted on this thread.
+#[derive(Clone, Default)]
+struct Warnings(std::sync::Arc<std::sync::Mutex<Vec<String>>>);
+
+struct MessageVisitor<'a>(&'a mut String);
+
+impl tracing::field::Visit for MessageVisitor<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            *self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::WARN {
+            let mut message = String::new();
+            event.record(&mut MessageVisitor(&mut message));
+            self.0.lock().unwrap().push(message);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// Whether booting with `config` warns that `enabled = false` is ignored.
+async fn warns_enabled_is_ignored(config: R2eConfig) -> bool {
+    let warnings = Warnings::default();
+    let _guard = tracing::subscriber::set_default(warnings.clone());
+    let _ = AppBuilder::new()
+        .override_config(config)
+        .load_config::<()>()
+        .plugin(SqlxDataSource::<Sqlite>::new())
+        .build_state()
+        .await;
+    let seen = warnings.0.lock().unwrap();
+    seen.iter().any(|m| m.contains("`datasource.enabled = false` is ignored"))
+}
+
+/// A datasource cannot be disabled: `enabled = false` boots anyway and says
+/// so, while an enabled datasource stays silent.
+#[r2e_core::test(flavor = "current_thread")]
+async fn enabled_false_is_ignored_with_a_warning() {
+    let url = sqlite_file_url("ds-disabled");
+    assert!(!warns_enabled_is_ignored(config(&url, false)).await);
+
+    let mut disabled = config(&url, false);
+    disabled.set("datasource.enabled", false.into());
+    assert!(warns_enabled_is_ignored(disabled).await);
+    cleanup_sqlite_file(&url);
+}
