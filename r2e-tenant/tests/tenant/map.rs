@@ -1859,3 +1859,220 @@ fn sweep_interval_is_clamped() {
     settings.idle_ttl = Some(Duration::from_secs(120));
     assert_eq!(settings.sweep_interval(), Duration::from_secs(30));
 }
+
+// ── Sweep accounting, trim task lifecycle, negative-cache bounds ──────────
+//
+// Current-thread runtime on purpose: a zero-delay `ScriptedSource` never
+// yields, so the background trim spawned by `enforce_max_active` has not run
+// when `sweep` is called right after the gets — every count below is the
+// sweep's own.
+
+/// The runtime's live tasks reach zero: the background trim finished instead
+/// of spinning.
+async fn wait_for_no_tasks(what: &str) {
+    wait_for(what, || {
+        tokio::runtime::Handle::current()
+            .metrics()
+            .num_alive_tasks()
+            == 0
+    })
+    .await;
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn sweep_reports_exactly_what_it_removed() {
+    let mut settings = settings();
+    settings.max_active = 2;
+    settings.negative_ttl = Some(Duration::from_millis(1));
+    let source = ScriptedSource::new()
+        .on("ghost-1", Behaviour::Unknown)
+        .on("ghost-2", Behaviour::Unknown);
+    let (map, source) = map_with(source, settings);
+
+    for tenant in ["a", "b", "c", "d", "e"] {
+        map.get(&tid(tenant)).await.unwrap();
+    }
+    for ghost in ["ghost-1", "ghost-2"] {
+        assert!(map.get(&tid(ghost)).await.is_err());
+    }
+    // Let the negative entries expire without yielding to the trim task.
+    std::thread::sleep(Duration::from_millis(5));
+
+    let report = map.sweep().await;
+    assert_eq!(
+        report,
+        r2e_tenant::SweepReport {
+            idle_evicted: 0,
+            lru_evicted: 3,
+            negative_purged: 2,
+        }
+    );
+    assert!(!report.is_empty());
+    assert_eq!(map.active().len(), 2);
+    assert_eq!(source.disposals().len(), 3);
+    assert_eq!(map.metrics().evicted_lru, 3);
+
+    let again = map.sweep().await;
+    assert!(again.is_empty(), "nothing left to remove: {again:?}");
+
+    // The trim scheduled by the gets now finds nothing over the cap: it must
+    // finish, not spin.
+    wait_for_no_tasks("the background trim to finish").await;
+    assert_eq!(map.active().len(), 2);
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn a_hit_refreshes_the_idle_clock() {
+    let mut settings = settings();
+    settings.idle_ttl = Some(Duration::from_millis(20));
+    let (map, source) = map_with(ScriptedSource::new(), settings);
+    let acme = tid("acme");
+
+    map.get(&acme).await.unwrap();
+    tokio::time::sleep(Duration::from_millis(40)).await;
+    map.get(&acme).await.unwrap(); // a hit: must touch the slot
+
+    let report = map.sweep().await;
+    assert_eq!(report.idle_evicted, 0, "just used, not idle");
+    assert!(source.disposals().is_empty());
+    assert_eq!(source.creates(), 1);
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn the_negative_cache_is_bounded_and_keeps_the_newest_entry() {
+    let mut settings = settings();
+    settings.negative_ttl = Some(Duration::from_secs(60));
+    settings.max_negative = 2;
+    let (map, source) = map_with(ScriptedSource::with_default(Behaviour::Unknown), settings);
+
+    for ghost in ["g1", "g2", "g3"] {
+        assert!(map.get(&tid(ghost)).await.is_err());
+    }
+    assert_eq!(map.metrics().negative, 2, "the cap holds, and no tighter");
+
+    // The entry that triggered the bound is the one kept.
+    assert!(map.get(&tid("g3")).await.is_err());
+    assert_eq!(source.creates(), 3, "g3 must be answered from the negative cache");
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn a_zero_max_negative_remembers_nothing() {
+    let mut settings = settings();
+    settings.negative_ttl = Some(Duration::from_secs(60));
+    settings.max_negative = 0;
+    let (map, source) = map_with(ScriptedSource::with_default(Behaviour::Unknown), settings);
+
+    assert!(map.get(&tid("ghost")).await.is_err());
+    assert!(map.get(&tid("ghost")).await.is_err());
+    assert_eq!(source.creates(), 2);
+    assert_eq!(map.metrics().negative, 0);
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn a_zero_negative_ttl_expires_entries_immediately() {
+    let mut settings = settings();
+    settings.negative_ttl = Some(Duration::ZERO);
+    let (map, source) = map_with(ScriptedSource::with_default(Behaviour::Unknown), settings);
+
+    // Back to back, inside the same millisecond: an age of 0 is already expired.
+    assert!(map.get(&tid("ghost")).await.is_err());
+    assert!(map.get(&tid("ghost")).await.is_err());
+    assert_eq!(source.creates(), 2, "a zero TTL is never a hit");
+
+    assert_eq!(map.sweep().await.negative_purged, 1, "and purges right away");
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn the_sweeper_drains_the_map_on_shutdown() {
+    use r2e_core::runtime::service::ServiceComponent as _;
+
+    let (map, source) = map_with(ScriptedSource::new(), settings());
+    map.get(&tid("acme")).await.unwrap();
+
+    let shutdown = r2e_core::rt::CancelToken::new();
+    shutdown.cancel();
+    r2e_core::rt::timeout(Duration::from_secs(2), map.clone().start(shutdown))
+        .await
+        .expect("a cancelled sweeper returns");
+
+    assert_eq!(source.disposals(), ["acme"], "shutdown must drain");
+    assert!(map.active().is_empty());
+}
+
+/// Poll a future once with no runtime around it. `get` with an `Ok` source and
+/// no create timeout never pends.
+fn poll_outside_runtime<F: std::future::Future>(fut: F) -> F::Output {
+    let mut fut = std::pin::pin!(fut);
+    let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+    match fut.as_mut().poll(&mut cx) {
+        std::task::Poll::Ready(out) => out,
+        std::task::Poll::Pending => panic!("expected the future to complete on its first poll"),
+    }
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn a_trim_that_could_not_be_spawned_does_not_block_later_ones() {
+    let mut settings = settings();
+    settings.max_active = 2;
+    settings.create_timeout = None;
+    let (map, _source) = map_with(ScriptedSource::new(), settings);
+
+    // Over the cap with no runtime: the trim cannot be spawned, and the flag it
+    // took must be released.
+    std::thread::scope(|scope| {
+        scope.spawn(|| {
+            for tenant in ["a", "b", "c"] {
+                poll_outside_runtime(map.get(&tid(tenant))).unwrap();
+            }
+        });
+    });
+    assert_eq!(map.active().len(), 3, "nothing could trim outside a runtime");
+
+    // Back inside one, the next completion over the cap schedules a trim.
+    map.get(&tid("d")).await.unwrap();
+    wait_for("the cap to be restored", || map.active().len() == 2).await;
+}
+
+#[r2e_core::test]
+async fn drain_without_in_flight_work_returns() {
+    let (map, source) = map_with(ScriptedSource::new(), settings());
+    map.get(&tid("acme")).await.unwrap();
+
+    r2e_core::rt::timeout(Duration::from_secs(2), map.drain())
+        .await
+        .expect("a quiet drain must not wait for a wake-up that never comes");
+    assert_eq!(source.disposals(), ["acme"]);
+
+    // And an empty map drains too.
+    r2e_core::rt::timeout(Duration::from_secs(2), map.drain())
+        .await
+        .expect("an empty drain returns");
+}
+
+#[r2e_core::test]
+async fn drain_waits_for_an_in_flight_creation_then_returns() {
+    let gate = Gate::new();
+    let source = ScriptedSource::new().on("slow", Behaviour::Gated(gate.clone()));
+    let (map, _source) = map_with(source, settings());
+
+    let getter = {
+        let map = map.clone();
+        tokio::spawn(async move { map.get(&tid("slow")).await })
+    };
+    gate.wait_started().await;
+
+    let drain = {
+        let map = map.clone();
+        tokio::spawn(async move { map.drain().await })
+    };
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(!drain.is_finished(), "drain must wait for the creation in flight");
+
+    gate.release();
+    r2e_core::rt::timeout(Duration::from_secs(2), drain)
+        .await
+        .expect("the settled creation must wake the drain")
+        .unwrap();
+    let _ = getter.await.unwrap();
+    assert!(map.active().is_empty());
+}
