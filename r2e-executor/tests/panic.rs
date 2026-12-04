@@ -298,3 +298,23 @@ async fn bookkeeping_survives_a_panicking_job() {
         start.elapsed()
     );
 }
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn a_panic_caught_outside_a_job_reports_the_scheduled_origin() {
+    // The scheduler driver catches a panicking tick factory on its own stack
+    // and hands the payload to the pool, which must report it like a job.
+    let (exec, seen, capture, _guard) = pool_with_hook();
+
+    let payload: Box<dyn std::any::Any + Send> = Box::new("factory boom");
+    exec.report_scheduled_panic("hourly-sync", payload.as_ref());
+
+    assert_eq!(
+        seen.lock().unwrap().as_slice(),
+        &[(
+            "factory boom".to_owned(),
+            "hourly-sync".to_owned(),
+            SeenOrigin::Scheduled("hourly-sync".to_owned()),
+        )]
+    );
+    assert_eq!(capture.panics().len(), 1, "exactly one r2e::panic line");
+}

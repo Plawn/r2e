@@ -168,8 +168,13 @@ async fn shutdown_aborts_queued_submissions() {
     tokio::time::sleep(Duration::from_millis(20)).await;
     exec.shutdown();
 
+    assert_eq!(exec.try_submit(async { "late" }).err(), Some(RejectedError::Shutdown));
+
     // Queued task panics with shutdown message — JoinError::is_panic() is true.
-    let queued_result = queued.await;
+    // Bounded: a shutdown that fails to abandon the queue must fail, not hang.
+    let queued_result = tokio::time::timeout(Duration::from_secs(2), queued)
+        .await
+        .expect("a queued job must be abandoned on shutdown, not left waiting");
     assert!(queued_result.is_err());
     assert!(queued_result.unwrap_err().is_panic());
 
@@ -308,3 +313,42 @@ async fn shutdown_while_a_detached_job_is_queued_releases_its_queue_slot() {
     assert!(exec.shutdown_graceful(Duration::from_secs(1)).await);
     assert_eq!(exec.metrics().completed, 1);
 }
+
+#[r2e_core::test]
+async fn graceful_shutdown_wakes_on_the_last_job_alone() {
+    // A single running job: the only `RunningGuard` drop is the one taking
+    // `drain_count` from 1 to 0, so the drain returns only if that drop
+    // notifies. With several jobs an earlier wakeup can mask a missed one.
+    let exec = PoolExecutor::new(ExecutorConfig::default());
+    let handle = exec
+        .submit(async {
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        })
+        .expect("submit ok");
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(exec.metrics().running, 1);
+
+    let started = std::time::Instant::now();
+    let drained = exec.shutdown_graceful(Duration::from_secs(3)).await;
+    assert!(drained, "the last job's completion must wake the drain");
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "the drain must return when the job ends, not at its timeout: {:?}",
+        started.elapsed()
+    );
+    handle.await.expect("the job completes");
+}
+
+#[r2e_core::test]
+async fn accessors_report_the_configuration_and_shutdown_state() {
+    let exec = PoolExecutor::new(ExecutorConfig {
+        max_concurrent: 3,
+        queue_capacity: 8,
+        shutdown_timeout: Duration::from_secs(5),
+    });
+    assert_eq!(exec.max_concurrent(), 3);
+    assert!(!exec.is_shut_down(), "a fresh pool is not shut down");
+    exec.shutdown();
+    assert!(exec.is_shut_down());
+}
+
