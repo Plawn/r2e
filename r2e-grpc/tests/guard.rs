@@ -41,6 +41,30 @@ fn rejection_kinds_map_to_grpc_codes() {
     }
 }
 
+/// The kind wins over the status: a rejection carrying a non-default status
+/// still maps by kind, never through the `code_from_status` fallback.
+#[test]
+fn the_kind_wins_over_a_non_default_status() {
+    let teapot = StatusCode::IM_A_TEAPOT; // fallback: InvalidArgument
+    let table = [
+        (RejectionKind::Unauthenticated, teapot, Code::Unauthenticated),
+        (RejectionKind::Forbidden, teapot, Code::PermissionDenied),
+        (RejectionKind::NotFound, teapot, Code::NotFound),
+        (RejectionKind::Conflict, teapot, Code::Aborted),
+        (RejectionKind::RateLimited, teapot, Code::ResourceExhausted),
+        (RejectionKind::Unavailable, teapot, Code::Unavailable),
+        (RejectionKind::Timeout, teapot, Code::DeadlineExceeded),
+        (RejectionKind::Internal, teapot, Code::Internal),
+        // fallback for 500: Internal
+        (RejectionKind::BadRequest, StatusCode::INTERNAL_SERVER_ERROR, Code::InvalidArgument),
+        (RejectionKind::Validation, StatusCode::INTERNAL_SERVER_ERROR, Code::InvalidArgument),
+    ];
+    for (kind, http, code) in table {
+        let status = rejection_to_status(Rejection::with_status(kind, http, "boom"));
+        assert_eq!(status.code(), code, "{kind:?} with {http}");
+    }
+}
+
 #[test]
 fn empty_message_falls_back_to_the_status() {
     let status = rejection_to_status(Rejection::new(RejectionKind::Forbidden, ""));

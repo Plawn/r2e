@@ -285,3 +285,123 @@ async fn no_registered_service_panics() {
     let app = TestApp::boot::<NoServicesApp>().await;
     let _ = app.grpc();
 }
+
+// ── Reflection over a service that declares no descriptor set ───────────
+
+#[controller]
+pub struct PlainGreeter {}
+
+#[grpc_routes(proto::greeter::greeter_server::Greeter)]
+impl PlainGreeter {
+    async fn say_hello(
+        &self,
+        request: tonic::Request<HelloRequest>,
+    ) -> Result<tonic::Response<HelloReply>, tonic::Status> {
+        Ok(tonic::Response::new(HelloReply {
+            message: format!("plain {}", request.get_ref().name),
+        }))
+    }
+
+    async fn say_hello_admin(
+        &self,
+        request: tonic::Request<HelloRequest>,
+    ) -> Result<tonic::Response<HelloReply>, tonic::Status> {
+        Ok(tonic::Response::new(HelloReply {
+            message: format!("plain admin {}", request.get_ref().name),
+        }))
+    }
+}
+
+pub struct NoDescriptorApp;
+
+impl App for NoDescriptorApp {
+    type Env = ();
+
+    async fn setup() -> Result<(), BootError> {
+        Ok(())
+    }
+
+    async fn build(b: AppBuilder, _env: ()) -> Result<impl BootableApp, BootError> {
+        Ok(b
+            .plugin(GrpcServer::multiplexed().with_reflection())
+            .build_state()
+            .await
+            .register_grpc_service::<PlainGreeter>()
+            .register_controller::<PingController>())
+    }
+}
+
+/// Collects the message of every `WARN` event emitted on this thread.
+#[derive(Clone, Default)]
+struct Warnings(Arc<std::sync::Mutex<Vec<String>>>);
+
+struct MessageVisitor<'a>(&'a mut String);
+
+impl tracing::field::Visit for MessageVisitor<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            *self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl tracing::Subscriber for Warnings {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        if *event.metadata().level() == tracing::Level::WARN {
+            let mut message = String::new();
+            event.record(&mut MessageVisitor(&mut message));
+            self.0.lock().unwrap().push(message);
+        }
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+/// A service without `descriptor = …` contributes no descriptor set: the
+/// reflection service still builds, advertises only itself, and the boot
+/// warns that nothing describes the user services.
+#[r2e::test(flavor = "current_thread")]
+async fn a_service_without_a_descriptor_contributes_none_to_reflection() {
+    let warnings = Warnings::default();
+    let guard = tracing::subscriber::set_default(warnings.clone());
+    let app = TestApp::boot::<NoDescriptorApp>().await;
+    let grpc = app.grpc();
+    drop(guard);
+    let seen = warnings.0.lock().unwrap().clone();
+    assert!(
+        seen.iter()
+            .any(|m| m.contains("no file descriptor set was registered")),
+        "{seen:?}"
+    );
+
+    let reply = GreeterClient::new(grpc.clone())
+        .say_hello(hello("Ann"))
+        .await
+        .unwrap();
+    assert_eq!(reply.get_ref().message, "plain Ann");
+
+    let mut reflection = ServerReflectionClient::new(grpc);
+    let request = ServerReflectionRequest {
+        host: String::new(),
+        message_request: Some(MessageRequest::ListServices(String::new())),
+    };
+    let mut responses = reflection
+        .server_reflection_info(r2e::rt::stream::iter([request]))
+        .await
+        .unwrap()
+        .into_inner();
+    let response = responses.next().await.unwrap().unwrap();
+    let Some(MessageResponse::ListServicesResponse(list)) = response.message_response else {
+        panic!("expected a ListServicesResponse, got {response:?}");
+    };
+    let names: Vec<_> = list.service.into_iter().map(|s| s.name).collect();
+    assert_eq!(names, ["grpc.reflection.v1.ServerReflection"]);
+}
