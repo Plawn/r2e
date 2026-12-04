@@ -142,3 +142,16 @@ the shape: sorted counts `[1, 2]` and 3 requests in total. The hard-bound
 mutant (opaque.rs:194) still gives `[1, 1]` and is killed (checked by hand).
 The pre-existing `a_full_flight_table_keeps_the_live_flights` depends on the
 same order but has never failed. Leave it as is, unless it goes red.
+
+**Third occurrence (2026-12-04, runs 47352843999 and 47354291394).**
+`re_inserting_a_cached_token_evicts_nothing_else` failed twice in a row on
+CI, on the "polled once" precondition: the single poll of tok-f or tok-g came
+back `Ready`. The test assumed that a validation polled once stays in flight,
+but `concurrent_endpoint` answered it, so the flight could complete inside
+that one poll. It does not reproduce on macOS (200 isolated runs).
+
+Fix: the test now uses `holding_endpoint`. The endpoint logs requests for
+tok-f and tok-g, never answers them and keeps the connection open, so both
+flights stay registered no matter how the scheduler interleaves the tasks.
+The precondition message now prints both poll outcomes. If an `Err` ever
+shows up there, that points to a failure before the request is sent.
