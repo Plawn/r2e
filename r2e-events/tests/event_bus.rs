@@ -1173,3 +1173,35 @@ async fn throughput_data_point() {
         N as f64 / fanout_elapsed.as_secs_f64(),
     );
 }
+
+#[r2e_core::test(flavor = "multi_thread")]
+async fn concurrency_limit_counts_running_handlers() {
+    let bus = LocalEventBus::with_concurrency(4);
+    let started = Arc::new(r2e_core::rt::sync::Notify::new());
+    let release = Arc::new(r2e_core::rt::sync::Notify::new());
+    let (s, r) = (started.clone(), release.clone());
+    bus.subscribe(move |_e: EventEnvelope<TestEvent>| {
+        let (s, r) = (s.clone(), r.clone());
+        async move {
+            let wait = r.notified();
+            s.notify_one();
+            wait.await;
+            HandlerResult::Ack
+        }
+    })
+    .await
+    .unwrap();
+
+    bus.emit(TestEvent { value: 1 }).await.unwrap();
+    r2e_core::rt::timeout(Duration::from_secs(5), started.notified())
+        .await
+        .expect("handler started");
+    // One permit taken, one handler in flight: the limit is still 4.
+    assert_eq!(bus.concurrency_limit(), Some(4));
+
+    release.notify_waiters();
+    r2e_core::rt::timeout(Duration::from_secs(5), bus.wait_idle())
+        .await
+        .expect("wait_idle returns once the handler ends");
+    assert_eq!(bus.concurrency_limit(), Some(4));
+}
