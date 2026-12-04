@@ -143,3 +143,186 @@ async fn test_cache_invalidate_interceptor() {
     // Entry should be gone
     assert_eq!(store.get("mygroup:item1").await, None);
 }
+
+// ── Log output ──────────────────────────────────────────────────────────────
+
+/// One captured event: its level, `method` field and message.
+type Captured = std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String, String)>>>;
+
+/// A minimal subscriber recording every event (no dependency on
+/// `tracing-subscriber`). Installed per thread with `set_default`, so the
+/// tests run on a current-thread runtime.
+struct Capture(Captured);
+
+#[derive(Default)]
+struct Fields {
+    method: String,
+    message: String,
+}
+
+impl tracing::field::Visit for Fields {
+    fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+        if field.name() == "method" {
+            self.method = value.to_string();
+        }
+    }
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        match field.name() {
+            "message" => self.message = format!("{value:?}"),
+            "method" => self.method = format!("{value:?}"),
+            _ => {}
+        }
+    }
+}
+
+impl tracing::Subscriber for Capture {
+    fn enabled(&self, _: &tracing::Metadata<'_>) -> bool {
+        true
+    }
+    fn new_span(&self, _: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+        tracing::span::Id::from_u64(1)
+    }
+    fn record(&self, _: &tracing::span::Id, _: &tracing::span::Record<'_>) {}
+    fn record_follows_from(&self, _: &tracing::span::Id, _: &tracing::span::Id) {}
+    fn event(&self, event: &tracing::Event<'_>) {
+        let mut fields = Fields::default();
+        event.record(&mut fields);
+        self.0
+            .lock()
+            .unwrap()
+            .push((*event.metadata().level(), fields.method, fields.message));
+    }
+    fn enter(&self, _: &tracing::span::Id) {}
+    fn exit(&self, _: &tracing::span::Id) {}
+}
+
+fn capture() -> (Captured, tracing::subscriber::DefaultGuard) {
+    let events = Captured::default();
+    let guard = tracing::subscriber::set_default(Capture(events.clone()));
+    (events, guard)
+}
+
+fn snapshot(events: &Captured) -> Vec<(tracing::Level, String, String)> {
+    events.lock().unwrap().clone()
+}
+
+#[test]
+fn log_at_level_emits_at_each_level() {
+    let (events, _guard) = capture();
+    for level in [
+        LogLevel::Trace,
+        LogLevel::Debug,
+        LogLevel::Info,
+        LogLevel::Warn,
+        LogLevel::Error,
+    ] {
+        r2e_utils::log_at_level(level, "m", "hello");
+    }
+    let levels: Vec<_> = snapshot(&events).into_iter().map(|e| e.0).collect();
+    assert_eq!(
+        levels,
+        [
+            tracing::Level::TRACE,
+            tracing::Level::DEBUG,
+            tracing::Level::INFO,
+            tracing::Level::WARN,
+            tracing::Level::ERROR,
+        ]
+    );
+    let all = snapshot(&events);
+    assert!(all.iter().all(|e| e.1 == "m" && e.2 == "hello"), "{all:?}");
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn logged_logs_entry_and_exit_at_its_level() {
+    let (events, _guard) = capture();
+    let result = Logged::warn().around(test_ctx(), || async { 7 }).await;
+    assert_eq!(result, 7);
+
+    let expected = |msg: &str| (tracing::Level::WARN, "test_method".to_string(), msg.to_string());
+    assert_eq!(snapshot(&events), [expected("entering"), expected("exiting")]);
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn timed_logs_the_elapsed_time() {
+    let (events, _guard) = capture();
+    Timed::debug().around(test_ctx(), || async {}).await;
+
+    let all = snapshot(&events);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].0, tracing::Level::DEBUG);
+    assert_eq!(all[0].1, "test_method");
+    assert!(all[0].2.starts_with("elapsed_ms="), "{all:?}");
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn timed_logs_only_above_its_threshold() {
+    let (events, _guard) = capture();
+
+    // Well under the threshold: silent.
+    Timed::threshold_warn(60_000)
+        .around(test_ctx(), || async {})
+        .await;
+    assert_eq!(snapshot(&events), []);
+
+    // Over a zero threshold: logged.
+    Timed::threshold_warn(0)
+        .around(test_ctx(), || async {
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        })
+        .await;
+    let all = snapshot(&events);
+    assert_eq!(all.len(), 1, "{all:?}");
+    assert_eq!(all[0].0, tracing::Level::WARN);
+}
+
+// ── Cache keys ──────────────────────────────────────────────────────────────
+
+async fn cached(cache: &impl Interceptor<r2e_core::http::Json<u32>>, method: &'static str, value: u32) -> u32 {
+    let ctx = InterceptorContext {
+        method_name: method,
+        controller_name: "TestController",
+    };
+    cache
+        .around(ctx, || async move { r2e_core::http::Json(value) })
+        .await
+        .0
+}
+
+/// Without a group, each method of each controller caches under its own key.
+#[r2e_core::test]
+async fn cache_keys_are_per_method_without_a_group() {
+    let store = r2e_cache::InMemoryStore::shared();
+    let bean_ctx = store_ctx(store.clone()).await;
+    let cache = Cache::ttl(60).build(&bean_ctx);
+
+    assert_eq!(cached(&cache, "first", 1).await, 1);
+    assert_eq!(cached(&cache, "second", 2).await, 2);
+    assert_eq!(cached(&cache, "first", 3).await, 1);
+    assert!(store.get("__TestController_first:default").await.is_some());
+
+    // An empty group is no group.
+    let cache = Cache::ttl(60).group("").build(&bean_ctx);
+    assert_eq!(cached(&cache, "third", 4).await, 4);
+    assert!(store.get("__TestController_third:default").await.is_some());
+}
+
+/// A group replaces the per-method prefix, so `CacheInvalidate::group` can
+/// clear it.
+#[r2e_core::test]
+async fn cache_keys_use_the_group_prefix() {
+    let store = r2e_cache::InMemoryStore::shared();
+    let bean_ctx = store_ctx(store.clone()).await;
+    let cache = Cache::with_key(60, "list".to_string())
+        .group("users")
+        .build(&bean_ctx);
+
+    assert_eq!(cached(&cache, "list", 1).await, 1);
+    assert!(store.get("users:list").await.is_some());
+
+    CacheInvalidate::group("users")
+        .build(&bean_ctx)
+        .around(test_ctx(), || async {})
+        .await;
+    assert_eq!(cached(&cache, "list", 2).await, 2);
+}
