@@ -28,3 +28,5 @@ url = {workspace = true}
 [dev-dependencies]
 tokio = {workspace = true, features = ["macros", "rt-multi-thread"]}
 r2e-devservices = {workspace = true, features = ["openfga"]}
+# `tests/fake_fga`: an in-process OpenFGA gRPC server for the plugin boot tests.
+tonic = {workspace = true, features = ["server", "router"]}
