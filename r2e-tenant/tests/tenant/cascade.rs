@@ -101,6 +101,29 @@ impl TenantSource<Right> for RightSource {
     }
 }
 
+/// A generic resource that needs itself, so the cycle report has to shorten a
+/// path that carries generic arguments (`Looped<Marker>`).
+#[derive(Clone, Debug)]
+struct Looped<M>(std::marker::PhantomData<M>);
+#[derive(Clone, Debug)]
+struct Marker;
+
+#[derive(Clone)]
+struct LoopedSource;
+
+impl TenantSource<Looped<Marker>> for LoopedSource {
+    fn create<'a>(
+        &'a self,
+        _tenant: &'a TenantId,
+        ctx: &'a TenantContext<'a>,
+    ) -> BoxFuture<'a, Result<Option<Looped<Marker>>, BoxError>> {
+        Box::pin(async move {
+            ctx.get::<Looped<Marker>>().await?;
+            Ok(Some(Looped(std::marker::PhantomData)))
+        })
+    }
+}
+
 /// A diamond: `Top` needs `Derived` (which needs `Resource`) **and** `Resource`.
 #[derive(Debug, Clone)]
 struct Top {
@@ -268,6 +291,28 @@ async fn a_cycle_is_reported_with_the_chain() {
         "the chain must be spelled out: {message}"
     );
     assert!(err.is_bug(), "a cycle is a wiring bug, not a bad request");
+}
+
+#[r2e_core::test]
+async fn a_cycle_through_a_generic_type_strips_only_its_head_path() {
+    let context = Graph::new()
+        .per_tenant::<Looped<Marker>, _>(LoopedSource)
+        .build()
+        .await;
+
+    let err = map_of::<Looped<Marker>>(&context)
+        .get(&tid("acme"))
+        .await
+        .unwrap_err();
+
+    // The head loses its module path; the generic arguments keep theirs, since
+    // `Pool<Postgres>` and `Pool<Sqlite>` are different resources.
+    let message = err.to_string();
+    let looped = format!("Looped<{}>", std::any::type_name::<Marker>());
+    assert!(
+        message.ends_with(&format!("cycle: {looped} -> {looped}")),
+        "the chain must name `{looped}` twice: {message}"
+    );
 }
 
 #[tokio::test]
