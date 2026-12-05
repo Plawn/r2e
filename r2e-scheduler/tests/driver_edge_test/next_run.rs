@@ -169,3 +169,78 @@ async fn a_stopped_driver_publishes_no_deadline_for_any_job() {
         info.next_run
     );
 }
+
+// ── Registration by the driver ──────────────────────────────────────────────
+//
+// A direct `jobs_driver` caller hands it an empty registry: the driver creates
+// one entry per job, with a human-readable schedule, and projects each armed
+// deadline onto wall-clock time.
+
+#[r2e_core::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_driver_registers_every_job_with_its_schedule_and_deadline() {
+    let counter = Arc::new(AtomicUsize::new(0));
+    let delayed = counting_task(
+        "delayed",
+        ScheduleConfig::IntervalWithDelay {
+            interval: r2e_scheduler::PositiveDuration::from_secs(3600).unwrap(),
+            initial_delay: Duration::from_secs(7200),
+        },
+        counter.clone(),
+    );
+    let yearly = counting_task(
+        "yearly",
+        ScheduleConfig::Cron("0 0 0 1 1 *".to_string()),
+        counter.clone(),
+    );
+
+    let registry = ScheduledJobRegistry::new();
+    let cancel = CancelToken::new();
+    let (_handle, commands) = SchedulerHandle::channel(cancel.clone());
+    let jobs: Vec<_> = [
+        Box::new(delayed) as Box<dyn ScheduledTask>,
+        Box::new(yearly),
+    ]
+    .into_iter()
+    .map(|t| t.into_job())
+    .collect();
+    let driver = r2e_core::rt::spawn(r2e_scheduler::jobs_driver(
+        jobs,
+        cancel.clone(),
+        test_pool(),
+        registry.clone(),
+        commands,
+    ));
+
+    let delayed_at = await_next_run(&registry, "delayed").await;
+    await_next_run(&registry, "yearly").await;
+
+    let mut listed: Vec<_> = registry
+        .list_jobs()
+        .into_iter()
+        .map(|i| (i.name, i.schedule))
+        .collect();
+    listed.sort();
+    assert_eq!(
+        listed,
+        [
+            ("delayed".to_owned(), "every 3600s (delay 7200s)".to_owned()),
+            ("yearly".to_owned(), "cron: 0 0 0 1 1 *".to_owned()),
+        ],
+        "one entry per job, each with its schedule"
+    );
+
+    // The first deadline is two hours out: its wall-clock projection must be
+    // too, not "now".
+    let lead = delayed_at - Utc::now();
+    assert!(
+        lead > chrono::Duration::minutes(110) && lead < chrono::Duration::minutes(130),
+        "the deadline projects to ~2 h from now, got {lead}"
+    );
+    assert_eq!(counter.load(Ordering::SeqCst), 0, "nothing fired");
+
+    cancel.cancel();
+    tokio::time::timeout(Duration::from_secs(5), driver)
+        .await
+        .expect("driver must stop")
+        .expect("driver task must not panic");
+}
