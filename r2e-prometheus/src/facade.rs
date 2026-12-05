@@ -248,6 +248,12 @@ impl MetricsFacade {
     pub fn builder() -> MetricsFacadeBuilder {
         MetricsFacadeBuilder::default()
     }
+
+    /// The layered config the plugin was built with (hidden, for tests).
+    #[doc(hidden)]
+    pub fn into_layered(self) -> Layered<MetricsFacadeConfig> {
+        self.cfg
+    }
 }
 
 /// Builder for [`MetricsFacade`].
