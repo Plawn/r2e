@@ -303,16 +303,13 @@ impl EmbeddedFrontendBuilder {
 
     /// Mount the static files under a sub-path (e.g. `"/docs"`).
     ///
-    /// The base path is stripped before looking up files.
+    /// The base path is stripped before looking up files. A leading `/` is
+    /// added and trailing ones are dropped; `"/"` (or `""`) mounts at the root,
+    /// as if no base path were set.
     pub fn base_path(mut self, path: impl Into<String>) -> Self {
-        let mut p = path.into();
-        if !p.starts_with('/') {
-            p.insert(0, '/');
-        }
-        if p.len() > 1 {
-            p = p.trim_end_matches('/').to_string();
-        }
-        self.config.base_path = Some(p);
+        let path = path.into();
+        let trimmed = path.trim_matches('/');
+        self.config.base_path = (!trimmed.is_empty()).then(|| format!("/{trimmed}"));
         self
     }
 
