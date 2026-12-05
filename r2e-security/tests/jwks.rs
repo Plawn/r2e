@@ -224,11 +224,16 @@ async fn strict_client_rejects_http_targets() {
     let config = SecurityConfig::new("https://auth.example.com/jwks.json", "iss", "aud");
     let client = build_jwks_client(&config).unwrap();
 
-    let result = client
-        .get(format!("http://{address}/jwks.json"))
-        .send()
-        .await;
-    assert!(result.is_err());
+    // Bounded: a client without the HTTPS-only policy (or its timeouts)
+    // would connect and wait forever on this listener, which never answers.
+    let result = tokio::time::timeout(
+        Duration::from_secs(5),
+        client.get(format!("http://{address}/jwks.json")).send(),
+    )
+    .await
+    .expect("strict client must refuse the request, not wait on a connection");
+    let error = result.unwrap_err();
+    assert!(error.is_builder(), "expected a scheme refusal, got: {error}");
     assert!(
         tokio::time::timeout(Duration::from_millis(50), listener.accept())
             .await
@@ -531,4 +536,20 @@ async fn a_streamed_body_over_the_limit_is_refused() {
         panic!("an oversized JWKS must be refused");
     };
     assert!(error.to_string().contains("exceeded max size"), "{error}");
+}
+
+/// A JWKS-backed validator needs the token's `kid` to pick a key; a token
+/// without one is refused with its own kind, before any key lookup.
+#[r2e_core::test]
+async fn a_token_without_a_kid_is_refused_as_missing_kid() {
+    use r2e_security::jwt::JwtClaimsValidator;
+    let server = ScriptedJwks::start(vec![sized(TEST_JWKS)]).await;
+    let config = server.config();
+    let cache = JwksCache::new(config.clone()).await.unwrap();
+    let validator = JwtClaimsValidator::new(std::sync::Arc::new(cache), config);
+    // {"alg":"RS256","typ":"JWT"} . {"sub":"a"} . "sig"
+    let token = "eyJhbGciOiJSUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiJhIn0.c2ln";
+    let error = validator.validate(token).await.unwrap_err();
+    assert_eq!(error.kind(), SecurityErrorKind::MissingKid, "{error}");
+    assert_eq!(server.hits(), 1, "no refresh for a missing kid");
 }
