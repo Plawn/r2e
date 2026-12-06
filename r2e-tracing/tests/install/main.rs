@@ -62,6 +62,10 @@ fn first_install_wins_and_later_installs_learn_they_lost() {
     tracing::warn!(target: "install_test::noise", "drop warn");
     tracing::error!(target: "install_test::other", "drop me");
     tracing::error!(target: "install_test::noise", "drop me!");
+    // A `&str` message is recorded through `record_str`, not `record_debug`;
+    // only the `message` field is compared, never another string field.
+    tracing::error!(target: "install_test::noise", message = "drop me");
+    tracing::error!(target: "install_test::noise", message = "kept str", note = "drop me");
     let messages: Vec<_> = seen
         .take()
         .into_iter()
@@ -74,6 +78,7 @@ fn first_install_wins_and_later_installs_learn_they_lost() {
             "WARN install_test::noise drop me",
             "ERROR install_test::other drop me",
             "ERROR install_test::noise drop me!",
+            "ERROR install_test::noise kept str",
         ]
     );
 
