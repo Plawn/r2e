@@ -97,6 +97,13 @@ impl<K: Eq + Hash + Clone, V: Clone> TtlCache<K, V> {
         self.inner
             .retain(|_, (_, inserted)| inserted.elapsed() < self.ttl);
     }
+
+    /// Number of stored entries, expired ones included (they are only
+    /// dropped by `get` or `evict_expired`).
+    #[doc(hidden)]
+    pub fn entry_count(&self) -> usize {
+        self.inner.len()
+    }
 }
 
 // ---------------------------------------------------------------------------

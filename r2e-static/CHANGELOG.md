@@ -15,6 +15,12 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- `EmbeddedFrontendBuilder::base_path("/")` (or `""`) now mounts at the root,
+  as if no base path were set. It used to keep `"/"` as the prefix, so the
+  strip removed every path's leading slash and all files but `/` answered 404.
+
 ## [0.12.0] - 2026-11-24
 
 ### Changed

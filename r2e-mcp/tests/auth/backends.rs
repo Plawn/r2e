@@ -30,22 +30,33 @@ fn unix_now() -> u64 {
 pub(crate) async fn mini_endpoint(
     respond: impl Fn(&str) -> (u16, Value) + Send + Sync + 'static,
 ) -> (String, Arc<Mutex<Vec<String>>>) {
-    canned_endpoint(respond, false).await
+    canned_endpoint(respond, None, Duration::ZERO).await
 }
 
-/// [`mini_endpoint`] serving every connection on its own task: a client that
-/// connects and never sends its request does not block the others.
-async fn concurrent_endpoint(
+/// Long enough that no flight completes while `join!` makes its first pass.
+const FLIGHT_DELAY: Duration = Duration::from_millis(50);
+
+/// [`mini_endpoint`] that waits `delay` before each answer, so no validation
+/// can complete within its first poll. CI (Linux, multi-thread runtime)
+/// showed that against an immediate answer a flight can finish before
+/// `join!` polls the next future, which frees its slot in the flight table.
+async fn delayed_endpoint(
     respond: impl Fn(&str) -> (u16, Value) + Send + Sync + 'static,
+    delay: Duration,
 ) -> (String, Arc<Mutex<Vec<String>>>) {
-    canned_endpoint(respond, true).await
+    canned_endpoint(respond, None, delay).await
 }
 
 type Responder = dyn Fn(&str) -> (u16, Value) + Send + Sync;
 
+/// `held: None` serves one connection at a time. `Some(tokens)` serves every
+/// connection on its own task (a client that connects and never sends its
+/// request blocks nothing) and never answers a request for one of `tokens`.
+/// Every answer waits `delay` first.
 async fn canned_endpoint(
     respond: impl Fn(&str) -> (u16, Value) + Send + Sync + 'static,
-    concurrent: bool,
+    held: Option<&'static [&'static str]>,
+    delay: Duration,
 ) -> (String, Arc<Mutex<Vec<String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let base = format!("http://{}", listener.local_addr().unwrap());
@@ -53,22 +64,42 @@ async fn canned_endpoint(
     let requests = Arc::clone(&log);
     let respond: Arc<Responder> = Arc::new(respond);
     r2e_core::rt::spawn(async move {
-        loop {
-            let Ok((stream, _)) = listener.accept().await else {
-                break;
+        while let Ok((mut stream, _)) = listener.accept().await {
+            let Some(held) = held else {
+                let request = read_request(&mut stream).await;
+                answer(stream, request, &*respond, &requests, delay).await;
+                continue;
             };
-            if concurrent {
-                let (respond, requests) = (Arc::clone(&respond), Arc::clone(&requests));
-                r2e_core::rt::spawn(async move { serve_one(stream, &*respond, &requests).await });
-            } else {
-                serve_one(stream, &*respond, &requests).await;
-            }
+            let (respond, requests) = (Arc::clone(&respond), Arc::clone(&requests));
+            r2e_core::rt::spawn(async move {
+                let request = read_request(&mut stream).await;
+                if held.iter().any(|token| request_is_for(&request, token)) {
+                    requests.lock().unwrap().push(request);
+                    std::future::pending::<()>().await; // `stream` stays open
+                } else {
+                    answer(stream, request, &*respond, &requests, delay).await;
+                }
+            });
         }
     });
     (base, log)
 }
 
-async fn serve_one(mut stream: TcpStream, respond: &Responder, requests: &Mutex<Vec<String>>) {
+/// [`mini_endpoint`] that serves every connection on its own task and never
+/// answers a request for one of the `held` tokens (logged, connection kept
+/// open): their validations stay in flight for as long as the test needs
+/// them, whatever the scheduling. The other requests are answered after
+/// `delay` (see [`delayed_endpoint`]).
+async fn holding_endpoint(
+    respond: impl Fn(&str) -> (u16, Value) + Send + Sync + 'static,
+    held: &'static [&'static str],
+    delay: Duration,
+) -> (String, Arc<Mutex<Vec<String>>>) {
+    canned_endpoint(respond, Some(held), delay).await
+}
+
+/// Reads one content-length-framed request off `stream`.
+async fn read_request(stream: &mut TcpStream) -> String {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
     let request = loop {
@@ -92,6 +123,20 @@ async fn serve_one(mut stream: TcpStream, respond: &Responder, requests: &Mutex<
             }
         }
     };
+    request
+}
+
+/// Logs `request` and writes the canned `respond(path)` answer.
+async fn answer(
+    mut stream: TcpStream,
+    request: String,
+    respond: &Responder,
+    requests: &Mutex<Vec<String>>,
+    delay: Duration,
+) {
+    if !delay.is_zero() {
+        r2e_core::rt::sleep(delay).await;
+    }
     let path = request.split_whitespace().nth(1).unwrap_or("/").to_string();
     requests.lock().unwrap().push(request);
     let (status, body) = respond(&path);
@@ -427,7 +472,7 @@ async fn cache_cap_evicts_only_the_least_recently_used_entry() {
 /// in flight keeps coalescing even when a new token arrives meanwhile.
 #[r2e_core::test]
 async fn a_full_flight_table_keeps_the_live_flights() {
-    let (base, log) = mini_endpoint(|_| (200, active_response())).await;
+    let (base, log) = delayed_endpoint(|_| (200, active_response()), FLIGHT_DELAY).await;
     let backend = introspection_backend(&format!("{base}/introspect"))
         .with_cache(Duration::from_secs(3600), 1);
 
@@ -647,13 +692,15 @@ async fn coalesced_concurrent_misses_all_share_one_identity() {
 // ── Singleflight table bound ───────────────────────────────────────────────
 
 fn requests_for(log: &Mutex<Vec<String>>, token: &str) -> usize {
-    let needle = format!("token={token}&");
-    let tail = format!("token={token}");
     log.lock()
         .unwrap()
         .iter()
-        .filter(|r| r.contains(&needle) || r.ends_with(&tail))
+        .filter(|r| request_is_for(r, token))
         .count()
+}
+
+fn request_is_for(request: &str, token: &str) -> bool {
+    request.contains(&format!("token={token}&")) || request.ends_with(&format!("token={token}"))
 }
 
 /// A cancelled validation leaves a dead slot in the flight table; at the
@@ -684,9 +731,13 @@ async fn a_cancelled_flight_does_not_block_coalescing_at_the_cap() {
 /// in declaration order. So the test checks only the shape: one token
 /// coalesced (1 request), the other validated alone (2 requests). Without
 /// the hard bound, both tokens coalesce and only 2 requests go out.
+///
+/// CI also produced `[1, 1]` (run 47397459447): tok-a's flight completed
+/// within its first poll and freed the slot before tok-b arrived. The
+/// endpoint therefore answers after a delay (see [`delayed_endpoint`]).
 #[r2e_core::test]
 async fn a_full_flight_table_validates_new_tokens_uncoalesced() {
-    let (base, log) = mini_endpoint(|_| (200, active_response())).await;
+    let (base, log) = delayed_endpoint(|_| (200, active_response()), FLIGHT_DELAY).await;
     let backend =
         introspection_backend(&format!("{base}/introspect")).with_cache(Duration::from_secs(60), 1);
 
@@ -737,15 +788,28 @@ async fn introspection_accepts_a_token_expiring_this_second() {
 /// Nothing here depends on the order in which concurrent validations
 /// complete: tok-c and tok-e are cached one after the other (tok-c is the
 /// LRU entry), and the flight table is filled by tok-f and tok-g, polled once
-/// and then held without ever completing (the endpoint serves each
-/// connection on its own task, so they block nothing). Only the two tok-d
-/// validations insert.
+/// and held: the endpoint never answers them (each connection is served on
+/// its own task, so they block nothing). Only the two tok-d validations
+/// insert.
 ///
-/// History and an unexplained CI signature (second tok-d never reached the
-/// endpoint): `docs/mutants/r2e-mcp-2026-12-01/auth.md` § Follow-up.
+/// The endpoint must really hold them. With an endpoint that answered them
+/// the single poll of tok-f or tok-g came back `Ready` on CI (Linux), twice
+/// (runs 47352843999 and 47354291394).
+///
+/// The tok-d answers are delayed too: answered at once, the first tok-d
+/// could complete (and cache tok-d) within the first pass of `join!`, so the
+/// second one hit the cache and never reached the endpoint (CI run
+/// 47670790278).
+///
+/// History: `docs/mutants/r2e-mcp-2026-12-01/auth.md` § Follow-up.
 #[r2e_core::test]
 async fn re_inserting_a_cached_token_evicts_nothing_else() {
-    let (base, log) = concurrent_endpoint(|_| (200, active_response())).await;
+    let (base, log) = holding_endpoint(
+        |_| (200, active_response()),
+        &["tok-f", "tok-g"],
+        FLIGHT_DELAY,
+    )
+    .await;
     let backend =
         introspection_backend(&format!("{base}/introspect")).with_cache(Duration::from_secs(60), 2);
     backend.validate("tok-c").await.unwrap();
@@ -757,7 +821,12 @@ async fn re_inserting_a_cached_token_evicts_nothing_else() {
     // Not `timeout(Duration::ZERO, ..)`: its timer only fires on the next
     // ~1 ms tick, long enough for a localhost validation to complete.
     std::future::poll_fn(|cx| {
-        assert!(f.as_mut().poll(cx).is_pending() && g.as_mut().poll(cx).is_pending());
+        let outcome = |p: std::task::Poll<Result<_, McpAuthError>>| p.map(|r| r.map(|_| ()));
+        let (pf, pg) = (outcome(f.as_mut().poll(cx)), outcome(g.as_mut().poll(cx)));
+        assert!(
+            pf.is_pending() && pg.is_pending(),
+            "tok-f/tok-g must stay in flight: f={pf:?} g={pg:?}"
+        );
         std::task::Poll::Ready(())
     })
     .await;

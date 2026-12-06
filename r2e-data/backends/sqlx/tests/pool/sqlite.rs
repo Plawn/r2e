@@ -141,3 +141,82 @@ async fn table_count(pool: &sqlx::SqlitePool, table: &str) -> i64 {
         .unwrap()
         .get::<i64, _>("count")
 }
+
+/// `PoolClosed` is retried up to three calls in total; anything else is
+/// returned on the spot.
+#[r2e_core::test]
+async fn pool_closed_is_retried_at_most_three_times() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use r2e_data_sqlx::retry_on_pool_closed;
+
+    // Fails `closed` times with `PoolClosed`, then succeeds. Panics past 10
+    // calls so an unbounded retry fails instead of hanging.
+    async fn run(closed: usize, calls: &AtomicUsize) -> Result<usize, Error> {
+        retry_on_pool_closed(|| {
+            let n = calls.fetch_add(1, Ordering::SeqCst);
+            assert!(n < 10, "the retry must be bounded");
+            async move {
+                if n < closed {
+                    Err(Error::PoolClosed)
+                } else {
+                    Ok(n)
+                }
+            }
+        })
+        .await
+    }
+
+    let calls = AtomicUsize::new(0);
+    assert_eq!(run(0, &calls).await.unwrap(), 0);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let calls = AtomicUsize::new(0);
+    assert_eq!(run(2, &calls).await.unwrap(), 2, "the third call succeeds");
+    assert_eq!(calls.load(Ordering::SeqCst), 3);
+
+    let calls = AtomicUsize::new(0);
+    assert!(matches!(run(usize::MAX, &calls).await, Err(Error::PoolClosed)));
+    assert_eq!(calls.load(Ordering::SeqCst), 3, "a closed pool surfaces after 3 calls");
+
+    let calls = AtomicUsize::new(0);
+    let other = retry_on_pool_closed(|| {
+        calls.fetch_add(1, Ordering::SeqCst);
+        async { Err::<(), _>(Error::WorkerCrashed) }
+    })
+    .await;
+    assert!(matches!(other, Err(Error::WorkerCrashed)));
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "only PoolClosed is retried");
+}
+
+/// A rotation that cannot connect keeps the old pool and records why.
+#[r2e_core::test]
+async fn a_failed_rotation_is_recorded_as_the_last_error() {
+    let initial_url = sqlite_file_url("rotate-fail");
+    let (url, registry) = live_url("db.url", &initial_url);
+    let pool = DbPool::<Sqlite>::connect(url).await.unwrap();
+
+    let token = CancelToken::new();
+    let service = pool.clone();
+    let service_token = token.clone();
+    let handle = r2e_core::rt::spawn(async move {
+        service.start(service_token).await;
+    });
+
+    // `mode=ro` on a file that does not exist: the connect fails.
+    let missing = std::env::temp_dir().join("r2e-sqlx-no-such-dir/x/y.db");
+    let bad_url = format!("sqlite://{}?mode=ro", missing.display());
+    assert!(registry.set("db.url", bad_url.as_str()));
+    for _ in 0..200 {
+        if pool.last_error().is_some() {
+            break;
+        }
+        r2e_core::rt::sleep(Duration::from_millis(10)).await;
+    }
+
+    token.cancel();
+    handle.await.unwrap();
+
+    assert!(pool.last_error().is_some(), "the failed connect is recorded");
+    assert_eq!(pool.generation(), 0, "the old pool stays active");
+    cleanup_sqlite_file(&initial_url);
+}

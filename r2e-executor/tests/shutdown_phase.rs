@@ -85,3 +85,96 @@ async fn an_after_drain_sink_can_still_submit_to_the_pool_when_told_to_stop() {
         "the flush job must have run to completion before the pool drained"
     );
 }
+
+static LONG_JOB_DONE: AtomicBool = AtomicBool::new(false);
+
+/// Submits a job that outlives the shutdown request, then waits to be stopped.
+struct StartsALongJob {
+    pool: PoolExecutor,
+}
+
+impl ServiceComponent for StartsALongJob {
+    type Deps = TCons<PoolExecutor, TNil>;
+
+    fn from_context(ctx: &BeanContext) -> Self {
+        StartsALongJob {
+            pool: ctx.get::<PoolExecutor>(),
+        }
+    }
+
+    async fn start(self, shutdown: CancelToken) {
+        self.pool
+            .submit_detached(async {
+                tokio::time::sleep(Duration::from_millis(300)).await;
+                LONG_JOB_DONE.store(true, Ordering::SeqCst);
+            });
+        shutdown.cancelled().await;
+    }
+}
+
+#[r2e_core::test]
+async fn the_plugin_drains_running_jobs_within_the_configured_timeout() {
+    // The default `shutdown_timeout` is 30 s, so the plugin's drain waits for
+    // the job; a zero timeout would only `shutdown()` and return at once.
+    let app = AppBuilder::new()
+        .plugin(Executor)
+        .build_state()
+        .await
+        .spawn_service::<StartsALongJob>()
+        .prepare("127.0.0.1:0")
+        .start_in_process()
+        .await
+        .expect("boot");
+    tokio::time::sleep(Duration::from_millis(50)).await;
+
+    tokio::time::timeout(Duration::from_secs(10), app.shutdown())
+        .await
+        .expect("shutdown must complete");
+    assert!(
+        LONG_JOB_DONE.load(Ordering::SeqCst),
+        "shutdown must wait for the running job before returning"
+    );
+}
+
+/// Records the `message` of every event.
+#[derive(Clone, Default)]
+struct Messages(std::sync::Arc<Mutex<Vec<String>>>);
+
+struct MessageVisitor<'a>(&'a mut String);
+
+impl tracing::field::Visit for MessageVisitor<'_> {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        if field.name() == "message" {
+            *self.0 = format!("{value:?}");
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Messages {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut message = String::new();
+        event.record(&mut MessageVisitor(&mut message));
+        self.0.lock().unwrap().push(message);
+    }
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn an_enabled_plugin_does_not_warn_about_being_disabled() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let messages = Messages::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::Registry::default().with(messages.clone()),
+    );
+    let _state = AppBuilder::new().plugin(Executor).build_state().await;
+
+    let seen = messages.0.lock().unwrap().clone();
+    assert!(
+        !seen.iter().any(|m| m.contains("executor.enabled = false")),
+        "the disabled-plugin warning fired for an enabled plugin: {seen:?}"
+    );
+}
