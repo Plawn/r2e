@@ -20,6 +20,8 @@ tracing = {workspace = true}
 uuid = {workspace = true}
 
 [dev-dependencies]
+# `test-util` feeds `#[r2e_core::test(start_paused = true)]` in tests/reconnect.rs.
+r2e-core = {workspace = true, features = ["test-util"]}
 tokio = {workspace = true, features = ["macros", "rt", "rt-multi-thread", "sync", "time"]}
 serde_json = {workspace = true}
 futures-core = {workspace = true}

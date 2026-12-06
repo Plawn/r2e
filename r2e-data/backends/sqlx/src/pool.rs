@@ -24,6 +24,29 @@ use sqlx::{Database, Either, Error, Execute, Executor, Pool, SqlStr, Transaction
 /// spinning forever.
 const MAX_POOL_ATTEMPTS: usize = 3;
 
+/// Run `op` again while it fails with [`Error::PoolClosed`], up to
+/// [`MAX_POOL_ATTEMPTS`] calls in total; any other outcome is returned as is.
+///
+/// `op` re-reads the active pool on every call, which is what turns a
+/// rotation's `PoolClosed` into a retry on the replacement pool. Exposed
+/// (hidden) so the attempt bound can be tested without racing a rotation.
+#[doc(hidden)]
+pub async fn retry_on_pool_closed<T, F, Fut>(mut op: F) -> Result<T, Error>
+where
+    F: FnMut() -> Fut,
+    Fut: std::future::Future<Output = Result<T, Error>>,
+{
+    let mut attempt = 0;
+    loop {
+        attempt += 1;
+        match op().await {
+            Ok(value) => return Ok(value),
+            Err(Error::PoolClosed) if attempt < MAX_POOL_ATTEMPTS => {}
+            Err(error) => return Err(error),
+        }
+    }
+}
+
 /// SQLx pool facade that can rotate to a new underlying pool at runtime.
 ///
 /// `Tag` names *which* datasource this pool is: [`DefaultDataSource`] (the
@@ -135,31 +158,21 @@ impl<DB: Database, Tag> DbPool<DB, Tag> {
     /// failure: re-read the snapshot and retry, bounded to three attempts so a
     /// genuinely closed pool still surfaces its error.
     pub async fn begin(&self) -> Result<(Transaction<'static, DB>, u64), Error> {
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
+        retry_on_pool_closed(|| {
             let (pool, generation) = self.snapshot();
-            match pool.begin().await {
-                Ok(transaction) => return Ok((transaction, generation)),
-                Err(Error::PoolClosed) if attempt < MAX_POOL_ATTEMPTS => {}
-                Err(error) => return Err(error),
-            }
-        }
+            async move { pool.begin().await.map(|transaction| (transaction, generation)) }
+        })
+        .await
     }
 
     /// Check out a connection from the active pool, retrying across a rotation
     /// exactly like [`Self::begin`].
     async fn acquire_with_retry(&self) -> Result<PoolConnection<DB>, Error> {
-        let mut attempt = 0;
-        loop {
-            attempt += 1;
+        retry_on_pool_closed(|| {
             let pool = self.current();
-            match pool.acquire().await {
-                Ok(connection) => return Ok(connection),
-                Err(Error::PoolClosed) if attempt < MAX_POOL_ATTEMPTS => {}
-                Err(error) => return Err(error),
-            }
-        }
+            async move { pool.acquire().await }
+        })
+        .await
     }
 
     /// Last rotation error, if any.

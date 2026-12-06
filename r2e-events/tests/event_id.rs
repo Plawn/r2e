@@ -71,3 +71,53 @@ fn codec_round_trip_preserves_large_u128_id() {
     assert_eq!(decoded.headers.get("k").map(String::as_str), Some("v"));
     assert_eq!(decoded.timestamp, meta.timestamp);
 }
+
+#[test]
+fn process_id_prefixes_every_generated_event_id() {
+    let pid = r2e_events::backend::process_id();
+    assert!(pid > 1, "a random process identity, got {pid}");
+    assert_eq!(pid, r2e_events::backend::process_id(), "stable per process");
+    let id = EventMetadata::new().event_id;
+    assert_eq!((id >> 64) as u64, pid);
+}
+
+#[test]
+fn decode_metadata_reads_the_timestamp_and_ignores_unknown_headers() {
+    let meta = decode_metadata(
+        [
+            (r2e_events::backend::HEADER_TIMESTAMP, "12345"),
+            ("content-type", "application/json"),
+        ]
+        .into_iter(),
+    );
+    assert_eq!(meta.timestamp, 12345);
+    assert!(meta.headers.is_empty(), "foreign headers: {:?}", meta.headers);
+}
+
+#[test]
+fn request_options_keep_explicit_metadata() {
+    let meta = EventMetadata::new().with_partition_key("k");
+    let opts = r2e_events::RequestOptions::new().with_metadata(meta.clone());
+    let kept = opts.metadata.expect("metadata set");
+    assert_eq!(kept.event_id, meta.event_id);
+    assert_eq!(kept.partition_key.as_deref(), Some("k"));
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Named;
+impl r2e_events::Event for Named {}
+
+#[test]
+fn default_event_topic_is_the_type_name() {
+    use r2e_events::Event;
+    assert_eq!(Named::topic(), std::any::type_name::<Named>());
+    assert!(Named::topic().ends_with("Named"));
+}
+
+#[r2e_core::test]
+async fn emit_receipt_confirm_surfaces_the_broker_error() {
+    let receipt = r2e_events::EmitReceipt::new(async {
+        Err(r2e_events::EventBusError::Other("nack".into()))
+    });
+    assert!(receipt.confirm().await.is_err());
+}
