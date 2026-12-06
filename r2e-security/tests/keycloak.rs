@@ -142,3 +142,22 @@ fn test_combined_empty_config() {
     let roles = extractor.extract_roles(&claims);
     assert!(roles.is_empty());
 }
+
+#[test]
+fn extractor_accessors_report_their_configuration() {
+    assert_eq!(ClientRoleExtractor::new("api").client_id(), "api");
+
+    let empty = RoleExtractor::new();
+    assert!(!empty.includes_realm());
+    assert_eq!(empty.client_ids().count(), 0);
+
+    let configured = RoleExtractor::new()
+        .with_realm_roles()
+        .with_client("api")
+        .with_clients(["web", "admin"]);
+    assert!(configured.includes_realm());
+    assert_eq!(
+        configured.client_ids().collect::<Vec<_>>(),
+        ["api", "web", "admin"]
+    );
+}
