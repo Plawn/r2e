@@ -143,6 +143,21 @@ async fn etag_header_present() {
     assert!(etag.starts_with('"') && etag.ends_with('"'));
 }
 
+/// The ETag is the lowercase hex SHA-256 of the file, quoted.
+#[r2e_core::test]
+async fn etag_is_the_hex_sha256_of_the_file() {
+    let app = make_app(EmbeddedFrontend::new::<TestAssets>()).await;
+    let (_, headers, _) = get(app, "/style.css").await;
+
+    let hash = TestAssets::get("style.css").unwrap().metadata.sha256_hash();
+    let hex: String = hash.iter().map(|b| format!("{b:02x}")).collect();
+    assert_eq!(hex.len(), 64);
+    assert_eq!(
+        headers.get("etag").unwrap().to_str().unwrap(),
+        format!("\"{hex}\"")
+    );
+}
+
 #[r2e_core::test]
 async fn base_path_routing() {
     let app = make_app(
@@ -162,6 +177,79 @@ async fn base_path_routing() {
     assert!(body.contains("<h1>Hello</h1>"));
 
     let (status, _, _) = get(app, "/other/style.css").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// A base path is normalized: trailing slashes are dropped, and `"/"` mounts at
+/// the root. `"/"` used to be kept as-is, so every path but `/` lost its
+/// leading slash to the prefix strip and answered 404.
+#[r2e_core::test]
+async fn base_path_is_normalized() {
+    for base in ["/docs/", "docs", "/docs//"] {
+        let app = make_app(
+            EmbeddedFrontend::builder::<TestAssets>()
+                .base_path(base)
+                .spa_fallback(false)
+                .build(),
+        )
+        .await;
+        let (status, _, body) = get(app, "/docs/style.css").await;
+        assert_eq!(status, StatusCode::OK, "base path {base:?}");
+        assert!(body.contains("body { margin: 0; }"), "base path {base:?}");
+    }
+
+    for base in ["/", ""] {
+        let app = make_app(
+            EmbeddedFrontend::builder::<TestAssets>()
+                .base_path(base)
+                .spa_fallback(false)
+                .build(),
+        )
+        .await;
+        let (status, _, body) = get(app.clone(), "/style.css").await;
+        assert_eq!(status, StatusCode::OK, "base path {base:?}");
+        assert!(body.contains("body { margin: 0; }"), "base path {base:?}");
+        let (status, _, body) = get(app, "/").await;
+        assert_eq!(status, StatusCode::OK, "base path {base:?}");
+        assert!(body.contains("<h1>Hello</h1>"), "base path {base:?}");
+    }
+}
+
+/// The base path only matches on a segment boundary: `/docsx/...` is not
+/// under `/docs`, and is refused before the SPA fallback could answer it.
+#[r2e_core::test]
+async fn base_path_matches_whole_segments_only() {
+    let app = make_app(
+        EmbeddedFrontend::builder::<TestAssets>()
+            .base_path("/docs")
+            .build(),
+    )
+    .await;
+
+    let (status, _, body) = get(app.clone(), "/docs/unknown").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("<h1>Hello</h1>"), "SPA fallback under the base");
+
+    let (status, _, _) = get(app.clone(), "/docsx/style.css").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    let (status, _, _) = get(app, "/docsx").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// `into_routes` serves the same files when nested under a sub-path.
+#[r2e_core::test]
+async fn into_routes_serves_files_when_nested() {
+    let frontend = EmbeddedFrontend::builder::<TestAssets>()
+        .spa_fallback(false)
+        .build();
+    let app = Routes::new().nest("/ui", frontend.into_routes());
+
+    let (status, headers, body) = get(app.clone(), "/ui/style.css").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("body { margin: 0; }"));
+    assert!(headers.get("etag").is_some());
+
+    let (status, _, _) = get(app, "/ui/missing.css").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
