@@ -284,3 +284,123 @@ async fn enabled_true_via_config_mounts_route() {
 
     assert_eq!(status_of(app.build(), "/metrics").await, StatusCode::OK);
 }
+
+// ── Builder setters: each lands in its tier ──────────────────────────────────
+
+#[test]
+fn builder_setters_land_in_the_explicit_tier() {
+    let (cfg, collectors) = Prometheus::builder()
+        .preset(PrometheusConfig {
+            namespace: Some("preset_ns".into()),
+            ..Default::default()
+        })
+        .namespace("app")
+        .buckets(&[0.5, 1.0])
+        .exclude_paths(&["/a"])
+        .exclude_path("/b")
+        .register_all([
+            Box::new(IntCounter::new("parts_a", "a").unwrap())
+                as Box<dyn r2e_prometheus::prometheus::core::Collector>,
+            Box::new(IntCounter::new("parts_b", "b").unwrap()),
+        ])
+        .build()
+        .into_parts();
+
+    assert_eq!(cfg.preset().namespace.as_deref(), Some("preset_ns"));
+    let explicit = cfg.explicit();
+    assert_eq!(explicit.namespace.as_deref(), Some("app"));
+    assert_eq!(explicit.buckets.as_deref(), Some(&[0.5, 1.0][..]));
+    assert_eq!(
+        explicit.exclude_paths.as_deref(),
+        Some(&["/a".to_string(), "/b".to_string()][..])
+    );
+    assert_eq!(collectors.len(), 2, "register_all keeps every collector");
+}
+
+#[test]
+fn preset_constructor_sits_below_the_file() {
+    let (cfg, _) = Prometheus::preset(PrometheusConfig {
+        namespace: Some("preset_ns".into()),
+        buckets: Some(vec![2.0]),
+        ..Default::default()
+    })
+    .into_parts();
+    assert_eq!(cfg.preset().buckets.as_deref(), Some(&[2.0][..]));
+    let merged = cfg.resolve(Some(PrometheusConfig {
+        namespace: Some("file_ns".into()),
+        ..Default::default()
+    }));
+    assert_eq!(merged.namespace.as_deref(), Some("file_ns"));
+    assert_eq!(merged.buckets.as_deref(), Some(&[2.0][..]));
+}
+
+#[test]
+fn an_empty_builder_exclusion_list_lets_the_file_supply_one() {
+    let (cfg, _) = Prometheus::builder().exclude_paths(&[]).build().into_parts();
+    assert!(cfg.explicit().exclude_paths.is_none());
+    let (_, _, metrics) = resolve_config(cfg.resolve(Some(file_config())));
+    assert_eq!(metrics.exclude_paths, vec!["/file-skip".to_string()]);
+}
+
+// ── The registry bean and the metrics endpoint ───────────────────────────────
+
+#[r2e_core::test]
+async fn the_registry_bean_registers_on_the_global_registry() {
+    let app = AppBuilder::new()
+        .plugin(Prometheus::new("/metrics"))
+        .build_state()
+        .await;
+    let bean: PrometheusRegistry = app.state().get::<PrometheusRegistry>();
+
+    assert!(
+        std::ptr::eq(bean.inner(), r2e_prometheus::registry()),
+        "inner() is the shared global registry"
+    );
+
+    let gauge = r2e_prometheus::prometheus::IntGauge::new("bean_gauge", "via the bean").unwrap();
+    bean.register(Box::new(gauge.clone()))
+        .expect("first registration succeeds");
+    assert!(
+        r2e_prometheus::registry()
+            .gather()
+            .iter()
+            .any(|f| f.name() == "bean_gauge"),
+        "the bean registers on the global registry"
+    );
+    assert!(
+        bean.register(Box::new(gauge)).is_err(),
+        "a duplicate registration is reported, not swallowed"
+    );
+}
+
+#[r2e_core::test]
+async fn the_metrics_endpoint_serves_the_text_exposition() {
+    let app = AppBuilder::new()
+        .plugin(Prometheus::new("/metrics"))
+        .build_state()
+        .await;
+    let gauge =
+        r2e_prometheus::prometheus::IntGauge::new("endpoint_gauge", "scraped").unwrap();
+    gauge.set(7);
+    r2e_prometheus::registry()
+        .register(Box::new(gauge))
+        .unwrap();
+    let res = app
+        .build()
+        .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+        .await
+        .unwrap();
+    assert_eq!(res.status(), StatusCode::OK);
+    assert_eq!(
+        res.headers().get("content-type").unwrap(),
+        "text/plain; version=0.0.4; charset=utf-8"
+    );
+    let body = r2e_core::http::body::to_bytes(res.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let body = String::from_utf8(body.to_vec()).unwrap();
+    assert!(
+        body.contains("endpoint_gauge 7"),
+        "the body is the registry's exposition: {body}"
+    );
+}

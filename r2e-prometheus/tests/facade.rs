@@ -13,7 +13,7 @@ use metrics_util::debugging::{DebugValue, DebuggingRecorder, Snapshotter};
 use r2e_core::http::routing::get;
 use r2e_core::http::{Body, Request, Routes, StatusCode};
 use r2e_core::AppBuilder;
-use r2e_prometheus::MetricsFacade;
+use r2e_prometheus::{MetricsFacade, MetricsFacadeConfig};
 use tower::ServiceExt;
 
 /// `(metric name, sorted "k=v" labels)` → value, for the whole snapshot.
@@ -163,10 +163,61 @@ async fn facade_plugin_records_http_metrics_into_the_apps_recorder() {
         "excluded paths must not be recorded: {snap:?}"
     );
 
+    // The recorder published the `# HELP` descriptions at build time.
+    let described: HashMap<String, String> = snapshotter
+        .snapshot()
+        .into_vec()
+        .into_iter()
+        .filter_map(|(composite, _unit, desc, _value)| {
+            desc.map(|d| (composite.key().name().to_string(), d.to_string()))
+        })
+        .collect();
+    assert_eq!(
+        described.get("http_requests_total").map(String::as_str),
+        Some("Total number of HTTP requests"),
+        "{described:?}"
+    );
+    assert_eq!(
+        described.get("http_requests_in_flight").map(String::as_str),
+        Some("Number of HTTP requests currently being processed"),
+        "{described:?}"
+    );
+
     // And the whole point of this backend: R2E's own `prometheus` registry was
     // never installed — one metrics stack in the process, the app's.
     assert!(
         !r2e_prometheus::is_initialized(),
         "the facade backend must not install this crate's prometheus registry"
+    );
+}
+
+#[test]
+fn builder_setters_land_in_their_tier() {
+    let preset = || MetricsFacadeConfig {
+        namespace: Some("preset_ns".into()),
+        ..Default::default()
+    };
+    let cfg = MetricsFacade::builder()
+        .preset(preset())
+        .namespace("app")
+        .exclude_paths(&["/a"])
+        .exclude_path("/b")
+        .build()
+        .into_layered();
+    assert_eq!(cfg.preset().namespace.as_deref(), Some("preset_ns"));
+    assert_eq!(cfg.explicit().namespace.as_deref(), Some("app"));
+    assert_eq!(
+        cfg.explicit().exclude_paths.as_deref(),
+        Some(&["/a".to_string(), "/b".to_string()][..])
+    );
+
+    let cfg = MetricsFacade::preset(preset()).into_layered();
+    assert_eq!(cfg.preset().namespace.as_deref(), Some("preset_ns"));
+    assert!(cfg.explicit().namespace.is_none());
+
+    let cfg = MetricsFacade::builder().exclude_paths(&[]).build().into_layered();
+    assert!(
+        cfg.explicit().exclude_paths.is_none(),
+        "an empty exclusion list is \"not set\""
     );
 }
