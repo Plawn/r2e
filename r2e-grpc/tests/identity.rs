@@ -1,6 +1,7 @@
 use r2e_core::StandardClaims;
 use r2e_grpc::identity::{
-    extract_bearer_token, extract_jwt_claims_from_metadata, JwtClaimsValidatorLike,
+    extract_bearer_token, extract_jwt_claims_from_metadata, GrpcIdentityExtractor,
+    JwtClaimsValidatorLike,
 };
 use tonic::metadata::MetadataMap;
 
@@ -143,4 +144,27 @@ async fn arc_validator_works() {
     let result = extract_jwt_claims_from_metadata(&metadata, &*validator).await;
     assert!(result.is_ok());
     assert_eq!(result.unwrap(), claims);
+}
+
+#[r2e_core::test]
+async fn the_identity_extractor_validates_the_bearer_token() {
+    let claims = StandardClaims {
+        sub: "user-extractor".into(),
+        ..Default::default()
+    };
+    let metadata = metadata_with_bearer("good-token");
+    let ok = GrpcIdentityExtractor::extract_claims(&metadata, &MockValidator::ok(claims.clone()))
+        .await
+        .expect("a valid token authenticates");
+    assert_eq!(ok, claims);
+
+    let status = GrpcIdentityExtractor::extract_claims(&metadata, &MockValidator::err("expired"))
+        .await
+        .expect_err("a rejected token never yields claims");
+    assert_eq!(status.code(), tonic::Code::Unauthenticated);
+
+    let status = GrpcIdentityExtractor::extract_claims(&MetadataMap::new(), &MockValidator::ok(claims))
+        .await
+        .expect_err("no bearer, no claims");
+    assert_eq!(status.code(), tonic::Code::Unauthenticated);
 }

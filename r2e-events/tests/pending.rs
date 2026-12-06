@@ -292,3 +292,29 @@ fn reply_topic_differs_per_instance() {
 fn instance_id_is_fresh_per_call() {
     assert_ne!(instance_id(), instance_id());
 }
+
+#[r2e_core::test]
+async fn guard_carries_the_registered_id_and_the_map_is_not_empty() {
+    let pending = Arc::new(PendingRequests::new());
+    assert!(pending.is_empty());
+    let (id, guard, rx) = pending.register();
+    assert_eq!(guard.id(), id);
+    assert!(!pending.is_empty());
+
+    // Bounded so a no-op `complete` fails fast instead of hanging.
+    pending.complete_reply(
+        &ReplyHeaders {
+            request_id: id,
+            reply_to: None,
+            reply_error: None,
+        },
+        b"ok".to_vec(),
+    );
+    let got = r2e_core::rt::timeout(Duration::from_secs(5), rx)
+        .await
+        .expect("completed in time")
+        .unwrap();
+    assert_eq!(got.unwrap(), b"ok".to_vec());
+    drop(guard);
+    assert!(pending.is_empty());
+}

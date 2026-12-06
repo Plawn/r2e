@@ -74,3 +74,26 @@ async fn test_in_memory_store_prefix_removal() {
     assert_eq!(store.get("users:2").await, None);
     assert_eq!(store.get("posts:1").await, Some(Bytes::from("c")));
 }
+
+#[test]
+fn evict_expired_drops_expired_entries_without_a_read() {
+    // A zero TTL makes every entry expired as soon as it is inserted.
+    let cache = TtlCache::new(Duration::ZERO);
+    cache.insert("a", 1);
+    cache.insert("b", 2);
+    assert_eq!(cache.entry_count(), 2);
+
+    cache.evict_expired();
+    assert_eq!(cache.entry_count(), 0);
+}
+
+#[test]
+fn evict_expired_keeps_live_entries() {
+    let cache = TtlCache::new(Duration::from_secs(3600));
+    cache.insert("a", 1);
+    cache.insert("b", 2);
+
+    cache.evict_expired();
+    assert_eq!(cache.entry_count(), 2);
+    assert_eq!(cache.get(&"a"), Some(1));
+}

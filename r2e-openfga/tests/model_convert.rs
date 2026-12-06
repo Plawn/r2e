@@ -418,3 +418,103 @@ type document
         diff_summary(&compiled_a, &live_b)
     );
 }
+
+#[test]
+fn equality_normalizes_both_sides_of_a_difference() {
+    use r2e_openfga::proto::userset::Userset as Oneof;
+    use r2e_openfga::proto::{Difference, ObjectRelation, Userset, Usersets};
+
+    fn computed(relation: &str) -> Userset {
+        Userset {
+            userset: Some(Oneof::ComputedUserset(ObjectRelation {
+                object: String::new(),
+                relation: relation.to_owned(),
+            })),
+        }
+    }
+    fn union(children: Vec<Userset>) -> Userset {
+        Userset {
+            userset: Some(Oneof::Union(Usersets { child: children })),
+        }
+    }
+    fn difference(base: Userset, subtract: Userset) -> Userset {
+        Userset {
+            userset: Some(Oneof::Difference(Box::new(Difference {
+                base: Some(Box::new(base)),
+                subtract: Some(Box::new(subtract)),
+            }))),
+        }
+    }
+
+    let mut compiled = compile_model(&model_json(RICH_DSL)).expect("compiles");
+    let mut live = r2e_openfga::proto::AuthorizationModel {
+        id: String::new(),
+        schema_version: compiled.schema_version.clone(),
+        type_definitions: compiled.type_definitions.clone(),
+        conditions: compiled.conditions.clone(),
+    };
+
+    // Same difference on both sides, with union children listed in a
+    // different order in the base AND in the subtracted set.
+    let set = |model_types: &mut Vec<r2e_openfga::proto::TypeDefinition>, us: Userset| {
+        model_types
+            .iter_mut()
+            .find(|t| t.r#type == "document")
+            .unwrap()
+            .relations
+            .insert("can_read".to_owned(), us);
+    };
+    set(
+        &mut compiled.type_definitions,
+        difference(
+            union(vec![computed("viewer"), computed("editor")]),
+            union(vec![computed("blocked"), computed("owner")]),
+        ),
+    );
+    set(
+        &mut live.type_definitions,
+        difference(
+            union(vec![computed("editor"), computed("viewer")]),
+            union(vec![computed("owner"), computed("blocked")]),
+        ),
+    );
+
+    assert!(
+        models_equal(&compiled, &live),
+        "difference operands must be canonicalized: {}",
+        diff_summary(&compiled, &live)
+    );
+}
+
+#[test]
+fn inequality_condition_expression_change_is_named() {
+    let compiled = compile_model(&model_json(RICH_DSL)).expect("compiles");
+    let mut live = r2e_openfga::proto::AuthorizationModel {
+        id: String::new(),
+        schema_version: compiled.schema_version.clone(),
+        type_definitions: compiled.type_definitions.clone(),
+        conditions: compiled.conditions.clone(),
+    };
+    live.conditions.get_mut("cond").unwrap().expression = "x == 'changed'".to_owned();
+
+    assert!(!models_equal(&compiled, &live));
+    let summary = diff_summary(&compiled, &live);
+    assert_eq!(summary, "conditions differing: [cond]");
+}
+
+#[test]
+fn inequality_condition_only_in_store_is_named() {
+    let compiled = compile_model(&model_json(RICH_DSL)).expect("compiles");
+    let mut live = r2e_openfga::proto::AuthorizationModel {
+        id: String::new(),
+        schema_version: compiled.schema_version.clone(),
+        type_definitions: compiled.type_definitions.clone(),
+        conditions: compiled.conditions.clone(),
+    };
+    let mut extra = live.conditions["cond"].clone();
+    extra.name = "extra".to_owned();
+    live.conditions.insert("extra".to_owned(), extra);
+
+    assert!(!models_equal(&compiled, &live));
+    assert_eq!(diff_summary(&compiled, &live), "conditions differing: [extra]");
+}
