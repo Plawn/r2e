@@ -140,3 +140,47 @@ fn rejection_and_http_error_agree_on_the_status() {
         assert_eq!(rejection.status, http.status(), "{debug}");
     }
 }
+
+#[test]
+fn tenant_names_the_tenant_only_when_there_is_one() {
+    assert_eq!(TenantError::Unknown(tenant()).tenant(), Some(&tenant()));
+    assert_eq!(TenantError::Timeout(tenant()).tenant(), Some(&tenant()));
+    assert_eq!(unavailable().tenant(), Some(&tenant()));
+    assert_eq!(TenantError::Unresolved.tenant(), None);
+    assert_eq!(TenantError::Cycle("A -> A".into()).tenant(), None);
+    assert_eq!(TenantError::NoSource("Pool").tenant(), None);
+}
+
+#[test]
+fn only_wiring_failures_are_bugs() {
+    assert!(TenantError::Cycle("A -> A".into()).is_bug());
+    assert!(TenantError::NoSource("Pool").is_bug());
+    for err in [
+        TenantError::Unresolved,
+        TenantError::Unknown(tenant()),
+        unavailable(),
+        TenantError::Timeout(tenant()),
+    ] {
+        assert!(!err.is_bug(), "{err:?} is a request or outage, not a bug");
+    }
+}
+
+#[test]
+fn the_std_error_source_is_the_unavailable_cause() {
+    use std::error::Error as _;
+
+    let err = unavailable();
+    let source = err.source().expect("Unavailable exposes its cause");
+    assert_eq!(source.to_string(), "pool exhausted");
+    assert!(TenantError::Unknown(tenant()).source().is_none());
+}
+
+#[test]
+fn into_http_response_carries_the_default_status() {
+    use r2e_core::http::IntoHttpResponse as _;
+
+    let response = TenantError::Unknown(tenant()).into_http_response();
+    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    let response = TenantError::Unresolved.into_http_response();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+}

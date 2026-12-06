@@ -137,3 +137,131 @@ fn try_build_rejects_invalid_password_grant_scopes() {
     );
     assert!(err.to_string().contains("password grant scope"));
 }
+
+// ── Builder settings reach the validated configuration ─────────────────────
+
+#[test]
+fn try_build_rejects_zero_authorization_code_ttl() {
+    let err = build_error(
+        OidcServer::new()
+            .with_user_store(InMemoryUserStore::new())
+            .authorization_code_ttl(0),
+    );
+    assert!(err.to_string().contains("authorization code TTL"), "{err}");
+}
+
+#[test]
+fn try_build_rejects_zero_credential_verifications() {
+    let err = build_error(
+        OidcServer::new()
+            .with_user_store(InMemoryUserStore::new())
+            .max_credential_verifications(0),
+    );
+    assert!(
+        err.to_string().contains("max credential verifications"),
+        "{err}"
+    );
+}
+
+#[test]
+fn try_build_rejects_a_malformed_signing_key() {
+    let err = build_error(
+        OidcServer::new()
+            .with_user_store(InMemoryUserStore::new())
+            .with_signing_key_pem("not a pem"),
+    );
+    assert!(
+        err.to_string().contains("invalid RSA PKCS#8 private key"),
+        "{err}"
+    );
+}
+
+#[test]
+fn try_build_rejects_an_issuer_with_a_query_or_fragment() {
+    for issuer in ["https://idp.example/?tenant=a", "https://idp.example/#frag"] {
+        let err = build_error(
+            OidcServer::new()
+                .with_user_store(InMemoryUserStore::new())
+                .issuer(issuer),
+        );
+        assert!(err.to_string().contains("query or fragment"), "{issuer}: {err}");
+    }
+}
+
+#[test]
+fn base_path_slash_rules() {
+    OidcServer::new()
+        .with_user_store(InMemoryUserStore::new())
+        .base_path("/")
+        .try_build()
+        .expect("a bare `/` base path is the root");
+
+    let err = build_error(
+        OidcServer::new()
+            .with_user_store(InMemoryUserStore::new())
+            .base_path("/auth/"),
+    );
+    assert!(err.to_string().contains("must not end with '/'"), "{err}");
+
+    for path in ["/auth?x=1", "/auth#frag"] {
+        let err = build_error(
+            OidcServer::new()
+                .with_user_store(InMemoryUserStore::new())
+                .base_path(path),
+        );
+        assert!(err.to_string().contains("query or fragment"), "{path}: {err}");
+    }
+}
+
+#[test]
+fn redirect_uris_with_a_fragment_or_another_scheme_are_rejected() {
+    for uri in ["https://app.example/callback#frag", "ftp://app.example/callback"] {
+        let err = ClientRegistry::new()
+            .try_add_public_client("cli", [uri])
+            .err()
+            .unwrap_or_else(|| panic!("{uri} must be rejected"));
+        assert!(err.to_string().contains("must not contain a fragment"), "{uri}: {err}");
+    }
+}
+
+// ── In-memory user store ───────────────────────────────────────────────────
+
+#[r2e_core::test]
+async fn re_adding_a_user_with_a_new_subject_retires_the_old_one() {
+    use r2e_oidc::UserStore;
+    let users = InMemoryUserStore::new()
+        .add_user(
+            "alice",
+            "password123",
+            OidcUser {
+                sub: "user-1".into(),
+                ..Default::default()
+            },
+        )
+        .add_user(
+            "alice",
+            "password123",
+            OidcUser {
+                sub: "user-2".into(),
+                ..Default::default()
+            },
+        );
+    assert!(users.find_by_sub("user-1").await.unwrap().is_none());
+    assert_eq!(users.find_by_sub("user-2").await.unwrap().unwrap().sub, "user-2");
+}
+
+#[r2e_core::test]
+async fn verify_password_needs_both_the_user_and_the_password() {
+    use r2e_oidc::UserStore;
+    let users = InMemoryUserStore::new().add_user(
+        "alice",
+        "password123",
+        OidcUser {
+            sub: "user-1".into(),
+            ..Default::default()
+        },
+    );
+    assert!(users.verify_password("alice", "password123").await.unwrap());
+    assert!(!users.verify_password("alice", "wrong-password").await.unwrap());
+    assert!(!users.verify_password("bob", "password123").await.unwrap());
+}

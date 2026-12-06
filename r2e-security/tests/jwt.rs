@@ -637,3 +637,22 @@ fn variant_only_kinds() {
         SecurityErrorKind::MalformedToken
     );
 }
+
+/// The untyped claim set reads its subject from `sub`: an empty one is
+/// refused like on the typed paths.
+#[r2e_core::test]
+async fn untyped_claims_with_an_empty_sub_are_refused() {
+    let validator = test_claims_validator();
+    let token = make_token("", &["admin"], None, 3600);
+    assert!(validator
+        .validate_as::<serde_json::Value>(&token)
+        .await
+        .is_err());
+
+    let token = make_token("alice", &["admin"], None, 3600);
+    let claims = validator
+        .validate_as::<serde_json::Value>(&token)
+        .await
+        .unwrap();
+    assert_eq!(claims.subject(), Some("alice"));
+}
