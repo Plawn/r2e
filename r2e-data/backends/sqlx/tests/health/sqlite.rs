@@ -90,3 +90,58 @@ async fn a_named_datasource_names_its_check_after_its_tag() {
 
     cleanup_sqlite_file(&url);
 }
+
+/// Close the pool behind a booted app so its health check reports DOWN.
+async fn booted_with_a_closed_pool(health: DataSourceHealth<Sqlite>, label: &str) -> Routes {
+    use r2e_core::BeanAccess;
+    let url = sqlite_file_url(label);
+    let app = AppBuilder::new()
+        .override_config(config(&url))
+        .load_config::<()>()
+        .plugin(SqlxDataSource::<Sqlite>::new())
+        .plugin(health)
+        .plugin(Health::builder().build())
+        .build_state()
+        .await;
+    app.state()
+        .get::<r2e_data_sqlx::DbPool<Sqlite>>()
+        .current()
+        .close()
+        .await;
+    cleanup_sqlite_file(&url);
+    app.build()
+}
+
+#[r2e_core::test]
+async fn a_down_pool_fails_readiness_under_its_custom_name() {
+    let router =
+        booted_with_a_closed_pool(DataSourceHealth::<Sqlite>::new().named("primary"), "down").await;
+
+    let (_, body) = get(router.clone(), "/health").await;
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["checks"][0]["name"], "primary", "body: {body}");
+    assert_eq!(json["checks"][0]["status"], "DOWN", "body: {body}");
+
+    let (status, body) = get(router, "/health/ready").await;
+    assert_eq!(
+        status,
+        StatusCode::SERVICE_UNAVAILABLE,
+        "a readiness check that is down fails readiness: {body}"
+    );
+}
+
+#[r2e_core::test]
+async fn a_liveness_only_check_stays_out_of_readiness_when_down() {
+    let router = booted_with_a_closed_pool(
+        DataSourceHealth::<Sqlite>::new().liveness_only(),
+        "down-liveness",
+    )
+    .await;
+
+    let (_, body) = get(router.clone(), "/health").await;
+    let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(json["checks"][0]["status"], "DOWN", "body: {body}");
+
+    let (status, body) = get(router, "/health/ready").await;
+    assert_eq!(status, StatusCode::OK, "body: {body}");
+}

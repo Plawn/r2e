@@ -126,3 +126,49 @@ fn wildcard_subject_is_stable_across_calls() {
     }
     assert!(DocumentTy::WILDCARD.is_none(), "fallback path under test");
 }
+
+fn hash_of<T: std::hash::Hash>(value: &T) -> u64 {
+    use std::hash::{BuildHasher, BuildHasherDefault};
+    BuildHasherDefault::<std::collections::hash_map::DefaultHasher>::default().hash_one(value)
+}
+
+#[test]
+fn objects_compare_and_hash_by_rendered_string() {
+    let a = FgaObject::<DocumentTy>::new("readme");
+    let same = FgaObject::<DocumentTy>::new("readme");
+    let other = FgaObject::<DocumentTy>::new("license");
+
+    assert!(a == same);
+    assert!(!(a != same));
+    assert!(a != other);
+    assert!(!(a == other));
+    assert_eq!(hash_of(&a), hash_of(&same));
+    assert_ne!(hash_of(&a), hash_of(&other));
+
+    let set: std::collections::HashSet<_> = [a.clone(), same, other].into_iter().collect();
+    assert_eq!(set.len(), 2);
+    assert!(set.contains(&a));
+}
+
+#[test]
+fn usersets_compare_and_hash_by_rendered_string() {
+    let a = VIEWER.of(FgaObject::new("readme"));
+    let same = VIEWER.of(FgaObject::new("readme"));
+    let other = VIEWER.of(FgaObject::new("license"));
+
+    assert!(a == same);
+    assert!(!(a != same));
+    assert!(a != other);
+    assert!(!(a == other));
+    assert_eq!(hash_of(&a), hash_of(&same));
+    assert_ne!(hash_of(&a), hash_of(&other));
+}
+
+#[test]
+fn wildcards_of_one_type_are_equal() {
+    let wc = FgaWildcard::<DocumentTy>::new();
+    #[allow(clippy::clone_on_copy)]
+    let cloned = wc.clone();
+    assert!(wc == cloned);
+    assert_eq!(cloned.subject_str(), "document:*");
+}

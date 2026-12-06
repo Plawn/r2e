@@ -835,6 +835,30 @@ fn registry_schema_defs_are_promoted() {
 }
 
 #[test]
+fn defs_references_inside_arrays_are_rewritten() {
+    // `anyOf` / `oneOf` / `allOf` and tuple `prefixItems` hold their `$ref`s
+    // in arrays: the rewrite must reach into them too.
+    let config = OpenApiConfig::new("Test", "1.0.0").with_raw_schema(
+        "Shape",
+        json!({
+            "anyOf": [
+                { "$ref": "#/$defs/Circle" },
+                { "$ref": "#/$defs/Square" }
+            ],
+            "$defs": {
+                "Circle": { "type": "object" },
+                "Square": { "type": "object" }
+            }
+        }),
+    );
+    let spec = build_spec(&config, &[]);
+
+    let any_of = &spec["components"]["schemas"]["Shape"]["anyOf"];
+    assert_eq!(any_of[0]["$ref"], "#/components/schemas/Circle");
+    assert_eq!(any_of[1]["$ref"], "#/components/schemas/Square");
+}
+
+#[test]
 fn route_schema_takes_precedence_over_registry() {
     let config = OpenApiConfig::new("Test", "1.0.0").with_raw_schema(
         "User",
