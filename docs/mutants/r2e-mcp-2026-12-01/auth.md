@@ -171,3 +171,11 @@ Fix: the two flight-table tests that need tok-a to stay in flight
 `a_full_flight_table_keeps_the_live_flights`) now use `delayed_endpoint`,
 which answers after 50 ms. The hard-bound mutant (opaque.rs:194) still
 yields `[1, 1]`, so it is still killed.
+
+**Fourth occurrence (2026-12-06, run 47670790278).** On PR #200,
+`re_inserting_a_cached_token_evicts_nothing_else` logged a single tok-d
+request: the "second tok-d never reached the endpoint" signature, from the
+same cause. The holding endpoint answered tok-d at once, so the first tok-d
+completed and cached tok-d inside the first pass of `join!`, and the second
+one hit the cache. Fix: `holding_endpoint` now takes a delay too, and this
+test uses the same 50 ms as the flight-table tests.
