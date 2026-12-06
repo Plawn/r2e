@@ -12,6 +12,7 @@ use tower::Service;
 // --- Test doubles -------------------------------------------------------
 
 /// A one-shot body carrying a fixed payload.
+#[derive(Default)]
 struct StubBody(Option<Bytes>);
 
 impl http_body::Body for StubBody {
@@ -24,6 +25,14 @@ impl http_body::Body for StubBody {
     ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         let this = self.get_mut();
         Poll::Ready(this.0.take().map(|b| Ok(http_body::Frame::data(b))))
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.0.is_none()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.0.as_ref().map_or(0, |b| b.len() as u64))
     }
 }
 
@@ -124,6 +133,8 @@ fn classify_leaves_everything_else_to_http() {
     assert_eq!(classify("text/plain"), GrpcContentType::Other);
     // Not gRPC: an unrelated subtype that merely starts with the same bytes.
     assert_eq!(classify("application/grpcfoo"), GrpcContentType::Other);
+    // A dash suffix other than `-web` is not grpc-web either.
+    assert_eq!(classify("application/grpc-foo"), GrpcContentType::Other);
 }
 
 // --- routing ------------------------------------------------------------
@@ -228,4 +239,83 @@ async fn grpc_web_preflight_goes_to_the_web_arm_only_when_installed() {
         .await
         .unwrap();
     assert_eq!(&collect(resp.into_body()).await[..], b"http");
+}
+
+// --- body hints ---------------------------------------------------------
+
+/// Assert the size/end-of-stream hints of a one-frame body of `len` bytes,
+/// before and after its only frame is polled.
+async fn assert_one_frame_hints<B>(mut body: B, len: u64)
+where
+    B: http_body::Body<Data = Bytes> + Unpin,
+{
+    assert_eq!(body.size_hint().exact(), Some(len));
+    assert!(!body.is_end_stream(), "a frame is still pending");
+    let frame = std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx)).await;
+    assert!(frame.is_some());
+    assert!(body.is_end_stream(), "the only frame was yielded");
+    assert_eq!(body.size_hint().exact(), Some(0));
+}
+
+#[r2e_core::test]
+async fn every_arm_body_forwards_its_size_and_end_of_stream_hints() {
+    let mut mux = mux();
+    let resp = mux.call(request(Some("application/grpc"))).await.unwrap();
+    assert_one_frame_hints(resp.into_body(), 4).await;
+    let resp = mux.call(request(Some("application/json"))).await.unwrap();
+    assert_one_frame_hints(resp.into_body(), 4).await;
+    // The default grpc-web arm's fixed 415 body.
+    let resp = mux.call(request(Some("application/grpc-web"))).await.unwrap();
+    assert_one_frame_hints(resp.into_body(), GRPC_WEB_UNSUPPORTED.len() as u64).await;
+    // An installed grpc-web arm.
+    let mut mux = mux.with_grpc_web(MarkerService("web"));
+    let resp = mux.call(request(Some("application/grpc-web"))).await.unwrap();
+    assert_one_frame_hints(resp.into_body(), 3).await;
+}
+
+// --- default grpc-web CORS policy ---------------------------------------
+
+#[cfg(feature = "web")]
+#[r2e_core::test]
+async fn the_default_grpc_web_cors_policy() {
+    use r2e_grpc::multiplex::web::default_cors;
+    use tower::Layer;
+
+    let mut svc = default_cors().layer(MarkerService("web"));
+
+    let mut req = preflight();
+    req.headers_mut().insert(
+        http::header::ORIGIN,
+        HeaderValue::from_static("http://app.example"),
+    );
+    req.headers_mut().insert(
+        http::header::ACCESS_CONTROL_REQUEST_METHOD,
+        HeaderValue::from_static("POST"),
+    );
+    let resp = svc.call(req).await.unwrap();
+    let h = resp.headers();
+    assert_eq!(h["access-control-allow-origin"], "*");
+    assert_eq!(h["access-control-max-age"], "86400", "24h preflight cache");
+    let methods = h["access-control-allow-methods"].to_str().unwrap();
+    assert!(methods.contains("POST") && methods.contains("OPTIONS"), "{methods}");
+    assert_eq!(
+        h["access-control-allow-headers"],
+        "Content-Type, X-Grpc-Web, x-user-agent",
+        "the request's headers are mirrored"
+    );
+
+    let mut req = request(Some("application/grpc-web"));
+    *req.method_mut() = Method::POST;
+    req.headers_mut().insert(
+        http::header::ORIGIN,
+        HeaderValue::from_static("http://app.example"),
+    );
+    let resp = svc.call(req).await.unwrap();
+    let exposed = resp.headers()["access-control-expose-headers"]
+        .to_str()
+        .unwrap()
+        .to_owned();
+    for name in ["grpc-status", "grpc-message", "grpc-status-details-bin"] {
+        assert!(exposed.contains(name), "{name} exposed: {exposed}");
+    }
 }

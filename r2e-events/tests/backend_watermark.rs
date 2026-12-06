@@ -160,3 +160,70 @@ fn works_with_unsigned_types() {
     assert_eq!(t.on_ack(1u32, 6u64), None);
     assert_eq!(t.on_ack(1u32, 5u64), Some(6));
 }
+
+#[test]
+fn an_offset_acked_after_its_nack_never_commits() {
+    // A late duplicate Ack of a nacked offset: the nack already took it out
+    // of flight, so the ack is untracked and the pin holds.
+    let mut t = tracker();
+    t.on_receive(P, 5);
+    t.on_receive(P, 6);
+    assert_eq!(t.on_ack(P, 5), Some(5));
+    t.on_nack(P, 6);
+    assert_eq!(t.on_ack(P, 6), None);
+}
+
+#[test]
+fn a_nack_pins_even_an_offset_never_received() {
+    let mut t = tracker();
+    t.on_nack(P, 6);
+    // Below the pin: tracked and committable.
+    t.on_receive(P, 5);
+    assert_eq!(t.on_ack(P, 5), Some(5));
+    // Above it: never tracked, never committed.
+    t.on_receive(P, 8);
+    assert_eq!(t.on_ack(P, 8), None);
+}
+
+#[test]
+fn the_lowest_nack_wins_whatever_the_order() {
+    for nacks in [[8, 6], [6, 8]] {
+        let mut t = tracker();
+        for o in 5..=9 {
+            t.on_receive(P, o);
+        }
+        for n in nacks {
+            t.on_nack(P, n);
+        }
+        // 7 sits between the two nacks: above the lowest one, it never commits.
+        assert_eq!(t.on_ack(P, 7), None, "nacks {nacks:?}");
+        assert_eq!(t.on_ack(P, 5), Some(5), "nacks {nacks:?}");
+    }
+}
+
+#[test]
+fn a_nack_drops_acks_above_it_and_keeps_those_below() {
+    let mut t = tracker();
+    for o in 5..=8 {
+        t.on_receive(P, o);
+    }
+    assert_eq!(t.on_ack(P, 6), None); // 5 in flight
+    assert_eq!(t.on_ack(P, 8), None);
+    t.on_nack(P, 7);
+    // 6 survives the nack, 8 does not.
+    assert_eq!(t.on_ack(P, 5), Some(6));
+}
+
+#[test]
+fn clear_resets_every_partition() {
+    let mut t = tracker();
+    for p in [0, 1] {
+        t.on_receive(p, 10);
+        assert_eq!(t.on_ack(p, 10), Some(10));
+    }
+    t.clear();
+    for p in [0, 1] {
+        t.on_receive(p, 10);
+        assert_eq!(t.on_ack(p, 10), Some(10), "partition {p} re-tracked");
+    }
+}

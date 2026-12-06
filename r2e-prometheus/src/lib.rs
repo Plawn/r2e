@@ -467,3 +467,19 @@ impl PrometheusBuilder {
         }
     }
 }
+
+impl Prometheus {
+    /// The layered config and custom collectors the plugin was built with.
+    ///
+    /// Exposed (hidden) so builder settings can be tested without booting the
+    /// plugin, whose `build` writes the one-shot global metrics singleton.
+    #[doc(hidden)]
+    pub fn into_parts(
+        self,
+    ) -> (
+        Layered<PrometheusConfig>,
+        Vec<Box<dyn prometheus::core::Collector>>,
+    ) {
+        (self.cfg, self.collectors)
+    }
+}

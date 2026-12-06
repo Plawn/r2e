@@ -535,3 +535,16 @@ mod fga_denied {
         assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 }
+
+#[test]
+fn test_fga_check_builder_from_typed_path_descriptor() {
+    // The `path::<name>` descriptor `#[routes]` generates.
+    struct DocIdMarker;
+    let guard = FgaCheck::relation("viewer")
+        .on("document")
+        .from_path(r2e_core::PathParam::<DocIdMarker>::new("doc_id"));
+    assert!(matches!(
+        guard.resolver,
+        ObjectResolver::PathParam("doc_id")
+    ));
+}

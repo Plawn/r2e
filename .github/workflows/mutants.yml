@@ -244,6 +244,10 @@ jobs:
             # Ordered suites (#[r2e::test(order)]) wait for earlier cases of
             # the same process; nextest runs each test in its own process.
             r2e-test) tool=() ;;
+            # The registry/served-routes seam and the config check at
+            # registration need a generated tonic service: example-grpc's
+            # tests (proto build + `app.grpc()`) are where they are exercised.
+            r2e-grpc) tests=(--test-package r2e-grpc,example-grpc) ;;
             # nextest puts every test in its own process group: on a timeout
             # cargo-mutants kills nextest but the looping test keeps running
             # and allocating, and a few timeouts later the runner runs out of

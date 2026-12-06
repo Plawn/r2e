@@ -90,3 +90,24 @@ fn registers_on_a_registry_and_honours_namespace() {
         "{out}"
     );
 }
+
+#[test]
+fn describes_every_series_it_collects() {
+    let set = WorkerSet::new();
+    set.configure(1);
+    let c = WorkerCollector::new(set);
+    let mut names: Vec<String> = c.desc().iter().map(|d| d.fq_name.clone()).collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            "r2e_worker_cpu",
+            "r2e_worker_crossings_total",
+            "r2e_worker_mailbox_depth",
+            "r2e_worker_mailbox_sends_total",
+            "r2e_worker_mailbox_wait_seconds_total",
+            "r2e_worker_state",
+            "r2e_workers",
+        ]
+    );
+}

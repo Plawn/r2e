@@ -75,3 +75,37 @@ async fn test_registry_clear_cache() {
         .await
         .unwrap());
 }
+
+#[r2e_core::test]
+async fn test_registry_invalidate_user_drops_only_that_user() {
+    let mock = MockBackend::new();
+    mock.add_tuple("user:alice", "viewer", "document:1");
+    mock.add_tuple("user:bob", "viewer", "document:1");
+    let registry = OpenFgaRegistry::with_cache(mock.clone(), 60);
+
+    assert!(registry.check("user:alice", "viewer", "document:1").await.unwrap());
+    assert!(registry.check("user:bob", "viewer", "document:1").await.unwrap());
+
+    mock.remove_tuple("user:alice", "viewer", "document:1");
+    mock.remove_tuple("user:bob", "viewer", "document:1");
+    registry.invalidate_user("user:alice");
+
+    // Alice's decision is re-read from the backend; Bob's stays cached.
+    assert!(!registry.check("user:alice", "viewer", "document:1").await.unwrap());
+    assert!(registry.check("user:bob", "viewer", "document:1").await.unwrap());
+}
+
+#[r2e_core::test]
+async fn test_registry_clear_cache_rereads_the_backend() {
+    let mock = MockBackend::new();
+    mock.add_tuple("user:alice", "viewer", "document:1");
+    let registry = OpenFgaRegistry::with_cache(mock.clone(), 60);
+
+    assert!(registry.check("user:alice", "viewer", "document:1").await.unwrap());
+    mock.remove_tuple("user:alice", "viewer", "document:1");
+    // Still served from the cache.
+    assert!(registry.check("user:alice", "viewer", "document:1").await.unwrap());
+
+    registry.clear_cache();
+    assert!(!registry.check("user:alice", "viewer", "document:1").await.unwrap());
+}
