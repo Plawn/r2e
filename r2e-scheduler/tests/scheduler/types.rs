@@ -78,6 +78,64 @@ fn scheduled_result_err_no_panic() {
     Err::<(), _>("fail".to_string()).log_if_err("test_task");
 }
 
+/// Records `(level, task, error)` of every event.
+#[derive(Clone, Default)]
+struct ErrorLines(std::sync::Arc<std::sync::Mutex<Vec<(tracing::Level, String, String)>>>);
+
+#[derive(Default)]
+struct TaskError {
+    task: String,
+    error: String,
+}
+
+impl tracing::field::Visit for TaskError {
+    fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+        match field.name() {
+            "task" => self.task = format!("{value:?}"),
+            "error" => self.error = format!("{value:?}"),
+            _ => {}
+        }
+    }
+}
+
+impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for ErrorLines {
+    fn on_event(
+        &self,
+        event: &tracing::Event<'_>,
+        _ctx: tracing_subscriber::layer::Context<'_, S>,
+    ) {
+        let mut fields = TaskError::default();
+        event.record(&mut fields);
+        self.0
+            .lock()
+            .unwrap()
+            .push((*event.metadata().level(), fields.task, fields.error));
+    }
+}
+
+#[test]
+fn scheduled_result_err_logs_the_task_and_error() {
+    use tracing_subscriber::layer::SubscriberExt;
+
+    let lines = ErrorLines::default();
+    let _guard = tracing::subscriber::set_default(
+        tracing_subscriber::Registry::default().with(lines.clone()),
+    );
+    Ok::<(), String>(()).log_if_err("quiet_task");
+    Err::<(), _>("disk full".to_string()).log_if_err("nightly_backup");
+
+    let seen = lines.0.lock().unwrap().clone();
+    assert_eq!(
+        seen,
+        [(
+            tracing::Level::ERROR,
+            "nightly_backup".to_owned(),
+            "disk full".to_owned()
+        )],
+        "only the failure is logged, at ERROR, with its task and error"
+    );
+}
+
 // -- extract_tasks --
 
 #[test]
