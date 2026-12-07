@@ -527,7 +527,10 @@ Accepts any expression evaluating to a Tower `Layer` (e.g. the `tower-http`
 layers re-exported under `r2e::http::layers`). Can be combined with `#[middleware]` on the same route. The closure
 form `#[layer(|this: &Self| expr)]` (exactly one argument, not async) is
 called with the controller core **once**, at route registration — never per
-request.
+request. A helper method the closure calls to build the layer must return
+`impl RouteLayer + use<>` (edition 2024 would otherwise capture `&self`); the
+automatic `use<..>` rewrite (`codegen/precise_capture.rs`) covers handlers
+only. Pinned by `r2e-edition2024-tests/tests/precise_capture.rs` (#1506).
 
 ### Controller level (#1074)
 

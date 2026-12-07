@@ -15,6 +15,28 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- `#[routes]` no longer risks `unused_imports` on the user's impl block
+  (#1506): every autoref/inherent probe import the generated code emits
+  (extractor rejection `ToRejectionTyped`/`ToRejectionOpaque`, error
+  projection, validation, OpenAPI param/body/response probes) carries
+  `#[allow(unused_imports)]` — each probe imports two traits and resolves
+  through one. `r2e-edition2024-tests/tests/import_hygiene.rs` compiles a
+  `Path`/`Query`/`Json` controller under `#![deny(warnings)]`. The `#[layer]`
+  docs now show the `-> impl RouteLayer + use<>` a layer-building helper needs
+  under edition 2024.
+- Crate paths in generated code are chosen from `[dependencies]` before
+  `[dev-dependencies]` (#1491). A crate with `r2e-core` in `[dependencies]` and
+  the facade `r2e` only in `[dev-dependencies]` expanded to `::r2e::…` in its
+  lib ("cannot find `r2e`"); it now expands to `::r2e_core::…`. Among normal
+  dependencies a directly declared sub-crate now wins over the facade's
+  re-export, so a featureless facade next to a direct `r2e-mcp` /
+  `r2e-security` gets `::r2e_mcp` / `::r2e_security` instead of a
+  feature-gated-out `::r2e::r2e_mcp`. With no normal candidate the historical
+  order (facade first) applies unchanged. Rule and remaining trap: the module
+  docs of `util/crate_path.rs`; canary: `r2e-crate-path-tests`.
+
 ## [0.14.0] - 2026-11-29
 
 ### Breaking

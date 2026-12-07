@@ -53,6 +53,7 @@ members = [
     "r2e-compile-tests",
     "r2e-edition2024-tests",
     "r2e-featureless-tests",
+    "r2e-crate-path-tests",
     "llm-doctests",
 ]
 # Resolver 3 (the edition-2024 default) is MSRV-aware: `cargo update` will not

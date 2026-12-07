@@ -1,7 +1,7 @@
 ---
 topic: quick-start
 features: default
-tokens: ~2000
+tokens: ~2100
 requires: runtime-facade
 ---
 
@@ -28,6 +28,13 @@ r2e = { version = "0.3", features = ["full"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 ```
+
+Depend on the facade `r2e` in `[dependencies]`. If you depend on sub-crates
+instead (`r2e-core`, `r2e-security`, …), the macros name the crates found in
+`[dependencies]` before any in `[dev-dependencies]`, and a direct sub-crate
+before the facade's re-export. Still unsupported: a featureless facade in
+`[dependencies]` plus `r2e-mcp`/`r2e-security` only in `[dev-dependencies]`
+(the macros write `::r2e::r2e_mcp`): enable the facade feature instead.
 
 No `tokio` entry: `r2e::main` / `r2e::app_main!` build the runtime through
 `r2e::rt`, and everything an app needs from the runtime (`spawn`, `sleep`,

@@ -1,7 +1,7 @@
 ---
 topic: core-concepts
 features: core
-tokens: ~2200
+tokens: ~2300
 requires: quick-start
 ---
 
@@ -196,6 +196,9 @@ untouched, so rustc prints its own suggestion) when the handler already has an
 explicit `use<...>`, when the `impl Trait` bounds name a lifetime or a reference
 (`impl Iterator<Item = &str>`, `+ '_`), or when the signature has an
 argument-position `impl Trait`. Writing the clause by hand always wins.
+A helper method building the layer of a `#[layer(|this: &Self| ..)]` closure is
+not a handler: give it `-> impl RouteLayer + use<>` yourself (see
+llm/interceptors.md).
 
 ### Return Type Aliases
 
