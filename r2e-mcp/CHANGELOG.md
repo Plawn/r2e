@@ -29,6 +29,12 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   crate root and the MCP prelude; the plugin's `Provided` tuple gains the
   element (consumers never name it).
 
+### Changed
+
+- The `mcp.auth.allowed-algorithms` default (RS256, ES256, PS256) now comes
+  from `r2e_security::DEFAULT_ALLOWED_ALGORITHMS` instead of a list of its own
+  (#1538). Same algorithms, no behaviour change.
+
 ### Fixed
 
 - `mcp.auth.roles-claim` (`ScopePolicy::roles_claim`) accepts a dotted path

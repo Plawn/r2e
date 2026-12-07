@@ -39,10 +39,12 @@ Method attribute that restricts access to users having at least one of the speci
 
 ```rust
 use r2e::r2e_security::{JwtClaimsValidator, SecurityConfig};
-use jsonwebtoken::DecodingKey;
+use jsonwebtoken::{Algorithm, DecodingKey};
 
 let secret = b"my-secret-change-in-production";
-let config = SecurityConfig::new("unused", "my-issuer", "my-audience");
+// HMAC is not in the default allow-list: opt in explicitly.
+let config = SecurityConfig::new("unused", "my-issuer", "my-audience")
+    .with_allowed_algorithm(Algorithm::HS256);
 let validator = JwtClaimsValidator::new_with_static_key(
     DecodingKey::from_secret(secret),
     config,
@@ -67,6 +69,12 @@ let validator = JwtClaimsValidator::new(Arc::new(jwks), config);
 ```
 
 The `JwksCache` downloads and caches public keys, with automatic refresh.
+
+Accepted signature algorithms default to **RS256, ES256 and PS256**
+(`r2e_security::DEFAULT_ALLOWED_ALGORITHMS`); each is checked against a JWKS key
+of the matching family only (RSA for RS256/PS256, EC P-256 for ES256). Narrow or
+widen the list with `with_allowed_algorithms(...)`. HMAC (`HS*`) is never in the
+default: a static secret needs `with_allowed_algorithm(Algorithm::HS256)`.
 
 ### 2. Providing the Validator as a Bean
 

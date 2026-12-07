@@ -15,6 +15,23 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Added
+
+- `DEFAULT_ALLOWED_ALGORITHMS` (`[RS256, ES256, PS256]`), the default
+  allow-list of `SecurityConfig::new`, exported from the crate root and shared
+  with `r2e-mcp`'s `mcp.auth.allowed-algorithms` default (#1538).
+
+### Changed
+
+- `SecurityConfig::new` now accepts RS256, ES256 and PS256 by default instead
+  of RS256 only (#1538), so ES256-signing IdPs (e.g. Keycloak realms moved to
+  EC keys) work without configuration. The default only widens: every token
+  accepted before is still accepted, HMAC (`HS*`) stays refused, and each
+  algorithm is still checked only against a JWKS key of its own family (RSA
+  for RS256/PS256, EC for ES256). An application that must keep refusing
+  ES256/PS256 pins the old list with
+  `.with_allowed_algorithm(Algorithm::RS256)`.
+
 ## [0.13.1] - 2026-11-29
 
 ### Changed

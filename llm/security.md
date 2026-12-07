@@ -51,7 +51,8 @@ Requires feature: `security`
 use jsonwebtoken::DecodingKey;
 use r2e::r2e_security::{JwtClaimsValidator, SecurityConfig};
 
-// Production: JWKS endpoint
+// Production: JWKS endpoint. Accepted algorithms default to RS256, ES256,
+// PS256 (`r2e_security::DEFAULT_ALLOWED_ALGORITHMS`); HS* must be opted into.
 let config = SecurityConfig::new("https://idp/.well-known/jwks.json", "issuer", "audience");
 
 // Static key (dev/demo)

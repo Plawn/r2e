@@ -15,7 +15,7 @@ use std::sync::{Arc, OnceLock};
 
 use r2e_core::http::Routes;
 use r2e_core::plugin::PluginBuildError;
-use r2e_security::{Algorithm, SecurityConfig};
+use r2e_security::{Algorithm, SecurityConfig, DEFAULT_ALLOWED_ALGORITHMS};
 
 use super::authorizer::{AuthPolicy, McpAuthorizer};
 use super::basic::BasicCredentials;
@@ -437,9 +437,8 @@ pub(crate) async fn build_auth(inputs: AuthInputs<'_>) -> Result<AuthArtifacts, 
                 })
             })
             .collect::<Result<_, _>>()?,
-        // Asymmetric-only default: an HS* algorithm against a JWKS makes no
-        // sense and inviting it invites key-confusion bugs.
-        None => vec![Algorithm::RS256, Algorithm::ES256, Algorithm::PS256],
+        // Asymmetric-only default, shared with `SecurityConfig::new`.
+        None => DEFAULT_ALLOWED_ALGORITHMS.to_vec(),
     };
     sec = sec.with_allowed_algorithms(algorithms);
     if allow_insecure {

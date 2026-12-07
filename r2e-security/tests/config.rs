@@ -20,7 +20,14 @@ fn config_new_required_fields() {
     assert_eq!(config.jwks_cache_ttl_secs, 3600); // default
     assert_eq!(config.jwks_max_stale_secs, 3600); // default
     assert_eq!(config.jwks_min_refresh_interval_secs, 10); // default
-    assert_eq!(config.allowed_algorithms, vec![Algorithm::RS256]); // default
+    assert_eq!(
+        config.allowed_algorithms,
+        vec![Algorithm::RS256, Algorithm::ES256, Algorithm::PS256]
+    ); // default
+    assert_eq!(
+        config.allowed_algorithms,
+        r2e_security::DEFAULT_ALLOWED_ALGORITHMS.to_vec()
+    );
 }
 
 #[test]

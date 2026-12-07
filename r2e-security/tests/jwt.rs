@@ -598,6 +598,150 @@ async fn mixed_family_allowed_algorithms_still_validate() {
     assert_eq!(claims.sub, "user-1");
 }
 
+// ── Default allow-list (RS256 + ES256 + PS256) against a JWKS ──
+
+/// A P-256 key pair generated for these tests only (`openssl genpkey
+/// -algorithm EC -pkeyopt ec_paramgen_curve:P-256`): PKCS#8 private key and
+/// the public point's base64url `x`/`y` as published in the JWKS.
+const EC_P256_PRIVATE_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgpUHvALUKLh1yni6N
+NxWOmvtvuVCob5mcdkheE77c/oWhRANCAASHf4iVwMdCwyTPdyCalMQIc0tL6Jzv
+4qGYwan9xuUK0r8pWP7/ApPRV1npWsidnAyrrjLfchw5pJAQ807H0BE9
+-----END PRIVATE KEY-----
+";
+const EC_P256_X: &str = "h3-IlcDHQsMkz3cgmpTECHNLS-ic7-KhmMGp_cblCtI";
+const EC_P256_Y: &str = "vylY_v8Ck9FXWelayJ2cDKuuMt9yHDmkkBDzTsfQET0";
+const EC_KID: &str = "ec-p256";
+
+/// A 2048-bit RSA key (test only), used to sign an RS256 token that claims
+/// the EC key's `kid`.
+const RSA_PRIVATE_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIIEvgIBADANBgkqhkiG9w0BAQEFAASCBKgwggSkAgEAAoIBAQC5m/rVG4Hy7SBn
+d3Xu7Zhiw2KeM3EwnbDz6HgWzhFlsYZFwlIe7MPmpyB5f+0eUrGoLXpMlWxxVott
+Wti+4LyCeOFXOA2/wgvUECD7z+KAt/VGw41oXuI/AdG1feTxufOLyRn0VcBFDzMh
+V0MKvqzsiYl86Hc5/NpWxhZdsxPdPcB0UTUm8iQ5jpG7SLwquHr+KXmcJVmLsGQs
+pM60Py3EaQEMUKTdQmge1rxlyAcK6GFbygZSp+1+lvGM3Lk79Vn434ddbt+84iwm
+zFfLBRWAP2a+iNwUcAbYd5Z3Q4TBEWSUwukUrtIQcwFrLMshjIYlFKtrekTt3j8m
+rMcgeMxFAgMBAAECggEAHUGCxfhyATJzOxvPUPvOWzLk5n7BRqJ0c92eoCmXAGp8
++Z3ph8pWDpMlQUFyxKbQLewNLOkYkLzNeU0qgNu3mvEmw7KoKCOT7bclG8vmrddR
+J/hG376k9r14qpzPa3Kd+tiV6LdjeP8uVgEFJjpr01TSgQe7Uz6Rw7+xYs+JQAPo
+/j4PgbfrhcILbl+afkZfoE0b3AjcedGNkNsNlaJ4npxwRcC8Et/srLGE2R2/sG7j
+W8ZTDeN3KGWUuJvyY5rt2/Rvqdgrz47mq2YfFJKzZmKiIhe6AUbqVOLWo+vI45Ot
+hUjKg19qJlc8QzjGQVyLZl4wOlbMZWLCEIQCg0jS+QKBgQDi0OsHF+EEpJVB7m2Z
+WUKG9ktJlxL3JdwbmTQ6OzjXLl4hy9SVVVkt2pMjP/j/K44Yz0tmZ7+ix9C0Uk1u
+HIRnBbAG2nuzl8qOJegRgN6E4DM6pltF3O5nuTulfpFCXcAbJSULnKWuWH1hiRfn
+51VPGr9Yck4ky5oQSojl40CrxwKBgQDRfcDwQe8kGasehdqrH41/r7loJd2V7Yko
+vtfDGIWDnQE8FMsewcCx8wXzlkFnxmhQteOEZ3MlMnf/tvMkE8LLB1nW5TDKHP7h
+AdBWeuC6ul2LSiR26rVTsKCE5v3GfirY5qmd7F112lKkVST1nMeHEHCei8Ijf+oW
+sMT89o6PkwKBgQDgUFl/5F/HpbVvRQvjMuGWdBI1L1G0Vx79tGBwjo1CUjsKFXmi
+TowpyxblL6ljQoH/i1M4bbaamB6Rlyu4kD9pW7igrobUMHREbLy8QsTOiKRhhpCR
+4VNuBUU2AJxMFEefEPc4Kq24ZQ9q3Jhl4uT9nKhMIo+h2DH/lpcZM8yLlQKBgA1f
+0emEzBep69rPAN7b7NSyC0wy3qqrt436YRv7fMqiQ2nqie00wXCa605Z0WMmr5I3
+iobxc9B0IGUa8PrkqBL+LSYjC7Jbl4oV648Z2S8SptY1rY5J/bmSFS1m8dyyQVoH
+n9yNMopLnesP5IQptjNRQV9d3M8XY4J/VpQvyXoxAoGBAMWEwyK12emRNDTH4JHr
+ITT/SwLFy8KNeX2sCHuyS1QbNiv40mKTJ4rRrXlaEJKNAZWR2dLr2rYrxzluqwO+
+GSZ9LP4C4F3l70pMSkC32gnAm7J5DtJpc9GOPNJlRKumssyB+AECbBXKA5Ayn4s+
+6oN5gYZ97rI7SGHA2MrpBkTh
+-----END PRIVATE KEY-----
+";
+
+/// Serve a JWKS holding only the EC key, on every connection, until the
+/// test's runtime ends.
+async fn serve_ec_jwks() -> String {
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    let body = format!(
+        r#"{{"keys":[{{"kid":"{EC_KID}","kty":"EC","crv":"P-256","alg":"ES256","use":"sig","x":"{EC_P256_X}","y":"{EC_P256_Y}"}}]}}"#
+    );
+    let response = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        body.len(),
+    );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap();
+    // Detached: lives as long as the test's runtime.
+    drop(r2e_core::rt::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = [0_u8; 1024];
+            let _ = stream.read(&mut request).await;
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    }));
+    format!("http://{address}/jwks.json")
+}
+
+/// A JWKS-backed validator with the DEFAULT allow-list (no
+/// `with_allowed_algorithm*` call).
+async fn default_jwks_validator() -> JwtClaimsValidator {
+    let config = SecurityConfig::new(serve_ec_jwks().await, TEST_ISSUER, TEST_AUDIENCE)
+        .allow_insecure_jwks_url();
+    assert_eq!(
+        config.allowed_algorithms,
+        r2e_security::DEFAULT_ALLOWED_ALGORITHMS.to_vec()
+    );
+    let jwks = std::sync::Arc::new(
+        r2e_security::JwksCache::new(config.clone())
+            .await
+            .expect("JWKS fetch"),
+    );
+    JwtClaimsValidator::new(jwks, config)
+}
+
+fn sign_with_kid(algorithm: Algorithm, kid: &str, key: &EncodingKey) -> String {
+    let mut header = Header::new(algorithm);
+    header.kid = Some(kid.to_string());
+    let claims = serde_json::json!({
+        "sub": "ec-user",
+        "iss": TEST_ISSUER,
+        "aud": TEST_AUDIENCE,
+        "exp": now_secs() + 3600,
+    });
+    encode(&header, &claims, key).unwrap()
+}
+
+#[r2e_core::test]
+async fn default_config_accepts_an_es256_token_from_the_jwks() {
+    let validator = default_jwks_validator().await;
+    let key = EncodingKey::from_ec_pem(EC_P256_PRIVATE_PEM.as_bytes()).unwrap();
+    let token = sign_with_kid(Algorithm::ES256, EC_KID, &key);
+    let claims = validator
+        .validate(&token)
+        .await
+        .expect("an ES256 token must pass the default allow-list");
+    assert_eq!(claims.sub, "ec-user");
+}
+
+/// Algorithm confusion: an HS256 token "signed" with the public key material
+/// as HMAC secret must not pass — HS* is not in the default allow-list.
+#[r2e_core::test]
+async fn default_config_refuses_an_hs256_token() {
+    let validator = default_jwks_validator().await;
+    let secret = format!("{EC_P256_X}{EC_P256_Y}");
+    let token = sign_with_kid(
+        Algorithm::HS256,
+        EC_KID,
+        &EncodingKey::from_secret(secret.as_bytes()),
+    );
+    let err = validator.validate(&token).await.unwrap_err();
+    assert_eq!(err.kind(), SecurityErrorKind::AlgorithmRefused, "{err}");
+}
+
+/// RS256 is allowed, but the `kid` names an EC key: the key family must
+/// match the token's algorithm.
+#[r2e_core::test]
+async fn default_config_refuses_an_rs256_token_naming_an_ec_kid() {
+    let validator = default_jwks_validator().await;
+    let key = EncodingKey::from_rsa_pem(RSA_PRIVATE_PEM.as_bytes()).unwrap();
+    let token = sign_with_kid(Algorithm::RS256, EC_KID, &key);
+    let err = validator.validate(&token).await.unwrap_err();
+    assert_eq!(err.kind(), SecurityErrorKind::SigningKeyUnusable, "{err}");
+}
+
 // ── SecurityError::kind: the finer category, without parsing messages ──
 
 #[r2e_core::test]

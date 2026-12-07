@@ -80,6 +80,10 @@ let jwks = Arc::new(JwksCache::new(config.clone()).await?);
 let validator = JwtClaimsValidator::new(jwks, config);
 ```
 
+Accepted signature algorithms default to RS256, ES256 and PS256
+(`DEFAULT_ALLOWED_ALGORITHMS`), each matched against a JWKS key of its own
+family; change the list with `with_allowed_algorithms()`.
+
 JWKS requests are HTTPS-only by default, including redirects. Cached keys have
 a one-hour TTL and may be used for one additional hour during an upstream
 outage; configure that bounded grace period with `with_max_stale()`.
