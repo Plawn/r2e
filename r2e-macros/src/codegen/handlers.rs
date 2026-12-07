@@ -184,8 +184,9 @@ impl<'a> RequestParams<'a> {
         )
     }
 
-    /// A `#[ws]` endpoint: everything but the socket and the identity; the
-    /// upgrade is the trailing extractor, so nothing reads the body.
+    /// A `#[ws]` endpoint: everything but the socket and the identity; an
+    /// upgrade request has no body to read, so every param goes through
+    /// `FromRequestParts`.
     pub(super) fn ws(wm: &'a WsMethod) -> Self {
         Self::new(
             &wm.member.fn_item.sig,
@@ -1586,10 +1587,18 @@ fn generate_sse_handler(def: &RoutesImplDef, sm: &SseMethod) -> TokenStream {
 /// Generate the entry function of a `#[ws("/path")]` method plus its
 /// post-upgrade session body.
 ///
-/// The entry function runs the pipeline (pre-auth guards, request data,
-/// identity, guards, the non-socket params), extracts the `WebSocketUpgrade`
-/// and hands the receiver + params to the upgrade callback, which runs the
-/// session body on the tracked lane (`WsSessions::run_session`).
+/// The entry function judges the handshake FIRST (`WebSocketUpgrade`
+/// extraction: method, `Connection`, `Upgrade`, `Sec-WebSocket-Key`,
+/// `Sec-WebSocket-Version`), then runs the pipeline (pre-auth guards, request
+/// data, identity, guards, the non-socket params) and hands the receiver +
+/// params to the upgrade callback, which runs the session body on the tracked
+/// lane (`WsSessions::run_session`).
+///
+/// Handshake first (#1526): a request that is not an upgrade can never open a
+/// socket, so nothing with a side effect may run for it — not an identity
+/// extractor consuming a single-use ticket, not a guard, not a pre-auth guard
+/// counting toward a rate limit. Bare axum behaves the same way with
+/// `WebSocketUpgrade` as its first extractor.
 fn generate_ws_handler(def: &RoutesImplDef, wm: &WsMethod) -> TokenStream {
     let krate = r2e_core_path();
     let controller_name = &def.controller_name;
@@ -1624,8 +1633,8 @@ fn generate_ws_handler(def: &RoutesImplDef, wm: &WsMethod) -> TokenStream {
     let all_params = extract_sig_params(&wm.member.fn_item.sig);
     let ws_param_index = wm.ws_param.as_ref().map(|p| p.index);
     // Request-extracted params: everything but the socket and the identity.
-    // None of them may consume the body: the upgrade is the trailing
-    // extractor, so every handler param goes through `FromRequestParts`.
+    // None of them may consume the body: an upgrade request has none, so
+    // every handler param goes through `FromRequestParts`.
     let request = RequestParams::ws(wm);
     let extracted = &request.params;
     // Forwarded into the session body: every param but the socket.
@@ -1712,9 +1721,32 @@ fn generate_ws_handler(def: &RoutesImplDef, wm: &WsMethod) -> TokenStream {
     let guards = pipeline.guards();
     let params = pipeline.params(extracted, request.last_consumes_body);
     let validation = pipeline.validation(extracted);
-    let upgrade_ident = format_ident!("__ws_upgrade");
-    let upgrade_ty: syn::Type = syn::parse_quote! { #krate::http::ws::WebSocketUpgrade };
-    let upgrade = pipeline.extract_parts(&upgrade_ident, &upgrade_ty);
+    // The handshake is judged before everything else (#1526); only a missing
+    // upgrade state on the connection (426 — not the client's fault, and the
+    // in-process `TestApp` case) is deferred until after the pipeline.
+    let upgrade = {
+        let project = pipeline.project(quote! { __rej });
+        quote! {
+            let __ws_handshake = match #krate::web::ws::__judge_handshake(
+                <#krate::http::ws::WebSocketUpgrade as #krate::http::extract::FromRequestParts<__R2eS>>
+                    ::from_request_parts(&mut __parts, &__state).await,
+            ) {
+                Ok(__v) => __v,
+                #[allow(unreachable_code)]
+                Err(__rej) => #project
+            };
+        }
+    };
+    let upgrade_ready = {
+        let project = pipeline.project(quote! { __rej });
+        quote! {
+            let __ws_upgrade = match __ws_handshake {
+                Ok(__v) => __v,
+                #[allow(unreachable_code)]
+                Err(__rej) => #project
+            };
+        }
+    };
     // `protocols = [..]`: negotiate the subprotocol on the upgrade. The first
     // entry of the route's list that the client also offered is echoed back in
     // `Sec-WebSocket-Protocol` and readable from the socket; anything else the
@@ -1809,6 +1841,9 @@ fn generate_ws_handler(def: &RoutesImplDef, wm: &WsMethod) -> TokenStream {
             __ws_sessions: #krate::builder::WsSessions,
         ) -> #krate::http::response::Response #where_clause {
             #open
+            // Handshake first (#1526): a non-upgrade request is refused
+            // before anything with a side effect runs for it.
+            #upgrade
             #pre_auth
             #bind
             #identity
@@ -1816,7 +1851,7 @@ fn generate_ws_handler(def: &RoutesImplDef, wm: &WsMethod) -> TokenStream {
             #guards
             #params
             #validation
-            #upgrade
+            #upgrade_ready
             #negotiate
             #limits
             let _ = __body;

@@ -17,6 +17,12 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Fixed
 
+- Generated `#[ws]` routes judge the WebSocket handshake before pre-auth
+  guards, identity and guards (#1526), through the new hidden codegen helper
+  `web::ws::__judge_handshake`. A missing upgrade state (`426`) is deferred
+  until after the pipeline. See the `r2e-macros` changelog for the wire
+  change.
+
 - `WsStream::close_with` bounds the close reason (#1528). A control frame
   carries at most 125 bytes, 2 of them the code; a longer reason made the
   close frame unsendable (the peer saw a protocol error instead of the close

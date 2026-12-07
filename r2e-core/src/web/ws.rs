@@ -98,6 +98,36 @@ pub fn __limit_upgrade(
     upgrade.max_message_size(message).max_frame_size(frame)
 }
 
+/// Judge the outcome of the `WebSocketUpgrade` extraction, which a generated
+/// `#[ws]` handler runs FIRST, before pre-auth guards, identity, guards and
+/// params (#1526). Called by the generated handler; not a public API.
+///
+/// - `Err(rejection)`: the client's handshake is wrong (method, `Connection`,
+///   `Upgrade`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version`) — refuse now,
+///   before anything with a side effect (a single-use ticket consumed by an
+///   identity extractor, a rate-limit token) runs for a request that can never
+///   open a socket.
+/// - `Ok(Err(rejection))`: the handshake is well-formed but the connection
+///   carries no upgrade state (`426`, an in-process request with no hyper
+///   connection behind it). That is not the client's fault, so it is
+///   **deferred**: the handler runs the pipeline and only then refuses, which
+///   keeps guard and identity refusals observable in-process (`TestApp`).
+/// - `Ok(Ok(upgrade))`: go.
+#[doc(hidden)]
+#[allow(clippy::type_complexity)]
+pub fn __judge_handshake(
+    extracted: Result<crate::http::ws::WebSocketUpgrade, crate::http::ws::WebSocketUpgradeRejection>,
+) -> Result<Result<crate::http::ws::WebSocketUpgrade, crate::Rejection>, crate::Rejection> {
+    use crate::http::ws::WebSocketUpgradeRejection;
+    match extracted {
+        Ok(upgrade) => Ok(Ok(upgrade)),
+        Err(rejection @ WebSocketUpgradeRejection::ConnectionNotUpgradable(_)) => {
+            Ok(Err(crate::Rejection::from(rejection)))
+        }
+        Err(rejection) => Err(crate::Rejection::from(rejection)),
+    }
+}
+
 // ── WsError ──────────────────────────────────────────────────────────────
 
 /// Errors from WebSocket operations.
