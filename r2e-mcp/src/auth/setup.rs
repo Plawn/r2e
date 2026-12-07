@@ -17,6 +17,7 @@ use r2e_core::http::Routes;
 use r2e_core::plugin::PluginBuildError;
 use r2e_security::{Algorithm, SecurityConfig};
 
+use super::authorizer::{AuthPolicy, McpAuthorizer};
 use super::basic::BasicCredentials;
 use super::clients::{resolve_public_clients, ClientPolicy};
 use super::config::{AudienceMode, DiscoveryMode, McpAuthConfig, TokenValidationMode};
@@ -58,6 +59,8 @@ pub(crate) struct AuthInputs<'a> {
 pub(crate) struct AuthArtifacts {
     /// The tower layer to wrap the MCP service with.
     pub layer: McpAuthLayer,
+    /// The request check the layer runs, provided as a bean for app routes.
+    pub authorizer: McpAuthorizer,
     /// The validator to expose as the provided bean.
     pub validator: McpTokenValidator,
     /// The slot the layer reads the validator through; the plugin fills it
@@ -262,7 +265,7 @@ fn build_basic_only(inputs: &AuthInputs<'_>, basic: BasicCredentials) -> AuthArt
         resource_metadata_url: None,
         basic_realm: Some(basic.realm().clone()),
     };
-    let layer = McpAuthLayer::new(AuthState {
+    let authorizer = McpAuthorizer::new(AuthPolicy {
         validator: slot.clone(),
         oauth: false,
         challenges: challenges.clone(),
@@ -270,11 +273,15 @@ fn build_basic_only(inputs: &AuthInputs<'_>, basic: BasicCredentials) -> AuthArt
         required_scopes: required_scopes.clone(),
         client_policy: ClientPolicy::default(),
         allowed_origins: allowed_origins(inputs),
+    });
+    let layer = McpAuthLayer::new(AuthState {
+        authorizer: authorizer.clone(),
         bindings: inputs.bindings.clone(),
     });
     AuthArtifacts {
         challenges,
         layer,
+        authorizer,
         validator: McpTokenValidator::disabled(),
         slot,
         extra_routes: Routes::new(),
@@ -568,7 +575,7 @@ pub(crate) async fn build_auth(inputs: AuthInputs<'_>) -> Result<AuthArtifacts, 
         resource_metadata_url: Some(resource_metadata_url.as_str().into()),
         basic_realm: basic.as_ref().map(|b| b.realm().clone()),
     };
-    let layer = McpAuthLayer::new(AuthState {
+    let authorizer = McpAuthorizer::new(AuthPolicy {
         validator: slot.clone(),
         oauth: true,
         challenges: challenges.clone(),
@@ -576,6 +583,9 @@ pub(crate) async fn build_auth(inputs: AuthInputs<'_>) -> Result<AuthArtifacts, 
         required_scopes: required_scopes.clone(),
         client_policy: client_policy.clone(),
         allowed_origins: allowed_origins(&inputs),
+    });
+    let layer = McpAuthLayer::new(AuthState {
+        authorizer: authorizer.clone(),
         bindings: inputs.bindings.clone(),
     });
 
@@ -684,6 +694,7 @@ pub(crate) async fn build_auth(inputs: AuthInputs<'_>) -> Result<AuthArtifacts, 
 
     Ok(AuthArtifacts {
         layer,
+        authorizer,
         validator,
         slot,
         extra_routes,

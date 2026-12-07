@@ -19,6 +19,7 @@ mod layer;
 mod observability;
 mod pagination;
 mod registry;
+mod rest;
 mod scopes;
 mod sessions;
 mod shim;

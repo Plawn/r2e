@@ -69,8 +69,8 @@ use r2e_core::type_list::AllSatisfied;
 use r2e_core::EndpointDeps;
 
 pub use auth::{
-    McpAuthConfig, McpBasicAuthConfig, McpPrincipal, McpPublicClientConfig, McpTokenValidator,
-    ToolRequirements, ViaMcpAuth,
+    McpAuthConfig, McpAuthorizer, McpBasicAuthConfig, McpPrincipal, McpPublicClientConfig,
+    McpTokenValidator, ToolRequirements, ViaMcpAuth,
 };
 pub use config::{McpConfig, McpSessionConfig};
 pub use dynamic::{
@@ -323,7 +323,9 @@ pub mod __macro_support {
 
 pub mod prelude {
     //! Re-exports of the most commonly used MCP types.
-    pub use crate::auth::{McpAuthConfig, McpBasicAuthConfig, McpPrincipal, McpTokenValidator};
+    pub use crate::auth::{
+        McpAuthConfig, McpAuthorizer, McpBasicAuthConfig, McpPrincipal, McpTokenValidator,
+    };
     pub use crate::dynamic::{DynamicPrompt, DynamicResource, DynamicTool};
     pub use crate::elicitation::{ElicitError, Elicited, McpClient};
     pub use crate::error::McpError;

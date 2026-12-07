@@ -19,22 +19,15 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use r2e_core::http::layers::origin_allowed;
 use r2e_core::http::response::IntoResponse;
-use r2e_core::http::{
-    Extensions, HeaderMap, Method, Request, Response, StatusCode, AUTHORIZATION,
-};
+use r2e_core::http::{Extensions, Method, Request, Response};
 use tower::{Layer, Service};
 
-use super::basic::{basic_credentials, BasicCredentials};
-use super::clients::ClientPolicy;
-use super::error::{
-    auth_error_response, AuthFailure, Challenges, McpAuthError, MISSING_CREDENTIALS,
-};
-use super::validator::{McpPrincipal, McpTokenValidator};
+use super::authorizer::McpAuthorizer;
+use super::validator::McpPrincipal;
 use crate::request_log::{AuthClient, AuthOutcome};
 use crate::session::{session_not_found, SessionBindings, SessionLink};
 
@@ -44,26 +37,10 @@ const SESSION_ID: &str = crate::session::SESSION_ID_HEADER;
 /// Everything the auth service needs per request, prebuilt once at plugin
 /// build time.
 pub(crate) struct AuthState {
-    /// Filled by the plugin's `after_build` from the bean context, so a
-    /// test-pinned validator (`override_bean`) is RESOLVED, not captured.
-    pub validator: Arc<OnceLock<McpTokenValidator>>,
-    /// Whether bearer tokens are accepted at all (`mcp.auth.issuer` set).
-    /// Off ⇒ `Authorization: Bearer …` is an unsupported scheme and the
-    /// validator slot is never read.
-    pub oauth: bool,
-    /// `mcp.auth.basic` credentials, when configured.
-    pub basic: Option<BasicCredentials>,
-    /// The `WWW-Authenticate` challenge(s) every 401 carries.
-    pub challenges: Challenges,
-    /// Server-wide `mcp.auth.required-scopes` — enforced at HTTP level.
-    pub required_scopes: Arc<[String]>,
-    /// `enforce-azp` + per-client `allowed-scopes` — applied to every
-    /// validated bearer token, before `required_scopes`.
-    pub client_policy: ClientPolicy,
-    /// `mcp.allowed-origins` — when set, a present `Origin` header must
-    /// match (DNS-rebinding guard); requests without `Origin` (non-browser
-    /// clients) pass.
-    pub allowed_origins: Option<Arc<[String]>>,
+    /// The request check — the SAME value the plugin provides as the
+    /// [`McpAuthorizer`] bean, so `/mcp` and an app route protected through
+    /// the bean cannot drift.
+    pub authorizer: McpAuthorizer,
     /// Session id → session, shared by every worker (the layer is built
     /// once, before the router is cloned per worker).
     pub bindings: SessionBindings,
@@ -101,90 +78,6 @@ pub struct McpAuthService<S> {
     state: Arc<AuthState>,
 }
 
-/// Run the pre-call checks; `Ok` carries what to insert into extensions.
-async fn authorize(state: &AuthState, headers: &HeaderMap) -> Result<McpPrincipal, AuthFailure> {
-    // Origin allowlist (browser clients only — no header, no check).
-    if let Some(allowed) = &state.allowed_origins
-        && let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok())
-        && !origin_allowed(allowed, origin)
-    {
-        return Err(AuthFailure::from(McpAuthError::InvalidOrigin).with_detail(origin));
-    }
-
-    let header = match headers.get(AUTHORIZATION) {
-        None => return Err(McpAuthError::MissingToken.into()),
-        Some(value) => value.to_str().map_err(|_| {
-            AuthFailure::new(McpAuthError::MissingToken, "malformed_header")
-                .with_detail("Authorization header is not visible ASCII")
-        })?,
-    };
-
-    // The scheme selects the path: Basic when configured and presented,
-    // otherwise the bearer path (its own scheme check keeps a stray `Basic`
-    // on an OAuth-only endpoint a 401, as before).
-    let principal = match (&state.basic, basic_credentials(header)) {
-        (Some(basic), Some(encoded)) => basic
-            .authenticate(encoded)
-            .map_err(|e| AuthFailure::new(e, "basic_credentials"))?,
-        _ if state.oauth => {
-            let bearer = r2e_security::extractor::extract_bearer_token(header).map_err(|_| {
-                AuthFailure::new(McpAuthError::MissingToken, "malformed_header")
-                    .with_detail("Authorization header is not `Bearer <token>`")
-            })?;
-            let Some(validator) = state.validator.get() else {
-                // after_build has not run — a wiring bug, never a client
-                // error; `log_rejection` reports it (cause + detail).
-                return Err(AuthFailure::new(
-                    McpAuthError::Upstream("authentication not initialised".into()),
-                    "validator_not_initialised",
-                )
-                .with_detail("after_build did not run"));
-            };
-            let principal = validator.validate_detailed(bearer).await?;
-            // From here on the token is genuine: a rejection still names
-            // the client it was issued to.
-            let client = AuthClient::of(&principal);
-            let principal = match state.client_policy.apply(principal) {
-                Ok(principal) => principal,
-                Err(failure) => return Err(failure.with_client(client)),
-            };
-            if let Err(e) = check_required_scopes(&principal, &state.required_scopes) {
-                return Err(AuthFailure::from(e).with_client(client));
-            }
-            return Ok(principal);
-        }
-        _ => {
-            return Err(AuthFailure::new(
-                McpAuthError::InvalidToken("unsupported authorization scheme"),
-                "unsupported_scheme",
-            ))
-        }
-    };
-
-    check_required_scopes(&principal, &state.required_scopes)?;
-
-    Ok(principal)
-}
-
-/// Server-wide `mcp.auth.required-scopes`: every one must be granted to the
-/// principal. Shared by the HTTP layer and the loopback transport so a
-/// session opened in-process meets exactly the policy an HTTP one does.
-pub(crate) fn check_required_scopes(
-    principal: &McpPrincipal,
-    required: &[String],
-) -> Result<(), McpAuthError> {
-    let missing: Vec<String> = required
-        .iter()
-        .filter(|s| !principal.has_scope(s))
-        .cloned()
-        .collect();
-    if missing.is_empty() {
-        Ok(())
-    } else {
-        Err(McpAuthError::InsufficientScope { missing })
-    }
-}
-
 /// Deposit the authenticated principal in the request extensions — what
 /// rmcp copies into each JSON-RPC message's `RequestContext.extensions`, so
 /// tools read it via `ToolCall.parts` / identity params
@@ -198,35 +91,6 @@ pub(crate) fn check_required_scopes(
 pub(crate) fn deposit_principal(extensions: &mut Extensions, principal: McpPrincipal) {
     extensions.insert(Arc::clone(&principal.user));
     extensions.insert(principal);
-}
-
-/// Log a rejection with its cause — never the token or credentials.
-///
-/// One rule for the level: a request with **no** `Authorization` header is
-/// the first leg of every OAuth flow (the client fetches the challenge), so
-/// it is DEBUG; every other rejection — a credential that was presented and
-/// refused, or an IdP outage — is WARN.
-fn log_rejection(failure: &AuthFailure, status: StatusCode) {
-    let reason = failure.error.description();
-    if failure.cause == MISSING_CREDENTIALS {
-        tracing::debug!(
-            cause = failure.cause,
-            status = status.as_u16(),
-            "MCP request without credentials; answering with the OAuth challenge"
-        );
-    } else {
-        // Debug-escaped: `detail` can carry client-controlled text (a
-        // `kid`, an `Origin`), which must not forge log lines. `None`
-        // leaves the field out instead of printing `detail=""`.
-        let detail = failure.detail.as_deref().map(tracing::field::debug);
-        tracing::warn!(
-            cause = failure.cause,
-            status = status.as_u16(),
-            reason,
-            detail,
-            "MCP request rejected"
-        );
-    }
 }
 
 impl<S> Service<Request> for McpAuthService<S>
@@ -260,7 +124,7 @@ where
             // Only the headers cross the await — `Request`'s body is not
             // `Sync`, so borrowing the whole request here would un-`Send`
             // the boxed future.
-            match authorize(&state, req.headers()).await {
+            match state.authorizer.check(req.headers()).await {
                 Ok(principal) => {
                     let link = match req.headers().get(SESSION_ID) {
                         Some(id) => {
@@ -309,8 +173,7 @@ where
                     Ok(response)
                 }
                 Err(failure) => {
-                    let mut response = auth_error_response(&failure.error, &state.challenges);
-                    log_rejection(&failure, response.status());
+                    let mut response = state.authorizer.reject(&failure);
                     response.extensions_mut().insert(AuthOutcome(failure.cause));
                     if let Some(client) = failure.client {
                         response.extensions_mut().insert(client);

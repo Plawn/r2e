@@ -31,10 +31,13 @@
 //! [`McpTokenValidator`] — an overridable bean), [`extract`] (the
 //! `#[inject(identity)]` extractor for [`McpPrincipal`], marker
 //! [`ViaMcpAuth`]), [`opaque`] (introspection /
-//! userinfo backends for opaque tokens), [`layer`] (the tower layer),
+//! userinfo backends for opaque tokens), [`authorizer`] ([`McpAuthorizer`],
+//! the request check as a bean — for app routes next to `/mcp`),
+//! [`layer`] (the tower layer),
 //! [`wellknown`] (PRM), [`shim`] (DCR), [`tools`] (per-tool checks),
 //! [`error`] (challenge building).
 
+pub mod authorizer;
 pub(crate) mod basic;
 pub(crate) mod clients;
 pub mod config;
@@ -49,6 +52,7 @@ pub mod tools;
 pub mod validator;
 pub mod wellknown;
 
+pub use authorizer::McpAuthorizer;
 pub use config::{
     AudienceMode, DiscoveryMode, McpAuthConfig, McpBasicAuthConfig, McpPublicClientConfig,
     TokenValidationMode,

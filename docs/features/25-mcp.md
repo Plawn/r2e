@@ -1678,6 +1678,54 @@ that is the point:
   clone of the core. A service without request-scoped fields contributes no
   layer and pays nothing.
 
+### REST routes next to `/mcp` (`McpAuthorizer`)
+
+An application that serves a REST API next to the MCP endpoint usually wants
+both judged by the same validator and refused with the same response. The
+plugin provides the `/mcp` request check itself as a bean, `McpAuthorizer`;
+the auth layer on `/mcp` calls the same value, so the two cannot drift.
+
+```rust
+use r2e::prelude::*;
+use r2e::http::{HeaderMap, Response};
+
+#[controller(path = "/api")]
+pub struct Api {
+    #[inject] auth: McpAuthorizer,
+}
+
+#[routes]
+impl Api {
+    #[get("/me")]
+    async fn me(&self, headers: HeaderMap) -> Result<String, Response> {
+        let principal = self.auth.authorize(&headers).await?;
+        Ok(principal.user.sub.clone())
+    }
+}
+```
+
+`authorize(&HeaderMap) -> Result<McpPrincipal, Response>` runs, in order:
+
+1. the `mcp.allowed-origins` check (only when the request has an `Origin`);
+2. the credential read: `Authorization: Bearer …`, or `Basic …` under
+   `mcp.auth.basic`;
+3. validation through the `McpTokenValidator` bean (a test-pinned validator
+   included);
+4. the client policy: `enforce-azp` and per-client `allowed-scopes` (the
+   returned principal's `scopes` are the capped ones);
+5. the server-wide `required-scopes`.
+
+On refusal, the `Err` is the response `/mcp` would have answered: the same
+status (401, 403 `insufficient_scope`, 503 when the IdP is unreachable), the
+same `WWW-Authenticate` challenge(s) with `resource_metadata` (none on 503),
+and the same OAuth JSON body. It is logged like an `/mcp` rejection (target
+`r2e_mcp::auth::layer`). `OPTIONS` preflights are the caller's business; the
+`/mcp` layer lets them through without calling the check.
+
+Without `mcp.auth`, or with `mcp.enabled: false`, the bean is disabled and
+`authorize` fails closed: 503, no challenge. Removing the section never turns a
+protected route public. `is_enabled()` tells the two states apart.
+
 ### Configuration reference
 
 | key | default | notes |
@@ -1700,7 +1748,7 @@ that is the point:
 | `required-scopes` | — | server-wide scope floor (403 below it) |
 | `scopes-supported` | `required-scopes` | advertised in the PRM and shim metadata |
 | `scope-claim` | `scope`, then `scp` | set `permissions` for Auth0 RBAC |
-| `roles-claim` | `roles` + `realm_access.roles` | custom claim REPLACES defaults |
+| `roles-claim` | `roles` + `realm_access.roles` | custom claim REPLACES defaults; a name or a dotted path (`realm_access.roles`, `resource_access.<id>.roles`, `app.authz.groups`) — a top-level claim literally named with the dots wins when present |
 | `client-roles-for` | — | merge Keycloak `resource_access.<id>.roles` |
 | `public-client-id`, `shim` | — / auto | shim on iff a client is declared; `shim: false` opts out |
 | `public-clients` | — | several pre-registered clients, chosen by redirect URIs (`client-id`, `redirect-uri-allowlist`, `scopes`, `allowed-scopes`); exclusive with `public-client-id` |
