@@ -70,6 +70,32 @@ impl CaptureController {
     }
 }
 
+/// A layer built by a helper method for `#[layer(|this: &Self| ..)]`: the
+/// rewrite does NOT reach it (it is not a route), so the helper needs its own
+/// `+ use<>` — without it the returned `impl RouteLayer` captures `&self`
+/// and the closure fails with "lifetime may not live long enough". This is
+/// the shape documented under `#[layer]` (#1506).
+#[controller(path = "/limited")]
+struct LimitedController {
+    #[inject]
+    label: Label,
+}
+
+impl LimitedController {
+    fn body_limit(&self) -> impl r2e::http::routing::RouteLayer + use<> {
+        r2e::http::DefaultBodyLimit::max(self.label.0.len() * 1024)
+    }
+}
+
+#[routes]
+#[layer(|this: &Self| this.body_limit())]
+impl LimitedController {
+    #[post("/")]
+    async fn echo(&self, body: String) -> String {
+        body
+    }
+}
+
 #[tokio::test]
 async fn handlers_are_wired() {
     let router = AppBuilder::new()
@@ -78,6 +104,7 @@ async fn handlers_are_wired() {
         .build_state()
         .await
         .register_controller::<CaptureController>()
+        .register_controller::<LimitedController>()
         .build();
     // Building the router is the wiring assertion; the compile of the impl
     // block above is the actual subject of this file.

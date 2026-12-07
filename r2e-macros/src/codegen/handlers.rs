@@ -264,7 +264,9 @@ impl Projection {
         match self {
             Self::Probe(ty) => quote! {
                 {
+                    #[allow(unused_imports)]
                     use #krate::error::projection::ProjectEnvelope as _;
+                    #[allow(unused_imports)]
                     use #krate::error::projection::ProjectFallback as _;
                     (&#krate::error::projection::ProjectionProbe::<#ty>::new()).error_schema()
                 }
@@ -284,7 +286,9 @@ impl Projection {
         match self {
             Self::Probe(ty) => quote! {
                 {
+                    #[allow(unused_imports)]
                     use #krate::error::projection::ProjectEnvelope as _;
+                    #[allow(unused_imports)]
                     use #krate::error::projection::ProjectFallback as _;
                     return (&#krate::error::projection::ProjectionProbe::<#ty>::new())
                         .project(#rejection, #state);
@@ -944,7 +948,9 @@ impl<'a> Pipeline<'a> {
                 Ok(__v) => __v,
                 #[allow(unreachable_code)]
                 Err(__e) => {
+                    #[allow(unused_imports)]
                     use #krate::web::extract::ToRejectionTyped as _;
+                    #[allow(unused_imports)]
                     use #krate::web::extract::ToRejectionOpaque as _;
                     let __rej = (&#krate::web::extract::ToRejection::<
                         <#ty as #krate::http::extract::FromRequestParts<__R2eS>>::Rejection,
@@ -970,7 +976,9 @@ impl<'a> Pipeline<'a> {
                 Ok(__v) => __v,
                 #[allow(unreachable_code)]
                 Err(__e) => {
+                    #[allow(unused_imports)]
                     use #krate::web::extract::ToRejectionTyped as _;
+                    #[allow(unused_imports)]
                     use #krate::web::extract::ToRejectionOpaque as _;
                     let __rej = (&#krate::web::extract::ToRejection::<
                         <#ty as #krate::http::extract::FromRequest<__R2eS, _>>::Rejection,
@@ -1144,7 +1152,9 @@ impl<'a> Pipeline<'a> {
                 let project = self.project(quote! { __rej });
                 quote! {
                     {
+                        #[allow(unused_imports)]
                         use #krate::web::validation::__DoValidate as _;
+                        #[allow(unused_imports)]
                         use #krate::web::validation::__SkipValidate as _;
                         if let Err(__rej) = (&#krate::web::validation::__AutoValidator(#target)).__maybe_validate() {
                             #project

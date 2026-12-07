@@ -25,4 +25,5 @@ path = "src/lib.rs"
 [dev-dependencies]
 r2e = {workspace = true, features = ["full"]}
 futures-core = {workspace = true}
+serde = {workspace = true}
 tokio = {workspace = true, features = ["full"]}

@@ -547,6 +547,7 @@ fn rejection_kinds_expr(
                     {
                         fn __validates(&self) -> bool { true }
                     }
+                    #[allow(unused_imports)]
                     use __NoValidate as _;
                     if (&__ValidateProbe::<#ty>(::core::marker::PhantomData)).__validates() {
                         __kinds.push(#krate::RejectionKind::Validation);
@@ -635,6 +636,7 @@ fn params_expr(
             quote! {
                 {
                     let __probe = #krate::web::params::__ParamMetaProbe::<#ty>(::core::marker::PhantomData);
+                    #[allow(unused_imports)]
                     use #krate::web::params::__NoParamsMeta as _;
                     __p.extend((&__probe).param_infos());
                 }
@@ -877,6 +879,7 @@ fn response_probe_tokens(ty: &syn::Type) -> TokenStream {
                     Some(<T as #krate::di::meta::ResponseBodySchema>::response_contents())
                 }
             }
+            #[allow(unused_imports)]
             use __NoResponseSchema as _;
             (&__ResponseProbe::<#ty>(::core::marker::PhantomData)).__contents()
         }
@@ -941,6 +944,7 @@ impl BodyInfo {
                         impl<T: #krate::web::params::ParamsMetadata> __ParamsProbe<T> {
                             fn __is_params(&self) -> bool { true }
                         }
+                        #[allow(unused_imports)]
                         use __NotParams as _;
                         if (&__ParamsProbe::<#ty>(::core::marker::PhantomData)).__is_params() {
                             None
@@ -979,6 +983,7 @@ impl BodyInfo {
                         })
                     }
                 }
+                #[allow(unused_imports)]
                 use __NoBodySchema as _;
                 (&__BodyProbe::<#ty>(::core::marker::PhantomData)).__body()
             }

@@ -853,6 +853,29 @@ pub fn middleware(_args: TokenStream, input: TokenStream) -> TokenStream {
 /// async fn slow_endpoint(&self) -> Json<&'static str> { ... }
 /// ```
 ///
+/// The closure form `#[layer(|this: &Self| expr)]` builds the layer from the
+/// controller core, once at registration. When `expr` calls a helper method
+/// returning `impl RouteLayer`, give the helper a `+ use<>` clause under
+/// edition 2024: a return-position `impl Trait` captures the `&self`
+/// lifetime there, and the closure then fails with "lifetime may not live
+/// long enough". `#[routes]` adds that clause to route handlers itself, but
+/// not to helpers outside them.
+///
+/// ```ignore
+/// use r2e::http::DefaultBodyLimit;
+/// use r2e::http::routing::RouteLayer;
+///
+/// impl UploadController {
+///     fn body_limit(&self) -> impl RouteLayer + use<> {
+///         DefaultBodyLimit::max(self.max_bytes)
+///     }
+/// }
+///
+/// #[routes]
+/// #[layer(|this: &Self| this.body_limit())]
+/// impl UploadController { /* ... */ }
+/// ```
+///
 /// This attribute is consumed by [`routes`] — it is a no-op on its own.
 #[proc_macro_attribute]
 pub fn layer(_args: TokenStream, input: TokenStream) -> TokenStream {

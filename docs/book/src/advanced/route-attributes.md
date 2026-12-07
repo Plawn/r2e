@@ -168,6 +168,29 @@ impl UploadController {
 }
 ```
 
+When the closure calls a helper method that builds the layer, declare the
+helper's return type as `impl RouteLayer + use<>`. Under edition 2024 a
+return-position `impl Trait` captures the `&self` lifetime, and the closure
+then fails with "lifetime may not live long enough". `#[routes]` adds the
+`use<..>` clause to route handlers itself, but never to helper methods.
+
+```rust
+use r2e::http::routing::RouteLayer;
+
+impl UploadController {
+    fn body_limit(&self) -> impl RouteLayer + use<> {
+        DefaultBodyLimit::max(self.max_bytes)
+    }
+}
+
+#[routes]
+#[layer(|this: &Self| this.body_limit())]
+impl UploadController {
+    #[post("/")]
+    async fn upload(&self, body: Bytes) -> StatusCode { StatusCode::CREATED }
+}
+```
+
 ### Common layers
 
 Here are some frequently used Tower layers:

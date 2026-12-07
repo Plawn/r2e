@@ -1,7 +1,7 @@
 ---
 topic: interceptors
 features: utils
-tokens: ~1900
+tokens: ~2100
 requires: guards
 ---
 
@@ -144,6 +144,37 @@ pub struct ProxyController {
 impl ProxyController {
     #[post("/forward")]
     async fn forward(&self, body: String) -> String { body }
+}
+# fn main() {}
+```
+
+A helper method that builds the layer for the closure form returns
+`impl RouteLayer + use<>` — under edition 2024 a bare `impl RouteLayer`
+captures `&self`'s lifetime and the closure fails with "lifetime may not live
+long enough". `#[routes]` adds `use<..>` to route handlers, never to helpers.
+
+```rust
+use r2e::prelude::*;
+use r2e::http::DefaultBodyLimit;
+use r2e::http::routing::RouteLayer;
+
+#[controller(path = "/upload")]
+pub struct UploadController {
+    #[config("upload.max-bytes")]
+    max_bytes: usize,
+}
+
+impl UploadController {
+    fn body_limit(&self) -> impl RouteLayer + use<> {
+        DefaultBodyLimit::max(self.max_bytes)
+    }
+}
+
+#[routes]
+#[layer(|this: &Self| this.body_limit())]
+impl UploadController {
+    #[post("/")]
+    async fn upload(&self, body: String) -> String { body }
 }
 # fn main() {}
 ```

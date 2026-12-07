@@ -6053,6 +6053,7 @@ version = "0.0.0"
 dependencies = [
  "futures-core",
  "r2e",
+ "serde",
  "tokio",
 ]
 
