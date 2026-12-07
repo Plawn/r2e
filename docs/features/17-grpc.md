@@ -505,7 +505,12 @@ It works in both transport modes and covers streaming and reflection. See
 | `#[request_helper]` | Helper (sync or `async`) on the façade, callable from methods through `self` |
 
 Identity and guard rejections are projected onto `tonic::Status` by kind
-(`r2e_grpc::rejection_to_status`). Not supported: `#[pre_guard]`,
+(`r2e_grpc::rejection_to_status`). A method may also return
+`Result<tonic::Response<T>, E>` with `E` an `HttpError`, a `Rejection`, any
+`r2e_grpc::IntoStatus` type or a `#[derive(ApiError)]` enum: the generated
+tonic method projects the error through the same table, with the message the
+HTTP body would show — so a service's `Result<T, AppError>` is returned as is
+by both the HTTP route and the gRPC method. Not supported: `#[pre_guard]`,
 `#[anonymous]`, `Self` in a method signature. Migrating from the pre-0.10 identity trait:
 `docs/migration/grpc-identity.md`.
 

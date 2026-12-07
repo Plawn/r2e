@@ -7,7 +7,10 @@
 //! `#[inject(request)]` fields and `#[inject(identity)]` parameters are
 //! extracted through `FromRequestPartsVia` from the call's request head
 //! ([`head`]). A guard or extractor [`Rejection`](r2e_core::Rejection) is
-//! projected onto a [`tonic::Status`] by kind ([`rejection_to_status`]).
+//! projected onto a [`tonic::Status`] by kind ([`rejection_to_status`]); a
+//! method returning `Result<tonic::Response<T>, E>` gets its error projected
+//! the same way when `E` is an `HttpError`, a `Rejection`, any [`IntoStatus`]
+//! type or a `#[derive(ApiError)]` enum ([`status`]).
 //!
 //! # Two transport modes
 //!
@@ -53,7 +56,9 @@ pub use multiplex::{
 pub use registry::{DuplicateService, GrpcServiceRegistry, RegisteredServices};
 pub use server::{GrpcMarker, GrpcServer, GrpcTransport};
 pub use service::GrpcService;
-pub use status::{code_from_status, rejection_to_status};
+pub use status::{
+    code_from_status, http_error_to_status, rejection_to_status, response_to_status, IntoStatus,
+};
 
 // Re-export tonic for use by generated code.
 pub use prost;
@@ -273,6 +278,7 @@ pub mod __macro_support {
     pub use crate::head::{fallback_method_path, from_head, into_head, CaptureMethodPath};
     pub use crate::service::GrpcService;
     pub use crate::status::rejection_to_status;
+    pub use crate::status::{StatusProbe, ViaHttpResponse, ViaIntoStatus};
     pub use r2e_core::ContextConstruct;
     pub use r2e_core::{GuardContext, Identity, PathParams};
     pub use tonic;

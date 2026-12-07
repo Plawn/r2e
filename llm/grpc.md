@@ -1,7 +1,7 @@
 ---
 topic: grpc
 features: grpc
-tokens: ~3000
+tokens: ~3500
 requires: core-concepts, modules
 ---
 
@@ -32,6 +32,9 @@ requires: core-concepts, modules
   `tonic::Status` by kind (`r2e_grpc::rejection_to_status`: Unauthenticated →
   `UNAUTHENTICATED`, Forbidden → `PERMISSION_DENIED`, RateLimited →
   `RESOURCE_EXHAUSTED`, request-shape kinds → `INVALID_ARGUMENT`, …).
+- A method may return `Result<Response<T>, E>` with `E` an `HttpError`, a
+  `Rejection` or a `#[derive(ApiError)]` enum: the error is projected onto a
+  `Status` through the same table (`r2e_grpc::IntoStatus`).
 - Identity uses the HTTP extractor contract: a struct-level
   `#[inject(identity)] user: AuthenticatedUser` field (every method
   authenticated) or an `#[inject(identity)]` method **parameter** (or
@@ -210,6 +213,55 @@ request-shape kinds → `INVALID_ARGUMENT`, else by HTTP status); the message is
 the status message and the rejection's headers (`Retry-After`,
 `WWW-Authenticate`) become response metadata. It is a free function (orphan
 rule) — call it yourself only when projecting a `Rejection` by hand.
+
+### Errors from methods
+
+A method may return `Result<Response<T>, E>` for **any** error the HTTP side
+renders — `Status`, `HttpError`, `Rejection`, a `#[derive(ApiError)]` enum —
+and the generated tonic method projects `E` onto a `Status` through the same
+kind table (409 → `ABORTED`, 422 → `INVALID_ARGUMENT`, 5xx → `INTERNAL`, …),
+with the message the HTTP body shows and never an error `source`. So a service
+returning `Result<T, AppError>` is consumed as is by the HTTP route and the
+gRPC method:
+
+```rust
+use r2e::r2e_grpc::tonic::{Request, Response, Status};
+use r2e::r2e_grpc::IntoStatus;
+
+#[derive(Debug, ApiError)]
+pub enum AppError {
+    #[error(status = NOT_FOUND, message = "user {0} not found")]
+    NotFound(String),
+    #[error(transparent)]
+    Http(#[from] HttpError),
+}
+
+#[controller]
+pub struct DomainGreeter {
+    #[inject] user_service: UserService,
+}
+
+#[grpc_routes(proto::greeter::greeter_server::Greeter)]
+impl DomainGreeter {
+    async fn say_hello(&self, request: Request<HelloRequest>) -> Result<Response<HelloReply>, AppError> {
+        let name = request.into_inner().name;
+        if name.is_empty() {
+            return Err(AppError::NotFound(name));             // → NOT_FOUND "user  not found"
+        }
+        Ok(Response::new(HelloReply { message: format!("Hello, {name}!") }))
+    }
+}
+
+// In a method typed `Result<_, Status>`, convert by hand:
+fn by_hand(e: HttpError) -> Status { e.into_status() }       // trait `IntoStatus`
+fn domain(e: AppError) -> Status { r2e::r2e_grpc::http_error_to_status(e) }
+# fn main() {}
+```
+
+`From<HttpError> for Status` cannot exist (both types are foreign to
+`r2e-grpc`): use `.map_err(IntoStatus::into_status)?` (`HttpError`,
+`Rejection`, `Status`, or your own `impl IntoStatus`) or
+`.map_err(http_error_to_status)?` (any `IntoHttpResponse` error) instead.
 
 Compile errors: `#[roles]` on a method of a service with neither a
 struct-level identity nor an `#[inject(identity)]` parameter

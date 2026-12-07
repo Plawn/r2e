@@ -31,6 +31,17 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   calls `r2e_core::web::ws::__judge_handshake`; this release needs the
   `r2e-core` release that ships with it. The macro syntax is unchanged.
 
+### Added
+
+- `#[grpc_routes]` accepts `-> Result<X, E>` with any error `E` that
+  implements `r2e_grpc::IntoStatus` (`Status`, `HttpError`, `Rejection`) or
+  `IntoHttpResponse` (a `#[derive(ApiError)]` enum): the tonic method is
+  emitted as `Result<X, tonic::Status>` and the error is projected (#1218).
+  `E = tonic::Status` is unchanged (identity); any other return spelling
+  (`tonic::Result<X>`, an alias) is kept verbatim. The generated code names
+  `r2e_grpc::__macro_support::StatusProbe`, so it needs the `r2e-grpc`
+  release that ships with it.
+
 ### Fixed
 
 - `#[routes]` no longer risks `unused_imports` on the user's impl block
