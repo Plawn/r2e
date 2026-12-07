@@ -17,6 +17,19 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Fixed
 
+- An `Opaque` rejection re-wrapped by a non-passthrough envelope keeps the
+  carried response's headers (#1527). A refusal built as a `Response` — say an
+  identity extractor's `401` with a `WWW-Authenticate` challenge — used to
+  come out of `error_projection` (`opaque_passthrough = false`) as the
+  envelope's body with the challenge gone; that hit `#[ws]` routes hardest,
+  since they always project through the app envelope. `Rejection::project`
+  now merges those headers after the rejection's own (same per-name rule:
+  the envelope's and the hub's win), skipping the ones that describe the
+  dropped body (`Content-Type`, `Content-Length`, `Content-Encoding`,
+  `Content-Language`, `Content-Location`, `Content-Range`,
+  `Content-Disposition`, `Transfer-Encoding`, `ETag`, `Last-Modified`).
+  Envelopes that set `opaque_passthrough = true` (`HttpError`) are unchanged.
+
 - Generated `#[ws]` routes judge the WebSocket handshake before pre-auth
   guards, identity and guards (#1526), through the new hidden codegen helper
   `web::ws::__judge_handshake`. A missing upgrade state (`426`) is deferred

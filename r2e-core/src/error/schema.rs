@@ -51,7 +51,8 @@ pub trait ErrorSchema {
     /// re-wrapped in this envelope.
     ///
     /// `false` by default: an envelope that promises one body shape wraps
-    /// everything (the opaque body is dropped; status and reason are kept).
+    /// everything (the opaque body is dropped; status, reason and the
+    /// response's non-body headers — `WWW-Authenticate`, … — are kept).
     /// `HttpError` returns `true`, which is the 0.4 behaviour.
     #[must_use]
     fn opaque_passthrough() -> bool {

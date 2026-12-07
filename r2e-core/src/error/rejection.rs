@@ -415,6 +415,13 @@ impl Rejection {
     /// [`header`](Self::header) calls with `WWW-Authenticate` yield two
     /// challenges).
     ///
+    /// An `Opaque` rejection re-wrapped by a non-passthrough envelope keeps
+    /// the carried response's headers too (#1527): a `401` built by hand with
+    /// a `WWW-Authenticate` challenge still challenges the client. They merge
+    /// after the rejection's own headers, by the same per-name rule, minus the
+    /// headers that describe the dropped body (`Content-Type`,
+    /// `Content-Length`, `Content-Encoding`, `ETag`, …).
+    ///
     /// Generated handlers call this; so does `From<Rejection> for Response`
     /// (with `E = HttpError`).
     pub fn project<E>(mut self) -> Response
@@ -425,12 +432,16 @@ impl Rejection {
         if remapped != self.kind.default_status() {
             self.status = remapped;
         }
-        let headers = self.take_headers();
+        let mut headers = self.take_headers();
         // A non-passthrough envelope sees the opaque response untouched
-        // (`take_opaque` stays available to its `From<Rejection>`).
+        // (`take_opaque` stays available to its `From<Rejection>`); its
+        // headers are copied, not taken.
         let passthrough = if E::opaque_passthrough() {
             self.take_opaque()
         } else {
+            if let Some(opaque) = self.extras.as_ref().and_then(|e| e.opaque.as_ref()) {
+                carry_opaque_headers(&mut headers, opaque.headers());
+            }
             None
         };
         let mut response = match passthrough {
@@ -444,6 +455,42 @@ impl Rejection {
         };
         merge_headers(response.headers_mut(), headers);
         response
+    }
+}
+
+/// Whether `name` describes a response's body rather than the response: such
+/// a header must not survive when an envelope replaces the body.
+fn is_representation_header(name: &HeaderName) -> bool {
+    use crate::http::header::{
+        CONTENT_DISPOSITION, CONTENT_ENCODING, CONTENT_LANGUAGE, CONTENT_LENGTH,
+        CONTENT_LOCATION, CONTENT_RANGE, CONTENT_TYPE, ETAG, LAST_MODIFIED, TRANSFER_ENCODING,
+    };
+    [
+        CONTENT_TYPE,
+        CONTENT_LENGTH,
+        CONTENT_ENCODING,
+        CONTENT_LANGUAGE,
+        CONTENT_LOCATION,
+        CONTENT_RANGE,
+        CONTENT_DISPOSITION,
+        TRANSFER_ENCODING,
+        ETAG,
+        LAST_MODIFIED,
+    ]
+    .contains(name)
+}
+
+/// Copy the headers of an opaque response that a non-passthrough envelope is
+/// about to re-wrap into the rejection's own headers: names the rejection
+/// already sets keep its values, representation headers are skipped.
+fn carry_opaque_headers(target: &mut HeaderMap, from: &HeaderMap) {
+    for name in from.keys() {
+        if is_representation_header(name) || target.contains_key(name) {
+            continue;
+        }
+        for value in from.get_all(name) {
+            target.append(name.clone(), value.clone());
+        }
     }
 }
 

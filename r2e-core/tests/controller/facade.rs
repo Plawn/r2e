@@ -823,6 +823,8 @@ async fn ws_identity_extracted_on_upgrade() {
 #[cfg(feature = "ws")]
 mod ws_handshake {
     use super::*;
+    use r2e_core::http::header::{HeaderValue, WWW_AUTHENTICATE};
+    use r2e_core::{ErrorSchema, RejectionKind};
 
     /// How many times the pre-auth guard ran — a bean, so concurrent tests
     /// each count their own router.
@@ -946,6 +948,120 @@ mod ws_handshake {
         let resp = crate::support::raw(router, "GET", "/ticket", &headers, Body::empty()).await;
         assert_eq!(resp.status(), StatusCode::UPGRADE_REQUIRED);
         assert!(identity_ran.load(Ordering::SeqCst));
+    }
+
+    // ── #1527: identity refusal under a non-passthrough app envelope ───────
+
+    /// Identity whose refusal is a hand-built response: 401, plain-text body,
+    /// a `WWW-Authenticate` challenge.
+    struct Challenged(String);
+
+    impl Identity for Challenged {
+        fn sub(&self) -> &str {
+            &self.0
+        }
+    }
+
+    impl<S: Send + Sync> FromRequestParts<S> for Challenged {
+        type Rejection = Response;
+
+        async fn from_request_parts(
+            parts: &mut r2e_core::http::header::Parts,
+            _state: &S,
+        ) -> Result<Self, Self::Rejection> {
+            parts
+                .headers
+                .get("x-user")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| Challenged(s.to_owned()))
+                .ok_or_else(|| {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        [(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer realm=\"ws\""))],
+                        "ticket required",
+                    )
+                        .into_response()
+                })
+        }
+    }
+
+    /// `{"error": <kind>, "detail": <message>}`, opaque responses re-wrapped
+    /// (the `ErrorSchema` default: no passthrough).
+    #[derive(Debug)]
+    struct Envelope {
+        status: StatusCode,
+        kind: RejectionKind,
+        detail: String,
+    }
+
+    impl From<Rejection> for Envelope {
+        fn from(r: Rejection) -> Self {
+            Self {
+                status: r.status,
+                kind: r.kind,
+                detail: r.message.into_owned(),
+            }
+        }
+    }
+
+    impl r2e_core::http::response::IntoHttpResponse for Envelope {
+        fn into_http_response(self) -> Response {
+            (
+                self.status,
+                r2e_core::http::Json(serde_json::json!({
+                    "error": format!("{:?}", self.kind).to_lowercase(),
+                    "detail": self.detail,
+                })),
+            )
+                .into_response()
+        }
+    }
+
+    r2e_core::http::impl_into_response!(Envelope);
+
+    impl ErrorSchema for Envelope {
+        fn body_schema() -> Option<(String, serde_json::Value)> {
+            None
+        }
+    }
+
+    #[controller]
+    struct WsChallengeController {
+        #[inject(identity)]
+        user: Challenged,
+    }
+
+    #[routes]
+    impl WsChallengeController {
+        #[ws("/challenged")]
+        async fn challenged(&self, mut ws: r2e_core::web::ws::WsStream) {
+            ws.send_text(&self.user.0).await.ok();
+        }
+    }
+
+    #[r2e_core::test]
+    async fn identity_refusal_keeps_its_challenge_under_the_app_envelope() {
+        let router = r2e_core::AppBuilder::new()
+            .error_projection::<Envelope>()
+            .build_state()
+            .await
+            .register_controller::<WsChallengeController>()
+            .build();
+        let resp =
+            crate::support::raw(router, "GET", "/challenged", &HANDSHAKE, Body::empty()).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers().get(WWW_AUTHENTICATE).map(|v| v.to_str().unwrap()),
+            Some("Bearer realm=\"ws\""),
+            "the challenge of the refusal must reach the client"
+        );
+        assert_eq!(resp.headers()["content-type"], "application/json");
+        let body: serde_json::Value =
+            serde_json::from_str(&crate::support::body_string(resp).await).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "opaque", "detail": "Unauthorized" })
+        );
     }
 }
 
