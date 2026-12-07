@@ -1,0 +1,31 @@
+# Crate-path canary for the manifest shape of #1491.
+#
+# `r2e-core` (and `r2e-security`) under `[dependencies]`, the facade `r2e`
+# under `[dev-dependencies]` only. The lib cannot see `r2e`, yet
+# `proc-macro-crate` finds it in the dev-dependencies, and the macros used to
+# write `::r2e::…` into the lib ("cannot find `r2e`"). The resolution rule in
+# `r2e-macros/src/util/crate_path.rs` ranks `[dependencies]` first, so the lib
+# expands to `::r2e_core` / `::r2e_security` — and so do the tests, which see
+# both.
+#
+# The compile is the assertion: `src/lib.rs` (no facade in scope) and
+# `tests/` (facade in scope) both expand `#[controller]`/`#[routes]`. Unlike
+# `r2e-featureless-tests`, the guarantee holds in a `--workspace` build too:
+# feature unification cannot put a dev-dependency into the lib's scope.
+[package]
+name = "r2e-crate-path-tests"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+r2e-core = {workspace = true}
+r2e-security = {workspace = true}
+
+[dev-dependencies]
+r2e = {workspace = true}

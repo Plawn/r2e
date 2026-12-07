@@ -151,4 +151,23 @@ r2e-security = "0.13"
 ```
 
 Because crates are versioned independently, the numbers differ from the facade's
-(`r2e = "0.15"`). The proc macros use `proc-macro-crate` for dynamic path detection — they check for `r2e` first, then fall back to `r2e-core`. This means generated code uses `::r2e::` paths when using the facade, or `::r2e_core::` when using crates directly.
+(`r2e = "0.15"`). The proc macros read your `Cargo.toml` to decide which path
+the generated code names R2E through:
+
+- A crate listed under `[dependencies]` wins over one listed only under
+  `[dev-dependencies]`, because a proc macro cannot tell whether it expands
+  the lib (dev-dependencies absent) or a test (present). So `r2e-core` in
+  `[dependencies]` with `r2e` in `[dev-dependencies]` expands to `::r2e_core::`
+  everywhere.
+- Between two `[dependencies]` entries, core types go through the facade
+  (`::r2e::`), and a sub-crate you depend on directly (`r2e-security`,
+  `r2e-mcp`, …) is named directly (`::r2e_security::`) rather than through the
+  facade's re-export, which exists only when the facade enables that feature.
+- When no candidate is a normal dependency (everything in
+  `[dev-dependencies]`), the facade is tried first, then the sub-crate.
+
+One combination still fails: the facade **without** a sub-crate's feature
+under `[dependencies]`, and that sub-crate only in `[dev-dependencies]` (or
+absent). The macros then write `::r2e::r2e_mcp` (or `::r2e::r2e_security`),
+which the disabled feature compiles out. Enable the feature on the facade, or
+move the sub-crate to `[dependencies]`.

@@ -5996,6 +5996,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "r2e-crate-path-tests"
+version = "0.0.0"
+dependencies = [
+ "r2e",
+ "r2e-core",
+ "r2e-security",
+]
+
+[[package]]
 name = "r2e-data-diesel"
 version = "0.12.1"
 dependencies = [
@@ -6217,6 +6226,7 @@ dependencies = [
  "proc-macro2",
  "quote",
  "syn 2.0.118",
+ "toml_edit",
 ]
 
 [[package]]
