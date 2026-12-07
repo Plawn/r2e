@@ -220,6 +220,15 @@ pub struct McpAuthConfig {
     /// tokens from a slightly-ahead IdP clock must not be rejected).
     #[config(key = "clock-skew-secs")]
     pub clock_skew_secs: Option<u64>,
+    /// Minimum delay in seconds between two JWKS re-reads (default 10).
+    ///
+    /// A token signed by a key the cache does not know (unknown `kid`, e.g.
+    /// right after a key rotation) triggers a re-read, but at most once per
+    /// this interval: until it elapses such tokens get a 401. Lower it (0 or
+    /// 1) in tests that rotate keys; keep the default in production, where it
+    /// stops a flood of unknown-`kid` tokens from hammering the IdP.
+    #[config(key = "jwks-min-refresh-interval-secs")]
+    pub jwks_min_refresh_interval_secs: Option<u64>,
 
     /// Audience validation mode (default `resource`).
     pub audience: Option<AudienceMode>,

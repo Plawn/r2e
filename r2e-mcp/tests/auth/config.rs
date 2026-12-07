@@ -4,6 +4,9 @@
 //! ("Plugin 'mcp' failed to build: …"), asserted via `should_panic`; the
 //! resolved resource is observed through the PRM document it feeds.
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::Arc;
+
 use r2e_core::http::StatusCode;
 use r2e_core::AppBuilder;
 use r2e_mcp::auth::{AudienceMode, DiscoveryMode, McpAuthConfig, TokenValidationMode};
@@ -506,4 +509,179 @@ async fn default_cors_origins_add_localhost_only_under_dev() {
             "prod: {origin}"
         );
     }
+}
+
+// ── `jwks-min-refresh-interval-secs`: JWKS re-reads after a key rotation ───
+
+/// Two P-256 key pairs generated for these tests only: PKCS#8 private key
+/// plus the public point's base64url `x`/`y` as published in the JWKS.
+const KEY_A_KID: &str = "key-a";
+const KEY_A_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgpUHvALUKLh1yni6N
+NxWOmvtvuVCob5mcdkheE77c/oWhRANCAASHf4iVwMdCwyTPdyCalMQIc0tL6Jzv
+4qGYwan9xuUK0r8pWP7/ApPRV1npWsidnAyrrjLfchw5pJAQ807H0BE9
+-----END PRIVATE KEY-----
+";
+const KEY_A_X: &str = "h3-IlcDHQsMkz3cgmpTECHNLS-ic7-KhmMGp_cblCtI";
+const KEY_A_Y: &str = "vylY_v8Ck9FXWelayJ2cDKuuMt9yHDmkkBDzTsfQET0";
+
+const KEY_B_KID: &str = "key-b";
+const KEY_B_PEM: &str = "\
+-----BEGIN PRIVATE KEY-----
+MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQg72W/2kTphN1H6XLh
+8MXf/jbeA5UL3crpzRFIeW6yDs2hRANCAATl0iY7I/nulCLncb7a00N5DWgVXbcc
+w2lD2VwTybKGg8aLIrkoteJ5Y4D5N5eeFYVknMUkJ1c5mgaH1EXHM91x
+-----END PRIVATE KEY-----
+";
+const KEY_B_X: &str = "5dImOyP57pQi53G-2tNDeQ1oFV23HMNpQ9lcE8myhoM";
+const KEY_B_Y: &str = "xosiuSi14nljgPk3l54VhWScxSQnVzmaBofURccz3XE";
+
+fn ec_jwk(kid: &str, x: &str, y: &str) -> Value {
+    serde_json::json!({
+        "kid": kid, "kty": "EC", "crv": "P-256", "alg": "ES256", "use": "sig",
+        "x": x, "y": y,
+    })
+}
+
+/// A JWKS endpoint that publishes key A on its first read and keys A + B
+/// on every later one (the IdP rotated in key B), counting its reads.
+async fn rotating_jwks() -> (String, Arc<AtomicUsize>) {
+    use r2e_core::rt::io::{AsyncReadExt, AsyncWriteExt};
+
+    let before = serde_json::json!({ "keys": [ec_jwk(KEY_A_KID, KEY_A_X, KEY_A_Y)] });
+    let after = serde_json::json!({
+        "keys": [ec_jwk(KEY_A_KID, KEY_A_X, KEY_A_Y), ec_jwk(KEY_B_KID, KEY_B_X, KEY_B_Y)]
+    });
+    let listener = r2e_core::rt::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let url = format!("http://{}/jwks", listener.local_addr().unwrap());
+    let reads = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&reads);
+    // Detached: lives as long as the test's runtime.
+    drop(r2e_core::rt::spawn(async move {
+        loop {
+            let Ok((mut stream, _)) = listener.accept().await else {
+                return;
+            };
+            let mut request = [0_u8; 2048];
+            let _ = stream.read(&mut request).await;
+            let body = if counter.fetch_add(1, Ordering::SeqCst) == 0 {
+                before.to_string()
+            } else {
+                after.to_string()
+            };
+            let response = format!(
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\n\
+                 content-length: {}\r\nconnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes()).await;
+            let _ = stream.shutdown().await;
+        }
+    }));
+    (url, reads)
+}
+
+/// An ES256 token for the fixture issuer/resource, signed by `pem` and
+/// naming `kid`.
+fn es256_token(kid: &str, pem: &str) -> String {
+    let mut header = jsonwebtoken::Header::new(jsonwebtoken::Algorithm::ES256);
+    header.kid = Some(kid.to_string());
+    let exp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        + 3600;
+    let claims = serde_json::json!({
+        "sub": format!("user-{kid}"), "iss": ISSUER, "aud": RESOURCE, "exp": exp,
+    });
+    jsonwebtoken::encode(
+        &header,
+        &claims,
+        &jsonwebtoken::EncodingKey::from_ec_pem(pem.as_bytes()).unwrap(),
+    )
+    .unwrap()
+}
+
+/// Boot from the config FILE (no pinned validator: the real lazy JWT
+/// backend over the rotating JWKS), optionally setting the re-read interval.
+async fn rotation_app(
+    jwks_url: &str,
+    min_refresh_interval_secs: Option<i64>,
+) -> r2e_core::http::Routes {
+    let mut builder = AppBuilder::new()
+        .override_config_value("mcp.auth.issuer", ISSUER)
+        .override_config_value("mcp.auth.resource", RESOURCE)
+        .override_config_value("mcp.auth.allow-insecure", true)
+        .override_config_value("mcp.auth.discovery", "off")
+        .override_config_value("mcp.auth.jwks-url", jwks_url);
+    if let Some(secs) = min_refresh_interval_secs {
+        builder = builder.override_config_value("mcp.auth.jwks-min-refresh-interval-secs", secs);
+    }
+    builder
+        .load_config::<()>()
+        .plugin(McpServer::new())
+        .build_state()
+        .await
+        .register_mcp_service::<fixtures::SecuredTools>()
+        .build()
+}
+
+/// `jwks-min-refresh-interval-secs: 0`: a token signed by a key rotated in
+/// right after the last JWKS read is accepted at once — no 10 s wait.
+#[r2e_core::test]
+async fn a_zero_refresh_interval_accepts_a_rotated_key_immediately() {
+    let (url, reads) = rotating_jwks().await;
+    let router = rotation_app(&url, Some(0)).await;
+
+    fixtures::initialize_auth(&router, "/mcp", &es256_token(KEY_A_KID, KEY_A_PEM)).await;
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+
+    let started = std::time::Instant::now();
+    fixtures::initialize_auth(&router, "/mcp", &es256_token(KEY_B_KID, KEY_B_PEM)).await;
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+}
+
+/// Key unset: today's behaviour — an unknown `kid` right after a read is
+/// refused (401) without a new JWKS read, until the 10 s default elapses.
+#[r2e_core::test]
+async fn without_the_key_a_rotated_key_waits_for_the_default_interval() {
+    let (url, reads) = rotating_jwks().await;
+    let router = rotation_app(&url, None).await;
+
+    fixtures::initialize_auth(&router, "/mcp", &es256_token(KEY_A_KID, KEY_A_PEM)).await;
+    let refused = fixtures::post_auth(
+        &router,
+        "/mcp",
+        None,
+        &es256_token(KEY_B_KID, KEY_B_PEM),
+        &crate::support::initialize_body(),
+    )
+    .await;
+    assert_eq!(
+        refused.status,
+        StatusCode::UNAUTHORIZED,
+        "{}",
+        refused.raw_body
+    );
+    assert_eq!(reads.load(Ordering::SeqCst), 1);
+}
+
+/// The struct form reaches the validator's `SecurityConfig` too.
+#[r2e_core::test]
+async fn the_struct_field_sets_the_refresh_interval() {
+    let (url, reads) = rotating_jwks().await;
+    let router = secured_plugin_app(McpServer::new().with_auth(McpAuthConfig {
+        jwks_url: Some(url),
+        jwks_min_refresh_interval_secs: Some(0),
+        ..offline_auth()
+    }))
+    .await;
+
+    fixtures::initialize_auth(&router, "/mcp", &es256_token(KEY_A_KID, KEY_A_PEM)).await;
+    fixtures::initialize_auth(&router, "/mcp", &es256_token(KEY_B_KID, KEY_B_PEM)).await;
+    assert_eq!(reads.load(Ordering::SeqCst), 2);
 }

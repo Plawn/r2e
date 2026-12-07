@@ -15,6 +15,13 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Breaking
+
+- `McpAuthConfig` gains the public field `jwks_min_refresh_interval_secs`
+  (#1487). Migration: a struct literal listing every field adds
+  `..Default::default()` (or the field, `None`); configuration files are
+  unaffected.
+
 ### Added
 
 - `McpAuthorizer`, a bean the `McpServer` plugin provides (#1486): the `/mcp`
@@ -28,6 +35,19 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   is disabled and fails closed (503); `is_enabled()` tells. Exported from the
   crate root and the MCP prelude; the plugin's `Provided` tuple gains the
   element (consumers never name it).
+
+- `mcp.auth.jwks-min-refresh-interval-secs` (`McpAuthConfig::jwks_min_refresh_interval_secs`):
+  the minimum delay between two JWKS re-reads of the JWT validator, passed
+  through to `SecurityConfig::jwks_min_refresh_interval_secs` (#1487).
+  Default unchanged (10 s). Set it to 0 or 1 in tests that rotate signing
+  keys, so a token signed by a brand-new key is not refused with 401 for
+  10 s after the last read.
+
+### Changed
+
+- The `mcp.auth.allowed-algorithms` default (RS256, ES256, PS256) now comes
+  from `r2e_security::DEFAULT_ALLOWED_ALGORITHMS` instead of a list of its own
+  (#1538). Same algorithms, no behaviour change.
 
 ### Fixed
 

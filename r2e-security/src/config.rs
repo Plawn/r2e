@@ -1,5 +1,17 @@
 use jsonwebtoken::Algorithm;
 
+/// JWT signature algorithms accepted by default ([`SecurityConfig::new`]):
+/// RS256, ES256 and PS256.
+///
+/// Asymmetric only: an HMAC (`HS*`) algorithm against a JWKS makes no sense
+/// and allowing it by default would invite key-confusion attacks. Each
+/// algorithm is still bound to its key family — a token is only checked
+/// against a JWKS key whose `kty` matches its `alg` (RSA for RS256/PS256,
+/// EC for ES256). Shared with `r2e-mcp`'s `mcp.auth.allowed-algorithms`
+/// default.
+pub const DEFAULT_ALLOWED_ALGORITHMS: [Algorithm; 3] =
+    [Algorithm::RS256, Algorithm::ES256, Algorithm::PS256];
+
 /// Security configuration for JWT validation and JWKS cache.
 #[derive(Clone, Debug)]
 pub struct SecurityConfig {
@@ -60,7 +72,7 @@ pub struct SecurityConfig {
     pub allow_insecure_jwks_url: bool,
 
     /// Allowed JWT algorithms. Tokens using other algorithms are rejected.
-    /// Default: RS256 only.
+    /// Default: [`DEFAULT_ALLOWED_ALGORITHMS`] (RS256, ES256, PS256).
     pub allowed_algorithms: Vec<Algorithm>,
 }
 
@@ -84,7 +96,7 @@ impl SecurityConfig {
             jwks_connect_timeout_secs: 5,
             jwks_max_response_bytes: 1024 * 1024,
             allow_insecure_jwks_url: false,
-            allowed_algorithms: vec![Algorithm::RS256],
+            allowed_algorithms: DEFAULT_ALLOWED_ALGORITHMS.to_vec(),
         }
     }
 
