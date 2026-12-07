@@ -15,6 +15,14 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- `WsStream::close_with` bounds the close reason (#1528). A control frame
+  carries at most 125 bytes, 2 of them the code; a longer reason made the
+  close frame unsendable (the peer saw a protocol error instead of the close
+  code) while `close_with` still returned `Ok(())`. The reason is now
+  truncated to 123 bytes, cut back to a UTF-8 character boundary.
+
 ## [0.12.1] - 2026-11-29
 
 ### Fixed

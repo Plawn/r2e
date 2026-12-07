@@ -227,6 +227,22 @@ pub const CLOSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
 /// peers cannot eat into `shutdown_grace_period`.
 pub const SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(150);
 
+/// The most bytes a close frame's reason can carry: a control frame's payload
+/// is at most 125 bytes (RFC 6455 §5.5), 2 of which are the status code.
+const MAX_CLOSE_REASON_BYTES: usize = 123;
+
+/// `reason` cut to [`MAX_CLOSE_REASON_BYTES`], on a UTF-8 boundary.
+fn bound_close_reason(mut reason: String) -> String {
+    if reason.len() > MAX_CLOSE_REASON_BYTES {
+        let mut end = MAX_CLOSE_REASON_BYTES;
+        while !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        reason.truncate(end);
+    }
+    reason
+}
+
 impl crate::http::ws::IsWebSocket for WsStream {}
 
 impl WsStream {
@@ -387,8 +403,10 @@ impl WsStream {
     ///
     /// `code` is an RFC 6455 status code — `1000` for a normal closure,
     /// `4000..=4999` for application-defined ones. The reason travels in a
-    /// control frame: keep it under 123 bytes. Otherwise identical to
-    /// [`close`](Self::close).
+    /// control frame, which holds at most 123 bytes of it: a longer reason is
+    /// **truncated** to its first 123 bytes, cut back to a UTF-8 character
+    /// boundary (so it may come out a few bytes shorter), rather than making
+    /// the frame unsendable. Otherwise identical to [`close`](Self::close).
     ///
     /// ```ignore
     /// ws.close_with(4001, "ticket expired").await?;
@@ -400,7 +418,7 @@ impl WsStream {
     ) -> Result<(), WsError> {
         let frame = CloseFrame {
             code,
-            reason: reason.into().into(),
+            reason: bound_close_reason(reason.into()).into(),
         };
         let written = self.send(Message::Close(Some(frame))).await;
         self.closed = true;

@@ -576,6 +576,46 @@ mod closing {
         }
     }
 
+    /// A reason past the 123 bytes a close frame can hold is truncated on a
+    /// UTF-8 boundary (#1528) — it used to make the frame unsendable, so the
+    /// peer saw no close frame at all.
+    #[r2e_core::test]
+    async fn close_with_truncates_an_oversized_reason_on_a_char_boundary() {
+        // 100 two-byte chars = 200 bytes; 123 falls inside a char, so the
+        // reason comes out as the first 61 chars (122 bytes).
+        let (client, done) = connect(None, WsStream::new, |mut ws| async move {
+            ws.close_with(4002, "é".repeat(100)).await
+        })
+        .await;
+        assert_eq!(
+            chatter_until_the_end(client).await,
+            Ending::Closed(Some((4002, "é".repeat(61)))),
+        );
+        assert!(finished(done).await.is_ok());
+
+        // ASCII: cut at exactly 123 bytes.
+        let (client, done) = connect(None, WsStream::new, |mut ws| async move {
+            ws.close_with(4003, "x".repeat(500)).await
+        })
+        .await;
+        assert_eq!(
+            chatter_until_the_end(client).await,
+            Ending::Closed(Some((4003, "x".repeat(123)))),
+        );
+        assert!(finished(done).await.is_ok());
+
+        // At the bound: untouched.
+        let (client, done) = connect(None, WsStream::new, |mut ws| async move {
+            ws.close_with(4004, "y".repeat(123)).await
+        })
+        .await;
+        assert_eq!(
+            chatter_until_the_end(client).await,
+            Ending::Closed(Some((4004, "y".repeat(123)))),
+        );
+        assert!(finished(done).await.is_ok());
+    }
+
     #[r2e_core::test]
     async fn close_reaches_a_peer_that_is_still_writing() {
         for round in 0..ROUNDS {
