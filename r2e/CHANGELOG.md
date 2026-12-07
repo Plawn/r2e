@@ -15,6 +15,10 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Changed
+
+- docs.rs pages now show the R2E logo and favicon.
+
 ## [0.15.1] - 2026-11-29
 
 ### Changed
