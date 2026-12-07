@@ -34,3 +34,6 @@ http = {workspace = true}
 # tests/hotpath: drives the framework's layer stack in-process with
 # `ServiceExt::oneshot`, under a counting global allocator.
 tower = {workspace = true, features = ["util"]}
+# tests/serve_observability*: the in-memory span exporter read through
+# `Observability::with_span_exporter` (no OTLP collector).
+opentelemetry_sdk = {workspace = true, features = ["testing"]}

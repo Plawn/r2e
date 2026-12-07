@@ -22,26 +22,30 @@ framework bug to record here.
 
 ---
 
-## W4 — Plugin serve-path e2e audit — OPEN (Tasker #1365)
+## W4 — Plugin serve-path e2e audit — DONE (Tasker #1365)
 
-The item-12 failure mode (gRPC `serve()` silently unwired) generalized: verify
-every plugin's serve-time promise through the real `build_state → serve()`
-path — prometheus, observability, oidc, openapi, static, scheduler, health.
-One e2e test per plugin, in the spirit of `example-grpc/tests/grpc_serve.rs`.
-The plugin `enabled` gate widens the surface: a disabled plugin's serve
-promise must also be verified as *absent*.
+Every plugin's serve-time promise is verified through the real path
+(`build_state()` → `prepare()` → `run_with_listener()` on a bound socket,
+requests over the wire with a minimal HTTP/1.1 client — not `oneshot`, not
+`TestApp`, which skips plugin serve hooks), in `examples/example-app/tests/`
+(the plugin crates do not dev-depend on the facade). Shared helpers:
+`tests/support/mod.rs`.
 
-Current state (checked against the code 2026-11-12): no plugin crate boots its
-own plugin through `build_state → serve()`. What exists is indirect:
+| Plugin | Promise (served) | Absent when switched off | Target |
+|---|---|---|---|
+| Prometheus | `/metrics` + `http_requests_total` of a served request; `layer_only()` / `expose_endpoint: false` track without exposing | `prometheus.enabled: false`: no route, no tracking, registry never initialized | `serve` (`prometheus`), `serve_prometheus_disabled` |
+| Observability | `request` span exported (in-memory exporter), parent = inbound `traceparent`, request id echoed | `trace.enabled: false`: no layer; `observability.tracing.enabled: false`: nothing exported | `serve_observability`, `serve_observability_disabled` |
+| OIDC | discovery, JWKS, token (`client_credentials`); issued token authenticates a served controller | — (no gate) | `serve` (`oidc`) |
+| Static | embedded file + SPA fallback; `api/` exclusion; controllers not shadowed | — (no gate) | `serve` (`static_files`) |
+| OpenAPI | `/openapi.json` documents the served controller, `/docs` | `openapi.enabled: false`: both 404 | `serve` (`openapi`) |
+| Health | `/health`; advanced `/health/live` + `/health/ready` (503 on a down check) | — (no gate) | `serve` (`health`) |
+| Scheduler | the serve hook starts the driver: a `#[scheduled]` bean ticks | `scheduler.enabled: false`: no tick, no registered job | `serve` (`scheduler`) |
 
-- `example-app/tests` (real boot through `TestApp::boot`) asserts `/health`,
-  `/openapi.json`, `/docs` and the scheduler on the wire.
-- `r2e-core/tests/plugin/enabled.rs` covers the `enabled` gate generically
-  (inert variant, effects dropped, disposal) with test plugins.
-
-Still missing: a wire-level test for **prometheus** (`/metrics` is only named
-in an `exclude_paths` list), **observability**, **oidc** and **static**, and
-the *absent when disabled* assertion for every real plugin.
+Open follow-up (not a broken promise): `Health`/`AdvancedHealth`,
+`EmbeddedFrontend` and `Observability` have no `<prefix>.enabled` gate, and
+`plugins.md` § Enabled gate lists only `Executor`, `GrpcServer` and the OIDC
+plugins as gate-less on purpose — either add the gates or document these as
+by-design.
 
 ## W11 — Carried from the root `todo` file — remainder
 
