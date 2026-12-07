@@ -70,3 +70,6 @@ http-body-util = { workspace = true }
 tracing-subscriber = { workspace = true }
 # End-to-end auth against a real Keycloak (Docker-gated `#[ignore]` tests).
 r2e-devservices = { workspace = true, features = ["keycloak"] }
+# ES256 tokens signed by rotating EC keys served from a fake JWKS
+# (tests/auth/config.rs, `mcp.auth.jwks-min-refresh-interval-secs`).
+jsonwebtoken = { workspace = true }

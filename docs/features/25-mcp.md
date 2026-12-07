@@ -1744,6 +1744,7 @@ protected route public. `is_enabled()` tells the two states apart.
 | `opaque-cache-max-entries` | 1024 | opaque-token cache size cap; least-recently-used live entry evicted at capacity |
 | `allowed-algorithms` | RS256, ES256, PS256 | JWT signature algorithms |
 | `clock-skew-secs` | 60 | leeway for `exp`/`nbf` |
+| `jwks-min-refresh-interval-secs` | 10 | minimum delay between two JWKS re-reads: a token signed by a brand-new key (unknown `kid`) gets a 401 until it elapses after the last read. Set 0 or 1 in key-rotation tests; keep the default in production (it rate-limits re-reads triggered by unknown-`kid` tokens) |
 | `audience` | `resource` | `any-of` (+ `extra-audiences`), `client-id`, `skip` |
 | `required-scopes` | — | server-wide scope floor (403 below it) |
 | `scopes-supported` | `required-scopes` | advertised in the PRM and shim metadata |

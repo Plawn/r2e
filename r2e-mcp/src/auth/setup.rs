@@ -388,6 +388,9 @@ pub(crate) async fn build_auth(inputs: AuthInputs<'_>) -> Result<AuthArtifacts, 
         resource.clone(),
     )
     .with_leeway(cfg.clock_skew_secs.unwrap_or(60));
+    if let Some(interval_secs) = cfg.jwks_min_refresh_interval_secs {
+        sec = sec.with_min_refresh_interval(interval_secs);
+    }
     // The accepted `aud` values (`None` = skip): applied to the JWT
     // validator here, and to the introspection backend further down.
     let audience_mode = if validation_mode == TokenValidationMode::Userinfo {

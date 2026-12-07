@@ -7481,7 +7481,10 @@ Google-style opaque tokens, forces `audience: skip`) with
 `introspection-endpoint`/`userinfo-endpoint` overrides and an opaque-token
 cache (`opaque-cache-ttl-secs` 60 — capped by the token's `exp`, rejections
 cached 5s, IdP outages never; `opaque-cache-max-entries` 1024),
-`allowed-algorithms`, `clock-skew-secs`, `audience`
+`allowed-algorithms`, `clock-skew-secs`, `jwks-min-refresh-interval-secs`
+(default 10: minimum delay between two JWKS re-reads; a token signed by a
+just-rotated key gets 401 until it elapses — set 0 in key-rotation tests),
+`audience`
 (`resource`|`any-of`|`client-id`|`skip`) + `extra-audiences` (Auth0/Entra),
 `required-scopes` (server-wide floor → 403), `scopes-supported` (both: one
 RFC 6749 scope token per entry — `[openid, profile]`, never `["openid profile"]`;
