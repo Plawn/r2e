@@ -15,6 +15,22 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Breaking
+
+- A `#[ws]` route judges the WebSocket handshake first (#1526). A request
+  that is not an upgrade (method, `Connection`, `Upgrade`,
+  `Sec-WebSocket-Key`, `Sec-WebSocket-Version`) is now refused with the
+  handshake's `400` (`405` for the method) before pre-auth guards, identity
+  and guards run, where it used to get whatever the pipeline answered first
+  (typically a `401` from the identity extractor). Clients that probed a
+  `#[ws]` route with a plain GET see a different status and body. A
+  well-formed handshake on a connection with no upgrade state (an in-process
+  `TestApp` request) still runs the pipeline and is refused with `426`
+  afterwards, so guard and identity refusals stay testable in-process.
+- Codegen contract with `r2e-core`: the generated `#[ws]` entry function
+  calls `r2e_core::web::ws::__judge_handshake`; this release needs the
+  `r2e-core` release that ships with it. The macro syntax is unchanged.
+
 ### Fixed
 
 - `#[routes]` no longer risks `unused_imports` on the user's impl block
@@ -36,6 +52,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   feature-gated-out `::r2e::r2e_mcp`. With no normal candidate the historical
   order (facade first) applies unchanged. Rule and remaining trap: the module
   docs of `util/crate_path.rs`; canary: `r2e-crate-path-tests`.
+- `#[ws]` routes no longer run the identity extractor, pre-auth guards or
+  guards for a request that can never open a socket (#1526): an identity
+  extractor with a side effect — a single-use ticket consumed on read — is no
+  longer burned by a non-upgrade GET.
+
 
 ## [0.14.0] - 2026-11-29
 

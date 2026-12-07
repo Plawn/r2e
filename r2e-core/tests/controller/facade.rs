@@ -812,6 +812,259 @@ async fn ws_identity_extracted_on_upgrade() {
     );
 }
 
+// ── 10b. WebSocket: the handshake is judged first (#1526) ───────────────────
+//
+// A request that is not an upgrade can never open a socket, so it is refused
+// before pre-auth guards and identity run: an identity extractor with a side
+// effect (a single-use ticket consumed on read) is never burned for it. A
+// well-formed handshake on a connection with no upgrade state (the in-process
+// `oneshot` here) is refused only after the pipeline, with 426.
+
+#[cfg(feature = "ws")]
+mod ws_handshake {
+    use super::*;
+    use r2e_core::http::header::{HeaderValue, WWW_AUTHENTICATE};
+    use r2e_core::{ErrorSchema, RejectionKind};
+
+    /// How many times the pre-auth guard ran — a bean, so concurrent tests
+    /// each count their own router.
+    #[derive(Clone)]
+    struct PreRan(Arc<AtomicUsize>);
+
+    struct CountingPre;
+
+    struct CountingPreReady {
+        ran: PreRan,
+    }
+
+    impl r2e_core::DecoratorSpec for CountingPre {
+        type Product = CountingPreReady;
+        type Deps = r2e_core::type_list::TCons<PreRan, r2e_core::type_list::TNil>;
+
+        fn build(self, ctx: &r2e_core::BeanContext) -> CountingPreReady {
+            CountingPreReady { ran: ctx.get() }
+        }
+    }
+
+    impl PreAuthGuard for CountingPreReady {
+        async fn check(&self, _ctx: &PreAuthGuardContext<'_>) -> Result<(), Rejection> {
+            self.ran.0.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    }
+
+    #[controller]
+    struct WsTicketController {
+        #[inject(identity)]
+        user: FlaggingId,
+    }
+
+    #[routes]
+    impl WsTicketController {
+        #[ws("/ticket")]
+        #[pre_guard(CountingPre)]
+        async fn ticket(&self, mut ws: r2e_core::web::ws::WsStream) {
+            ws.send_text(&self.user.0).await.ok();
+        }
+    }
+
+    const HANDSHAKE: [(&str, &str); 4] = [
+        ("connection", "upgrade"),
+        ("upgrade", "websocket"),
+        ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+        ("sec-websocket-version", "13"),
+    ];
+
+    async fn ticket_router(
+        identity_ran: Arc<AtomicBool>,
+        pre_ran: Arc<AtomicUsize>,
+    ) -> r2e_core::http::Routes {
+        r2e_core::AppBuilder::new()
+            .provide(identity_ran)
+            .provide(PreRan(pre_ran))
+            .build_state()
+            .await
+            .register_controller::<WsTicketController>()
+            .build()
+    }
+
+    #[r2e_core::test]
+    async fn non_upgrade_request_is_refused_before_pre_auth_and_identity() {
+        // Each malformed handshake, with a valid identity header on it.
+        let cases: [(&str, &[(&str, &str)]); 4] = [
+            ("plain GET", &[]),
+            ("no Upgrade", &[("connection", "upgrade")]),
+            (
+                "no key",
+                &[("connection", "upgrade"), ("upgrade", "websocket")],
+            ),
+            (
+                "bad version",
+                &[
+                    ("connection", "upgrade"),
+                    ("upgrade", "websocket"),
+                    ("sec-websocket-key", "dGhlIHNhbXBsZSBub25jZQ=="),
+                    ("sec-websocket-version", "8"),
+                ],
+            ),
+        ];
+        for (case, handshake) in cases {
+            let identity_ran = Arc::new(AtomicBool::new(false));
+            let pre_ran = Arc::new(AtomicUsize::new(0));
+            let router = ticket_router(identity_ran.clone(), pre_ran.clone()).await;
+            let mut headers = vec![("x-user", "ivy")];
+            headers.extend_from_slice(handshake);
+            let resp = crate::support::raw(router, "GET", "/ticket", &headers, Body::empty()).await;
+            assert_eq!(resp.status(), StatusCode::BAD_REQUEST, "{case}");
+            assert!(
+                !identity_ran.load(Ordering::SeqCst),
+                "{case}: identity must not run for a non-upgrade request"
+            );
+            assert_eq!(
+                pre_ran.load(Ordering::SeqCst),
+                0,
+                "{case}: pre-auth guards must not run for a non-upgrade request"
+            );
+        }
+    }
+
+    #[r2e_core::test]
+    async fn well_formed_handshake_runs_the_pipeline_before_the_upgrade_state_check() {
+        // Identity refusal still answers on a well-formed handshake.
+        let identity_ran = Arc::new(AtomicBool::new(false));
+        let pre_ran = Arc::new(AtomicUsize::new(0));
+        let router = ticket_router(identity_ran.clone(), pre_ran.clone()).await;
+        let resp = crate::support::raw(router, "GET", "/ticket", &HANDSHAKE, Body::empty()).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert!(identity_ran.load(Ordering::SeqCst));
+        assert_eq!(pre_ran.load(Ordering::SeqCst), 1);
+
+        // Identity accepted: the pipeline ran, then the missing upgrade state
+        // (no live connection behind `oneshot`) answers 426.
+        let identity_ran = Arc::new(AtomicBool::new(false));
+        let router = ticket_router(identity_ran.clone(), Arc::new(AtomicUsize::new(0))).await;
+        let mut headers = vec![("x-user", "ivy")];
+        headers.extend_from_slice(&HANDSHAKE);
+        let resp = crate::support::raw(router, "GET", "/ticket", &headers, Body::empty()).await;
+        assert_eq!(resp.status(), StatusCode::UPGRADE_REQUIRED);
+        assert!(identity_ran.load(Ordering::SeqCst));
+    }
+
+    // ── #1527: identity refusal under a non-passthrough app envelope ───────
+
+    /// Identity whose refusal is a hand-built response: 401, plain-text body,
+    /// a `WWW-Authenticate` challenge.
+    struct Challenged(String);
+
+    impl Identity for Challenged {
+        fn sub(&self) -> &str {
+            &self.0
+        }
+    }
+
+    impl<S: Send + Sync> FromRequestParts<S> for Challenged {
+        type Rejection = Response;
+
+        async fn from_request_parts(
+            parts: &mut r2e_core::http::header::Parts,
+            _state: &S,
+        ) -> Result<Self, Self::Rejection> {
+            parts
+                .headers
+                .get("x-user")
+                .and_then(|v| v.to_str().ok())
+                .map(|s| Challenged(s.to_owned()))
+                .ok_or_else(|| {
+                    (
+                        StatusCode::UNAUTHORIZED,
+                        [(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer realm=\"ws\""))],
+                        "ticket required",
+                    )
+                        .into_response()
+                })
+        }
+    }
+
+    /// `{"error": <kind>, "detail": <message>}`, opaque responses re-wrapped
+    /// (the `ErrorSchema` default: no passthrough).
+    #[derive(Debug)]
+    struct Envelope {
+        status: StatusCode,
+        kind: RejectionKind,
+        detail: String,
+    }
+
+    impl From<Rejection> for Envelope {
+        fn from(r: Rejection) -> Self {
+            Self {
+                status: r.status,
+                kind: r.kind,
+                detail: r.message.into_owned(),
+            }
+        }
+    }
+
+    impl r2e_core::http::response::IntoHttpResponse for Envelope {
+        fn into_http_response(self) -> Response {
+            (
+                self.status,
+                r2e_core::http::Json(serde_json::json!({
+                    "error": format!("{:?}", self.kind).to_lowercase(),
+                    "detail": self.detail,
+                })),
+            )
+                .into_response()
+        }
+    }
+
+    r2e_core::http::impl_into_response!(Envelope);
+
+    impl ErrorSchema for Envelope {
+        fn body_schema() -> Option<(String, serde_json::Value)> {
+            None
+        }
+    }
+
+    #[controller]
+    struct WsChallengeController {
+        #[inject(identity)]
+        user: Challenged,
+    }
+
+    #[routes]
+    impl WsChallengeController {
+        #[ws("/challenged")]
+        async fn challenged(&self, mut ws: r2e_core::web::ws::WsStream) {
+            ws.send_text(&self.user.0).await.ok();
+        }
+    }
+
+    #[r2e_core::test]
+    async fn identity_refusal_keeps_its_challenge_under_the_app_envelope() {
+        let router = r2e_core::AppBuilder::new()
+            .error_projection::<Envelope>()
+            .build_state()
+            .await
+            .register_controller::<WsChallengeController>()
+            .build();
+        let resp =
+            crate::support::raw(router, "GET", "/challenged", &HANDSHAKE, Body::empty()).await;
+        assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+        assert_eq!(
+            resp.headers().get(WWW_AUTHENTICATE).map(|v| v.to_str().unwrap()),
+            Some("Bearer realm=\"ws\""),
+            "the challenge of the refusal must reach the client"
+        );
+        assert_eq!(resp.headers()["content-type"], "application/json");
+        let body: serde_json::Value =
+            serde_json::from_str(&crate::support::body_string(resp).await).unwrap();
+        assert_eq!(
+            body,
+            serde_json::json!({ "error": "opaque", "detail": "Unauthorized" })
+        );
+    }
+}
+
 // ── 11. Core injected fields reachable via Deref ────────────────────────────
 
 #[controller]

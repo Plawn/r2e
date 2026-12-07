@@ -98,6 +98,36 @@ pub fn __limit_upgrade(
     upgrade.max_message_size(message).max_frame_size(frame)
 }
 
+/// Judge the outcome of the `WebSocketUpgrade` extraction, which a generated
+/// `#[ws]` handler runs FIRST, before pre-auth guards, identity, guards and
+/// params (#1526). Called by the generated handler; not a public API.
+///
+/// - `Err(rejection)`: the client's handshake is wrong (method, `Connection`,
+///   `Upgrade`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version`) — refuse now,
+///   before anything with a side effect (a single-use ticket consumed by an
+///   identity extractor, a rate-limit token) runs for a request that can never
+///   open a socket.
+/// - `Ok(Err(rejection))`: the handshake is well-formed but the connection
+///   carries no upgrade state (`426`, an in-process request with no hyper
+///   connection behind it). That is not the client's fault, so it is
+///   **deferred**: the handler runs the pipeline and only then refuses, which
+///   keeps guard and identity refusals observable in-process (`TestApp`).
+/// - `Ok(Ok(upgrade))`: go.
+#[doc(hidden)]
+#[allow(clippy::type_complexity)]
+pub fn __judge_handshake(
+    extracted: Result<crate::http::ws::WebSocketUpgrade, crate::http::ws::WebSocketUpgradeRejection>,
+) -> Result<Result<crate::http::ws::WebSocketUpgrade, crate::Rejection>, crate::Rejection> {
+    use crate::http::ws::WebSocketUpgradeRejection;
+    match extracted {
+        Ok(upgrade) => Ok(Ok(upgrade)),
+        Err(rejection @ WebSocketUpgradeRejection::ConnectionNotUpgradable(_)) => {
+            Ok(Err(crate::Rejection::from(rejection)))
+        }
+        Err(rejection) => Err(crate::Rejection::from(rejection)),
+    }
+}
+
 // ── WsError ──────────────────────────────────────────────────────────────
 
 /// Errors from WebSocket operations.
@@ -226,6 +256,22 @@ pub const CLOSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(1);
 /// Shorter than [`CLOSE_HANDSHAKE_TIMEOUT`] so that a crowd of slow or silent
 /// peers cannot eat into `shutdown_grace_period`.
 pub const SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT: Duration = Duration::from_millis(150);
+
+/// The most bytes a close frame's reason can carry: a control frame's payload
+/// is at most 125 bytes (RFC 6455 §5.5), 2 of which are the status code.
+const MAX_CLOSE_REASON_BYTES: usize = 123;
+
+/// `reason` cut to [`MAX_CLOSE_REASON_BYTES`], on a UTF-8 boundary.
+fn bound_close_reason(mut reason: String) -> String {
+    if reason.len() > MAX_CLOSE_REASON_BYTES {
+        let mut end = MAX_CLOSE_REASON_BYTES;
+        while !reason.is_char_boundary(end) {
+            end -= 1;
+        }
+        reason.truncate(end);
+    }
+    reason
+}
 
 impl crate::http::ws::IsWebSocket for WsStream {}
 
@@ -387,8 +433,10 @@ impl WsStream {
     ///
     /// `code` is an RFC 6455 status code — `1000` for a normal closure,
     /// `4000..=4999` for application-defined ones. The reason travels in a
-    /// control frame: keep it under 123 bytes. Otherwise identical to
-    /// [`close`](Self::close).
+    /// control frame, which holds at most 123 bytes of it: a longer reason is
+    /// **truncated** to its first 123 bytes, cut back to a UTF-8 character
+    /// boundary (so it may come out a few bytes shorter), rather than making
+    /// the frame unsendable. Otherwise identical to [`close`](Self::close).
     ///
     /// ```ignore
     /// ws.close_with(4001, "ticket expired").await?;
@@ -400,7 +448,7 @@ impl WsStream {
     ) -> Result<(), WsError> {
         let frame = CloseFrame {
             code,
-            reason: reason.into().into(),
+            reason: bound_close_reason(reason.into()).into(),
         };
         let written = self.send(Message::Close(Some(frame))).await;
         self.closed = true;

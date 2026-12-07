@@ -15,6 +15,33 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- An `Opaque` rejection re-wrapped by a non-passthrough envelope keeps the
+  carried response's headers (#1527). A refusal built as a `Response` — say an
+  identity extractor's `401` with a `WWW-Authenticate` challenge — used to
+  come out of `error_projection` (`opaque_passthrough = false`) as the
+  envelope's body with the challenge gone; that hit `#[ws]` routes hardest,
+  since they always project through the app envelope. `Rejection::project`
+  now merges those headers after the rejection's own (same per-name rule:
+  the envelope's and the hub's win), skipping the ones that describe the
+  dropped body (`Content-Type`, `Content-Length`, `Content-Encoding`,
+  `Content-Language`, `Content-Location`, `Content-Range`,
+  `Content-Disposition`, `Transfer-Encoding`, `ETag`, `Last-Modified`).
+  Envelopes that set `opaque_passthrough = true` (`HttpError`) are unchanged.
+
+- Generated `#[ws]` routes judge the WebSocket handshake before pre-auth
+  guards, identity and guards (#1526), through the new hidden codegen helper
+  `web::ws::__judge_handshake`. A missing upgrade state (`426`) is deferred
+  until after the pipeline. See the `r2e-macros` changelog for the wire
+  change.
+
+- `WsStream::close_with` bounds the close reason (#1528). A control frame
+  carries at most 125 bytes, 2 of them the code; a longer reason made the
+  close frame unsendable (the peer saw a protocol error instead of the close
+  code) while `close_with` still returned `Ok(())`. The reason is now
+  truncated to 123 bytes, cut back to a UTF-8 character boundary.
+
 ## [0.12.1] - 2026-11-29
 
 ### Fixed

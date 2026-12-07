@@ -743,7 +743,10 @@ pub trait ErrorSchema {
 `rejection.project::<E>()` is the one projection step: it applies
 `E::status_of(kind)` when that differs from the default, honours
 `opaque_passthrough`, calls `E::from(rejection).into_http_response()` and adds
-the hub headers (the envelope's own header of the same name wins).
+the hub headers (the envelope's own header of the same name wins). An opaque
+response re-wrapped by a non-passthrough envelope loses its body but keeps its
+headers (a hand-built 401's `WWW-Authenticate` still reaches the client), minus
+those describing the dropped body (`Content-Type`, `Content-Length`, …).
 
 The quickest envelope is a derive: mark **one** variant `#[error(rejection)]`
 over a single `Rejection` field (or `#[error(transparent)]` over a `Rejection`
@@ -5729,6 +5732,7 @@ fn log_line(logs: &SseRooms<String>, run: &str, line: &str) {
 - Subprotocols: `#[ws("/path", protocols = ["v2", "v1"])]` (most preferred first) echoes the first one the client offered; the handler reads it with `ws.protocol()`.
 - Size limits: `#[ws("/path", max_message_size = 64 * 1024, max_frame_size = ..)]` — each a `usize` expression or `"method"`, a plain sync `&self -> usize` method (config-driven bound); an oversized message closes the connection with a `1009` close frame, without being buffered.
 - Guards, pre-auth guards and identity run **before** the upgrade: a refusal is an ordinary HTTP response in the app's error envelope, and `requested_protocols(ctx.headers)` reads what the client offered (a ticket carried as a subprotocol, say).
+- The handshake itself is judged **first**: a request that is not a WebSocket upgrade (method, `Connection`, `Upgrade`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version`) is refused with 400 before any pre-auth guard, identity extractor or guard runs, so a single-use ticket is never consumed by it.
 - Every `#[ws]` session is a tracked task joined at shutdown under `shutdown_grace_period` (it does not hold the HTTP drain).
 - A plain `while let Some(Ok(msg)) = ws.next().await` loop already exits cleanly: at shutdown `next()` sends `1001 Going Away` and returns `None`.
 - On the send side, `select!` on `ws.shutdown_requested()` (a `'static` future, safe to hold across awaits); `ws.shutdown_token()` gives the token, `CLOSE_GOING_AWAY` the `1001` constant.

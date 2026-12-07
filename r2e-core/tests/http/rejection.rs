@@ -554,6 +554,49 @@ async fn custom_envelope_renders_an_opaque_rejection_itself() {
     assert_eq!(body["type"], "Opaque");
 }
 
+/// #1527: an envelope that re-wraps an opaque response (no passthrough)
+/// replaces its body but keeps its headers — a hand-built `401` with a
+/// `WWW-Authenticate` challenge still challenges. The headers describing the
+/// dropped body are not carried; the envelope's and the hub's own win.
+#[r2e_core::test]
+async fn non_passthrough_envelope_keeps_the_opaque_response_headers() {
+    let original = (
+        StatusCode::UNAUTHORIZED,
+        [
+            (WWW_AUTHENTICATE.as_str(), "Bearer realm=\"ws\""),
+            ("retry-after", "5"),
+            ("x-from", "response"),
+            ("x-both", "response"),
+            ("content-language", "fr"),
+            ("etag", "\"v1\""),
+        ],
+        "ticket required",
+    )
+        .into_response();
+    assert_eq!(original.headers()["content-type"], "text/plain; charset=utf-8");
+    let resp = Rejection::from(original)
+        .header(
+            r2e_core::http::header::HeaderName::from_static("x-both"),
+            HeaderValue::from_static("hub"),
+        )
+        .project::<Envelope>();
+
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(resp.headers()[WWW_AUTHENTICATE], "Bearer realm=\"ws\"");
+    assert_eq!(resp.headers()["x-from"], "response");
+    let both: Vec<_> = resp.headers().get_all("x-both").iter().collect();
+    assert_eq!(both, ["hub"], "the hub's header wins over the carried one");
+    assert_eq!(resp.headers()[RETRY_AFTER], "envelope", "the envelope's wins");
+    assert_eq!(resp.headers()["content-type"], "application/json");
+    assert!(resp.headers().get("content-language").is_none());
+    assert!(resp.headers().get("etag").is_none());
+
+    let (status, body) = json_parts(resp).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(body["type"], "Opaque");
+    assert_eq!(body["message"], "Unauthorized");
+}
+
 #[r2e_core::test]
 async fn hub_headers_are_added_unless_the_envelope_set_them() {
     let r = Rejection::unauthenticated()

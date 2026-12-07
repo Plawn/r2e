@@ -157,7 +157,10 @@ pub trait ErrorSchema {
 `rejection.project::<E>()` is the one projection step: it applies
 `E::status_of(kind)` when that differs from the default, honours
 `opaque_passthrough`, calls `E::from(rejection).into_http_response()` and adds
-the hub headers (the envelope's own header of the same name wins).
+the hub headers (the envelope's own header of the same name wins). An opaque
+response re-wrapped by a non-passthrough envelope loses its body but keeps its
+headers (a hand-built 401's `WWW-Authenticate` still reaches the client), minus
+those describing the dropped body (`Content-Type`, `Content-Length`, …).
 
 The quickest envelope is a derive: mark **one** variant `#[error(rejection)]`
 over a single `Rejection` field (or `#[error(transparent)]` over a `Rejection`

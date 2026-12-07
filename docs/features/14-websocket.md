@@ -450,7 +450,15 @@ WebSocket operations return `WsError` on failure:
 
 ## Guards on WebSocket Endpoints
 
-WebSocket endpoints support the same `#[guard]` attribute as HTTP handlers. Guards run before the upgrade, so a failing guard returns an HTTP error response (the WebSocket connection is never established):
+WebSocket endpoints support the same `#[guard]` attribute as HTTP handlers. Guards run before the upgrade, so a failing guard returns an HTTP error response (the WebSocket connection is never established).
+
+The handshake is judged before anything else: a request that is not a WebSocket upgrade — wrong method, no `Connection: upgrade`, no `Upgrade: websocket`, no `Sec-WebSocket-Key`, a `Sec-WebSocket-Version` other than 13 — is refused (400, in the app's error envelope) before pre-auth guards, the identity extractor and guards run, so an extractor with a side effect (a single-use ticket consumed on read) is never burned on it. A well-formed handshake on a connection that cannot be upgraded (an in-process `TestApp` request) runs the pipeline first and is then refused with 426, so guard and identity refusals stay testable without a live socket.
+
+```text
+handshake → pre-auth guards → identity → guards → params → (426 if no upgrade state) → upgrade
+```
+
+Example:
 
 ```rust
 #[ws("/admin")]
