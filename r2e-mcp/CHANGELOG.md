@@ -15,6 +15,20 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Added
+
+- `McpAuthorizer`, a bean the `McpServer` plugin provides (#1486): the `/mcp`
+  request check, for a REST API served next to the endpoint.
+  `authorize(&HeaderMap).await -> Result<McpPrincipal, Response>` runs what
+  the `/mcp` auth layer runs (`mcp.allowed-origins`, bearer/Basic read, the
+  `McpTokenValidator` bean, `enforce-azp` + per-client `allowed-scopes`,
+  `required-scopes`) and on refusal returns the `/mcp` response itself
+  (status, `WWW-Authenticate` challenges, OAuth body). The `/mcp` layer now
+  calls the same value, so the two cannot drift. Without `mcp.auth` the bean
+  is disabled and fails closed (503); `is_enabled()` tells. Exported from the
+  crate root and the MCP prelude; the plugin's `Provided` tuple gains the
+  element (consumers never name it).
+
 ### Fixed
 
 - `mcp.auth.roles-claim` (`ScopePolicy::roles_claim`) accepts a dotted path

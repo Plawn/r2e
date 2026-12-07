@@ -1,7 +1,7 @@
 ---
 topic: mcp-server
 features: mcp (`### In-process (loopback) transport`: mcp-loopback; `app.mcp()` test client: mcp-testing)
-tokens: ~15100
+tokens: ~15300
 requires: guards, security
 ---
 
@@ -1057,6 +1057,36 @@ against the app state — the HTTP contract (llm/security.md):
 
 Rejection → `McpError` by kind (401 → `Unauthorized`). Order per call: scope
 check → identity → guards → params → method.
+
+**REST routes judged like `/mcp` (`McpAuthorizer`).** The plugin provides the
+`/mcp` request check as a bean. `authorize(&HeaderMap).await` runs exactly what
+the endpoint runs (`mcp.allowed-origins`, bearer/Basic read, the
+`McpTokenValidator` bean, `enforce-azp` + per-client `allowed-scopes`,
+`required-scopes`) and returns `Ok(McpPrincipal)` or `Err(Response)` — the
+`/mcp` refusal itself (401/403/503, the `WWW-Authenticate` challenges with
+`resource_metadata`, the OAuth JSON body). Never copy the challenge-building
+code. Without `mcp.auth` the bean is disabled and fails closed (503, no
+challenge); `is_enabled()` tells.
+
+```rust
+use r2e::prelude::*;
+use r2e::http::{HeaderMap, Response};
+
+#[controller(path = "/api")]
+pub struct Api {
+    #[inject] auth: McpAuthorizer,
+}
+
+#[routes]
+impl Api {
+    #[get("/me")]
+    async fn me(&self, headers: HeaderMap) -> Result<String, Response> {
+        let principal = self.auth.authorize(&headers).await?;
+        Ok(principal.user.sub.clone())
+    }
+}
+# fn main() {}
+```
 
 **Struct-level identity (endpoint identity).** `#[inject(identity)]` /
 `#[inject(request)]` *fields* on the service struct follow the `#[controller]`

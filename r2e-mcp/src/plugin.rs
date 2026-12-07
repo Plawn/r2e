@@ -14,6 +14,7 @@ use rmcp::model::ProtocolVersion;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 
+use crate::auth::authorizer::McpAuthorizer;
 use crate::auth::config::McpAuthConfig;
 use crate::auth::setup::{build_auth, cors_layer, default_cors_origins, AuthInputs};
 use crate::auth::validator::McpTokenValidator;
@@ -538,7 +539,9 @@ impl Plugin for McpServer {
     /// The real coordination happens via [`McpServiceRegistry`] in plugin
     /// data. [`McpTokenValidator`] is a real bean so tests can pin it
     /// (`override_bean`) — auth off provides the inert
-    /// [`McpTokenValidator::disabled`].
+    /// [`McpTokenValidator::disabled`]. [`McpAuthorizer`] is the `/mcp`
+    /// request check itself, for app routes judged like the endpoint
+    /// (disabled — failing closed — without `mcp.auth`).
     ///
     /// [`McpSessions`] reaches every live MCP session (push list changes
     /// from a consumer, an admin endpoint, …); [`McpRegistry`] adds and
@@ -550,6 +553,7 @@ impl Plugin for McpServer {
     #[cfg(not(feature = "loopback"))]
     type Provided = (
         McpTokenValidator,
+        McpAuthorizer,
         McpResourceUpdates,
         McpSessions,
         McpRegistry,
@@ -557,6 +561,7 @@ impl Plugin for McpServer {
     #[cfg(feature = "loopback")]
     type Provided = (
         McpTokenValidator,
+        McpAuthorizer,
         McpResourceUpdates,
         McpSessions,
         McpRegistry,
@@ -590,6 +595,7 @@ impl Plugin for McpServer {
             tracing::info!("MCP server disabled (mcp.enabled = false); endpoint not mounted");
             return Ok(provided(
                 McpTokenValidator::disabled(),
+                McpAuthorizer::disabled(),
                 self.resource_updates,
                 McpSessions::default(),
                 McpRegistry::default(),
@@ -703,7 +709,7 @@ impl Plugin for McpServer {
         // Session id → session, shared by the auth layer and the identity
         // layer: whichever learns the caller's subject binds the session.
         let bindings = SessionBindings::default();
-        let (auth_layer, provided_validator, auth_slot, auth_routes, challenges, required_scopes, auth_resource, client_policy) =
+        let (auth_layer, provided_authorizer, provided_validator, auth_slot, auth_routes, challenges, required_scopes, auth_resource, client_policy) =
             match auth_cfg {
             Some(auth) => {
                 let artifacts = build_auth(AuthInputs {
@@ -726,6 +732,7 @@ impl Plugin for McpServer {
                 .await?;
                 (
                     Some(artifacts.layer),
+                    artifacts.authorizer,
                     artifacts.validator,
                     Some(artifacts.slot),
                     Some(artifacts.extra_routes),
@@ -737,6 +744,7 @@ impl Plugin for McpServer {
             }
             None => (
                 None,
+                McpAuthorizer::disabled(),
                 McpTokenValidator::disabled(),
                 None,
                 None,
@@ -1059,6 +1067,7 @@ impl Plugin for McpServer {
 
         Ok(provided(
             provided_validator,
+            provided_authorizer,
             self.resource_updates,
             sessions,
             members,
@@ -1072,6 +1081,7 @@ impl Plugin for McpServer {
 /// element is spelled once.
 fn provided(
     validator: McpTokenValidator,
+    authorizer: McpAuthorizer,
     updates: McpResourceUpdates,
     sessions: McpSessions,
     members: McpRegistry,
@@ -1079,6 +1089,7 @@ fn provided(
 ) -> <McpServer as Plugin>::Provided {
     (
         validator,
+        authorizer,
         updates,
         sessions,
         members,

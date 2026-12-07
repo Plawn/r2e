@@ -51,7 +51,8 @@ use rmcp::{ClientHandler, RoleClient, ServiceExt};
 pub use rmcp::model::CallToolRequestParams;
 
 use crate::auth::error::McpAuthError;
-use crate::auth::layer::{check_required_scopes, deposit_principal};
+use crate::auth::authorizer::check_required_scopes;
+use crate::auth::layer::deposit_principal;
 use crate::auth::{McpPrincipal, McpTokenValidator};
 use crate::handler::{Endpoint, R2eMcpHandler};
 use crate::identity::{rejected, run_scopes, IdentityState, McpCaller};
