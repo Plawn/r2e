@@ -2554,6 +2554,7 @@ dependencies = [
  "garde",
  "http",
  "jsonwebtoken",
+ "opentelemetry_sdk",
  "r2e",
  "r2e-openfga",
  "r2e-test",
