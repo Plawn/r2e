@@ -15,6 +15,18 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- `mcp.auth.roles-claim` (`ScopePolicy::roles_claim`) accepts a dotted path
+  (#1484). `roles-claim: realm_access.roles` — the natural Keycloak spelling —
+  used to look up a top-level claim literally named `realm_access.roles` and
+  silently read no role. The value is now resolved as: a top-level claim
+  literally named so (dots included) when the token carries one, then the
+  typed claims (`roles`, `scope`, `realm_access.roles`,
+  `resource_access.<id>.roles` — `roles-claim: roles`, the Entra recipe, read
+  nothing either), then the path walked through nested custom claims
+  (`app.authz.groups`). An absent claim still reads as no role.
+
 ## [0.15.1] - 2026-11-29
 
 ### Changed

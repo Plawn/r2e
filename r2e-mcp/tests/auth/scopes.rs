@@ -107,6 +107,85 @@ async fn roles_claim_replaces_the_default_sources() {
     assert_eq!(roles_of(&validator, &token).await, ["team-a", "team-b"]);
 }
 
+fn roles_claim(claim: &str) -> McpTokenValidator {
+    policy_validator(ScopePolicy {
+        roles_claim: Some(claim.into()),
+        ..ScopePolicy::default()
+    })
+}
+
+/// #1484: `roles-claim: realm_access.roles` (the natural Keycloak spelling)
+/// used to look up a top-level claim literally named so and read `[]`.
+#[r2e_core::test]
+async fn roles_claim_accepts_the_keycloak_realm_path() {
+    let token = test_jwt()
+        .token_builder("alice")
+        .roles(&["flat"])
+        .realm_roles(&["admin", "auditor"])
+        .build();
+    assert_eq!(
+        roles_of(&roles_claim("realm_access.roles"), &token).await,
+        ["admin", "auditor"]
+    );
+}
+
+#[r2e_core::test]
+async fn roles_claim_accepts_a_keycloak_client_path() {
+    let token = test_jwt()
+        .token_builder("alice")
+        .client_roles("my.api", &["uploader"])
+        .client_roles("other-api", &["ignored"])
+        .build();
+    assert_eq!(
+        roles_of(&roles_claim("resource_access.my.api.roles"), &token).await,
+        ["uploader"]
+    );
+}
+
+#[r2e_core::test]
+async fn roles_claim_named_roles_reads_the_typed_claim() {
+    // `roles` is a typed field of the claims, not a custom one: it must
+    // still be reachable by name (the Entra recipe is `roles-claim: roles`).
+    let token = test_jwt()
+        .token_builder("alice")
+        .roles(&["Task.Write"])
+        .realm_roles(&["not-merged"])
+        .build();
+    assert_eq!(
+        roles_of(&roles_claim("roles"), &token).await,
+        ["Task.Write"]
+    );
+}
+
+#[r2e_core::test]
+async fn roles_claim_walks_a_dotted_path_through_custom_claims() {
+    let token = test_jwt()
+        .token_builder("alice")
+        .claim("app", json!({ "authz": { "groups": ["team-a", "team-b"] } }))
+        .build();
+    assert_eq!(
+        roles_of(&roles_claim("app.authz.groups"), &token).await,
+        ["team-a", "team-b"]
+    );
+    // A path that leads nowhere reads nothing, like an absent claim.
+    assert!(roles_of(&roles_claim("app.authz.missing"), &token)
+        .await
+        .is_empty());
+}
+
+#[r2e_core::test]
+async fn a_claim_literally_named_with_dots_wins_over_the_path() {
+    let token = test_jwt()
+        .token_builder("alice")
+        .realm_roles(&["from-path"])
+        .claim("realm_access.roles", json!(["from-literal"]))
+        .build();
+    assert_eq!(
+        roles_of(&roles_claim("realm_access.roles"), &token).await,
+        ["from-literal"]
+    );
+}
+
 #[tokio::test]
 async fn client_roles_for_merges_keycloak_resource_access() {
     let token = test_jwt()

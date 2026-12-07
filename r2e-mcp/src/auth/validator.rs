@@ -214,7 +214,13 @@ pub struct ScopePolicy {
     /// default ladder: `scope` (string), then `scp` (string or array).
     pub scope_claim: Option<String>,
     /// Custom roles claim (`mcp.auth.roles-claim`), read as a string array
-    /// and REPLACING the default role sources.
+    /// (or a space-separated string) and REPLACING the default role sources.
+    ///
+    /// A claim name or a dotted path into nested claims
+    /// (`realm_access.roles`, `resource_access.<client>.roles`,
+    /// `app.authz.groups`). A top-level claim whose name literally contains
+    /// the dots wins when the token carries one; otherwise the path is
+    /// walked segment by segment.
     pub roles_claim: Option<String>,
     /// Merge Keycloak client roles (`resource_access.<id>.roles`) for this
     /// client id (`mcp.auth.client-roles-for`).
@@ -246,10 +252,11 @@ impl ScopePolicy {
     /// Default: the plain `roles` claim merged with Keycloak realm roles
     /// (`realm_access.roles`) — plus `resource_access.<client-roles-for>.roles`
     /// when configured. A configured `roles-claim` replaces the default
-    /// sources entirely.
+    /// sources entirely; it is a claim name or a dotted path (see
+    /// [`roles_claim`](Self::roles_claim)).
     pub fn roles(&self, claims: &StandardClaims) -> Vec<String> {
         let mut roles: Vec<String> = match &self.roles_claim {
-            Some(claim) => claims.get(claim).map(scope_values).unwrap_or_default(),
+            Some(claim) => claim_strings(claims, claim),
             None => {
                 let mut base = claims.roles.clone().unwrap_or_default();
                 merge_unique(&mut base, claims.realm_roles().iter().cloned());
@@ -280,6 +287,42 @@ fn scope_values(value: &serde_json::Value) -> Vec<String> {
             .collect(),
         _ => Vec::new(),
     }
+}
+
+/// The string values of the claim named — or reached by the dotted path —
+/// `name`.
+///
+/// Resolution order:
+/// 1. a custom claim whose name is literally `name` (dots included);
+/// 2. the typed claims [`StandardClaims`] keeps out of its `extra` map:
+///    `roles`, `scope`, `realm_access.roles`, `resource_access.<id>.roles`;
+/// 3. a dotted path walked through the custom claims (`app.authz.groups`).
+///
+/// Absent at every step ⇒ empty, exactly like an absent plain claim.
+fn claim_strings(claims: &StandardClaims, name: &str) -> Vec<String> {
+    if let Some(value) = claims.get(name) {
+        return scope_values(value);
+    }
+    match name {
+        "roles" => return claims.roles.clone().unwrap_or_default(),
+        "scope" => return claims.scopes().map(String::from).collect(),
+        "realm_access.roles" => return claims.realm_roles().to_vec(),
+        _ => {}
+    }
+    if let Some(client) = name
+        .strip_prefix("resource_access.")
+        .and_then(|rest| rest.strip_suffix(".roles"))
+    {
+        return claims.client_roles(client).to_vec();
+    }
+    let Some((head, rest)) = name.split_once('.') else {
+        return Vec::new();
+    };
+    let mut value = claims.get(head);
+    for segment in rest.split('.') {
+        value = value.and_then(|v| v.get(segment));
+    }
+    value.map(scope_values).unwrap_or_default()
 }
 
 fn merge_unique(into: &mut Vec<String>, items: impl Iterator<Item = String>) {

@@ -1,7 +1,7 @@
 ---
 topic: mcp-server
 features: mcp (`### In-process (loopback) transport`: mcp-loopback; `app.mcp()` test client: mcp-testing)
-tokens: ~15000
+tokens: ~15100
 requires: guards, security
 ---
 
@@ -1004,7 +1004,8 @@ cached 5s, IdP outages never; `opaque-cache-max-entries` 1024),
 RFC 6749 scope token per entry — `[openid, profile]`, never `["openid profile"]`;
 empty entries, spaces, `"`, `\` fail at boot), `scope-claim`
 (default `scope` then `scp`; Auth0 RBAC → `permissions`), `roles-claim`
-(default `roles` + Keycloak `realm_access.roles`), `client-roles-for`
+(default `roles` + Keycloak `realm_access.roles`; a name or a dotted path such
+as `realm_access.roles` — a claim literally named with the dots wins), `client-roles-for`
 (Keycloak `resource_access.<id>.roles`), `shim`, `registration-path`,
 `redirect-uri-allowlist` (single-client form), `public-clients`, `enforce-azp`, `extra-authorize-params` (map merged into every
 authorization request — Auth0 `audience`, Google `access_type=offline`;

@@ -239,8 +239,11 @@ pub struct McpAuthConfig {
     /// `scp`; Auth0 RBAC uses `permissions`).
     #[config(key = "scope-claim")]
     pub scope_claim: Option<String>,
-    /// Custom claim carrying the caller's roles (read as a string array).
-    /// Default: the `roles` claim merged with Keycloak's
+    /// Custom claim carrying the caller's roles (read as a string array),
+    /// REPLACING the default sources. A claim name or a dotted path into
+    /// nested claims (`realm_access.roles`, `resource_access.<id>.roles`,
+    /// `app.authz.groups`); a top-level claim literally named with the dots
+    /// wins when present. Default: the `roles` claim merged with Keycloak's
     /// `realm_access.roles`.
     #[config(key = "roles-claim")]
     pub roles_claim: Option<String>,

@@ -1700,7 +1700,7 @@ that is the point:
 | `required-scopes` | — | server-wide scope floor (403 below it) |
 | `scopes-supported` | `required-scopes` | advertised in the PRM and shim metadata |
 | `scope-claim` | `scope`, then `scp` | set `permissions` for Auth0 RBAC |
-| `roles-claim` | `roles` + `realm_access.roles` | custom claim REPLACES defaults |
+| `roles-claim` | `roles` + `realm_access.roles` | custom claim REPLACES defaults; a name or a dotted path (`realm_access.roles`, `resource_access.<id>.roles`, `app.authz.groups`) — a top-level claim literally named with the dots wins when present |
 | `client-roles-for` | — | merge Keycloak `resource_access.<id>.roles` |
 | `public-client-id`, `shim` | — / auto | shim on iff a client is declared; `shim: false` opts out |
 | `public-clients` | — | several pre-registered clients, chosen by redirect URIs (`client-id`, `redirect-uri-allowlist`, `scopes`, `allowed-scopes`); exclusive with `public-client-id` |
