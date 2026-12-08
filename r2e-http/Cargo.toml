@@ -30,6 +30,9 @@ serde = {workspace = true}
 # Never optional: `JsonError: From<serde_json::Error>` keeps the `Value`
 # paths composing with the façade (plans/json-codec-containment.md §1.3).
 serde_json = {workspace = true}
+# Error path only: names the field of a 422 (`Json::from_bytes`, #1507). Already
+# in every build through axum's own `json` feature — no new crate compiled.
+serde_path_to_error = {workspace = true}
 sonic-rs = {workspace = true, optional = true}
 # Only to downcast a receive error to the protocol crate's `Capacity` variant
 # (`ws::is_message_too_big`); axum re-exports no typed view of it.

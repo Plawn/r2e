@@ -226,8 +226,8 @@ pub(super) enum Projection {
     Probe(Box<syn::Type>),
     /// The application projection (`ErrorProjector` bean, else `HttpError`).
     /// Used when the error type cannot be named as a type argument (`impl
-    /// Trait` outside a `Result`'s success type), for SSE/WS endpoints, and
-    /// for infallible handlers.
+    /// Trait` outside a `Result`'s success type), for WS endpoints, for SSE
+    /// endpoints returning a bare stream, and for infallible handlers.
     Default,
 }
 
@@ -255,6 +255,17 @@ impl Projection {
                     Self::Default
                 }
             }
+        }
+    }
+
+    /// For an `#[sse]` method: its `E` when it returns `Result<S, E>`
+    /// (see [`sse_returns_result`]), the application projection for a bare
+    /// stream — whose type is never an envelope, so it is not probed.
+    pub(super) fn for_sse(sig: &syn::Signature) -> Self {
+        if sse_returns_result(sig) {
+            Self::for_signature(sig)
+        } else {
+            Self::Default
         }
     }
 
@@ -312,6 +323,20 @@ fn peel_type(mut ty: &syn::Type) -> &syn::Type {
             syn::Type::Group(g) => ty = &g.elem,
             _ => return ty,
         }
+    }
+}
+
+/// Whether an `#[sse]` method is fallible: declared `-> Result<S, E>`, read
+/// syntactically like [`result_error_type`] (an alias such as a crate's own
+/// `Result<S>` is not resolved and is treated as a stream type).
+///
+/// A fallible method refuses before the stream opens: `Err(e)` is rendered
+/// the way a verb route renders it (`IntoResponse`), `Ok(stream)` gets the
+/// shutdown terminator and the keep-alive.
+pub(super) fn sse_returns_result(sig: &syn::Signature) -> bool {
+    match &sig.output {
+        syn::ReturnType::Default => false,
+        syn::ReturnType::Type(_, ty) => result_error_type(ty).is_some(),
     }
 }
 
@@ -1477,6 +1502,10 @@ fn generate_single_handler(def: &RoutesImplDef, rm: &RouteMethod) -> TokenStream
 ///
 /// Same pipeline as an HTTP route minus interceptors and `#[managed]`; the
 /// stream is wrapped in the shutdown terminator and the keep-alive policy.
+///
+/// A method returning `Result<S, E>` (#1508) answers `Err(e)` as `e`'s own
+/// response, before any stream exists, and projects the pipeline's rejections
+/// through `E` when it is an envelope — both exactly as a verb route does.
 fn generate_sse_handler(def: &RoutesImplDef, sm: &SseMethod) -> TokenStream {
     let krate = r2e_core_path();
     let controller_name = &def.controller_name;
@@ -1494,7 +1523,7 @@ fn generate_sse_handler(def: &RoutesImplDef, sm: &SseMethod) -> TokenStream {
         fn_ident,
         &plan,
         sm.member.identity_param.as_ref(),
-        Projection::Default,
+        Projection::for_sse(&sm.member.fn_item.sig),
     );
 
     let all_params = extract_sig_params(&sm.member.fn_item.sig);
@@ -1526,6 +1555,21 @@ fn generate_sse_handler(def: &RoutesImplDef, sm: &SseMethod) -> TokenStream {
                 )
         },
         SseKeepAlive::Disabled => quote! { #krate::http::response::Sse::new(__stream) },
+    };
+
+    // `Result<S, E>`: the refusal is the handler's error rendered as on a
+    // verb route (no stream, no keep-alive); only `Ok` reaches the wrapper.
+    let stream = if sse_returns_result(&sm.member.fn_item.sig) {
+        quote! {
+            match #call {
+                ::core::result::Result::Ok(__stream) => __stream,
+                ::core::result::Result::Err(__err) => {
+                    return #krate::http::response::IntoResponse::into_response(__err);
+                }
+            }
+        }
+    } else {
+        call
     };
 
     let has_body = !extracted.is_empty();
@@ -1576,7 +1620,7 @@ fn generate_sse_handler(def: &RoutesImplDef, sm: &SseMethod) -> TokenStream {
             #params
             #body_sink
             #validation
-            let __stream = #krate::web::sse::until_shutdown(#call, __r2e_shutdown);
+            let __stream = #krate::web::sse::until_shutdown(#stream, __r2e_shutdown);
             #krate::http::response::IntoResponse::into_response(#keep_alive)
         }
     }
