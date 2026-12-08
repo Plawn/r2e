@@ -216,6 +216,23 @@ Handlers that want to inspect a raw rejection themselves can take
 `FormRejection` and `JsonRejection` are re-exported from `r2e::http` (and
 `r2e::http::rejection`).
 
+### Optional JSON body
+
+`body: Option<Json<T>>` makes the body optional. What decides is the
+`Content-Type` header, exactly as with axum's `Option<Json<T>>`:
+
+| Request | Handler sees |
+|---|---|
+| no `Content-Type` header | `None` (bytes sent without the header are not read) |
+| `Content-Type: application/json` (or `…+json`) | `Some(Json(..))`, or the body's rejection: 400 for malformed JSON and for an empty body, 422 for the wrong shape |
+| any other `Content-Type` (`text/plain`, a form, …) | 415, the same rejection `Json<T>` answers |
+
+Until `r2e-http` 0.7 the last row was `None` too, so a client posting
+`text/plain` got a success with its body ignored. A route that really wants to
+accept any content type and look at JSON only when it is announced takes the
+raw parts instead: `headers: HeaderMap, body: Bytes`, then
+`Json::<T>::from_bytes(&body)` when the header says JSON.
+
 ### Usage in a handler
 
 ```rust

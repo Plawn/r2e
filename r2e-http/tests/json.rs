@@ -143,29 +143,63 @@ async fn non_json_content_types_are_rejected_with_415() {
     }
 }
 
+async fn extract_optional(
+    content_type: Option<&str>,
+    body: &'static str,
+) -> Result<Option<u32>, JsonRejection> {
+    <Json<u32> as OptionalFromRequest<()>>::from_request(request(content_type, body), &())
+        .await
+        .map(|json| json.map(Json::into_inner))
+}
+
 #[tokio::test]
 async fn optional_json_is_none_without_content_type_and_parsed_with_it() {
-    let none = <Json<u32> as OptionalFromRequest<()>>::from_request(request(None, "7"), &())
-        .await
-        .unwrap();
-    assert!(none.is_none());
+    // No header: `None`, whether or not bytes were sent (they are not read).
+    assert_eq!(extract_optional(None, "").await.unwrap(), None);
+    assert_eq!(extract_optional(None, "7").await.unwrap(), None);
+    assert_eq!(extract_optional(None, "@not json").await.unwrap(), None);
 
-    let some = <Json<u32> as OptionalFromRequest<()>>::from_request(
-        request(Some("application/json"), "7"),
-        &(),
-    )
-    .await
-    .unwrap();
-    assert_eq!(some.map(Json::into_inner), Some(7));
+    for ct in ["application/json", "application/merge-patch+json"] {
+        assert_eq!(extract_optional(Some(ct), "7").await.unwrap(), Some(7));
+    }
 
     // A bad body is still a rejection, not `None`.
-    let bad = <Json<u32> as OptionalFromRequest<()>>::from_request(
-        request(Some("application/json"), "\"x\""),
-        &(),
-    )
-    .await
-    .unwrap_err();
+    let bad = extract_optional(Some("application/json"), "\"x\"")
+        .await
+        .unwrap_err();
     assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+}
+
+/// #1509: a `Content-Type` that is present and not JSON is the 415 the
+/// non-optional extractor answers — not `None` with the body dropped.
+#[tokio::test]
+async fn optional_json_rejects_a_present_non_json_content_type_with_415() {
+    for ct in ["text/plain", "application/x-www-form-urlencoded", "json", ""] {
+        for body in ["", "7"] {
+            let optional = extract_optional(Some(ct), body).await.unwrap_err();
+            assert!(
+                matches!(optional, JsonRejection::MissingContentType),
+                "{ct:?} {body:?}: {optional:?}"
+            );
+            assert_eq!(optional.status(), StatusCode::UNSUPPORTED_MEDIA_TYPE);
+
+            let required = extract(Some(ct), body).await.unwrap_err();
+            assert_eq!(optional.status(), required.status());
+            assert_eq!(optional.body_text(), required.body_text());
+        }
+    }
+}
+
+/// A JSON content type with nothing behind it is a malformed body (400), as
+/// with `Json<T>`: the header promised a document.
+#[tokio::test]
+async fn optional_json_with_json_header_and_empty_body_is_400() {
+    let empty = extract_optional(Some("application/json"), "")
+        .await
+        .unwrap_err();
+    assert_eq!(empty.status(), StatusCode::BAD_REQUEST);
+    let required = extract(Some("application/json"), "").await.unwrap_err();
+    assert_eq!(empty.status(), required.status());
 }
 
 #[tokio::test]

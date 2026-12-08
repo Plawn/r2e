@@ -315,8 +315,16 @@ where
     }
 }
 
-/// `Option<Json<T>>`: `None` when the request carries no JSON content type,
-/// otherwise the same as `Json<T>` (a bad body is still a rejection).
+/// `Option<Json<T>>`, with the split the backend's own `Json` makes:
+///
+/// | request | result |
+/// |---|---|
+/// | no `Content-Type` header | `None` — the body, if any, is not read |
+/// | a JSON `Content-Type` | the same as `Json<T>`: `Some`, or the body's rejection (an empty body is a 400, not `None`) |
+/// | any other `Content-Type` | [`JsonRejection::MissingContentType`] (415), as `Json<T>` answers |
+///
+/// A client that announces a body the route cannot read is told so, instead
+/// of seeing a success that silently ignored what it sent.
 impl<T, S> axum::extract::OptionalFromRequest<S> for Json<T>
 where
     T: DeserializeOwned,
@@ -325,13 +333,12 @@ where
     type Rejection = JsonRejection;
 
     async fn from_request(req: Request, state: &S) -> Result<Option<Self>, Self::Rejection> {
-        if !is_json_content_type(req.headers()) {
+        if !req.headers().contains_key(CONTENT_TYPE) {
             return Ok(None);
         }
-        let bytes = <Bytes as FromRequest<S>>::from_request(req, state)
+        <Self as FromRequest<S>>::from_request(req, state)
             .await
-            .map_err(JsonRejection::from_bytes_rejection)?;
-        Self::from_bytes(&bytes).map(Some)
+            .map(Some)
     }
 }
 

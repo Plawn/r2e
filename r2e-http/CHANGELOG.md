@@ -15,6 +15,21 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Breaking
+
+- `Option<Json<T>>` rejects a `Content-Type` that is present and not JSON with
+  `415 Unsupported Media Type` (#1509), the rejection `Json<T>` answers
+  (`JsonRejection::MissingContentType`) and what axum's own `Option<Json<T>>`
+  does. It used to yield `None` for any request without a JSON content type,
+  so a `POST` with `Content-Type: text/plain` succeeded with its body silently
+  ignored. Unchanged: no `Content-Type` header at all is still `None` (bytes
+  sent without the header are not read), and a JSON content type with an empty
+  or malformed body is still a `400`. No signature changes — this is a
+  client-visible behaviour change. A route that relied on the old behaviour
+  (accept any content type, read JSON only when announced) takes
+  `headers: HeaderMap, body: Bytes` and calls `Json::<T>::from_bytes(&body)`
+  itself when the header says JSON.
+
 ## [0.7.2] - 2026-11-29
 
 ### Added

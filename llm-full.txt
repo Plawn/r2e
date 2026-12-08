@@ -2591,7 +2591,7 @@ Alongside `&self`:
 | `Path(id): Path<u64>` | URL path parameter |
 | `Query(params): Query<T>` | Query string (T: Deserialize) |
 | `Json(body): Json<T>` | JSON body (auto-validated if T: garde::Validate) |
-| `body: Option<Json<T>>` | `None` when the request has no JSON content type; a malformed JSON body is still a 400 |
+| `body: Option<Json<T>>` | `None` only when the request has no `Content-Type` header; a non-JSON `Content-Type` is a 415 (as with `Json<T>` and axum), a malformed or empty JSON body is still a 400 |
 | `body: String` / `body: Bytes` | Raw body as UTF-8 text / bytes |
 | `params: MyParams` | `#[derive(Params)]` aggregation (`#[param(path)]`/`#[query]`/`#[header]`; unattributed fields = query, `#[serde(rename…)]` honoured) |
 | `#[inject(identity)] user: AuthenticatedUser` | Identity from JWT (`Option<T>` = adaptive) |
