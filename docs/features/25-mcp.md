@@ -976,6 +976,46 @@ AppBuilder::new()
   control — whoever knows the name can call; put access rules in `visible`,
   guards or scopes. An unlisted session-private member still shadows its
   registry namesake.
+- **A decision over the whole list.** `listed` is asked per member, with no
+  view of the others. When the list decision is a ranking (the top N by
+  usage) or needs something resolved once per request rather than once per
+  member (the caller behind the token), override `listed_all` instead — it
+  is called **once per list request** with every member the list would
+  otherwise carry and returns one `bool` per member:
+
+  ```rust
+  fn listed_all(&self, members: &[McpMember<'_>], view: &McpView<'_>) -> Vec<bool> {
+      let usage = self.usage.of(view.subject());          // once per list
+      let mut ranked: Vec<usize> = (0..members.len()).collect();
+      ranked.sort_by_key(|&i| std::cmp::Reverse(usage.count(members[i].name())));
+      let mut keep = vec![false; members.len()];
+      for &i in ranked.iter().take(20) {
+          keep[i] = true;
+      }
+      keep
+  }
+  ```
+
+  - `members` is one family per call (`tools/list`, `resources/list`,
+    `resources/templates/list` or `prompts/list`), in list order — the
+    session's members, then the registry's — after groups, `visible`,
+    shadowing and `mcp.auth.filter-members`: exactly what the list would
+    show if every answer were `true`. It is not called when that is empty.
+  - The default asks `listed` about each member, so a per-member filter
+    needs no change. An override replaces `listed` (nothing else calls it).
+  - A result shorter than `members` leaves the uncovered members out; extra
+    entries are ignored.
+  - **Pagination.** Under `mcp.page-size` the hook always sees the **whole**
+    list, never a page: each page request recomputes the list, calls
+    `listed_all` once, and cuts the page from the result. Keep the decision
+    stable between pages — a result that differs changes the list the cursor
+    fingerprints, so the cursor is refused (`-32602`) and the client restarts
+    from the first page; two pages are never cut from two different
+    decisions.
+  - Same contract as `listed`: synchronous, no I/O, curation only — every
+    member handed to it still answers by name. `subscriptions/listen` serves
+    no list (it forwards `list_changed` and resource updates, the latter
+    checked with `visible`), so it never calls either method.
 - `visible` is synchronous and on the hot path (once per member per list):
   no I/O, no locks held across calls. Resolve what it needs upstream — an
   HTTP layer or a loopback `.extension(..)`, `session_init` — and read it

@@ -1,7 +1,7 @@
 ---
 topic: mcp-server
 features: mcp (`### In-process (loopback) transport`: mcp-loopback; `app.mcp()` test client: mcp-testing)
-tokens: ~15400
+tokens: ~15700
 requires: guards, security
 ---
 
@@ -790,6 +790,40 @@ b.provide(PlanFilter)                                      // the filter is a be
   members reached by a name the client learns elsewhere), **not** access
   control: anyone who knows the name can call. An unlisted session-private
   member still shadows its registry namesake.
+- **Whole-list decision** (a ranking such as "top N by usage", or state to
+  resolve once per request instead of once per member): override
+  `listed_all(&self, members: &[McpMember<'_>], view: &McpView<'_>) ->
+  Vec<bool>` — called **once per list request**, one family per call, with
+  every member the list would otherwise carry (after groups, `visible`,
+  shadowing and `mcp.auth.filter-members`), in list order; return one `bool`
+  per member (a shorter result leaves the rest out). The default calls
+  `listed` per member; an override replaces it. Under `mcp.page-size` it
+  always receives the whole list, once per page request — keep the answer
+  stable between pages, a different one invalidates the cursor (-32602). Do
+  not cache per-list state in the filter behind a lock to work around
+  per-member `listed`: use `listed_all`.
+
+  ```rust
+  # #[derive(Clone)]
+  # pub struct TopTools;
+  impl McpViewFilter for TopTools {
+      fn visible(&self, _member: McpMember<'_>, _view: &McpView<'_>) -> bool {
+          true
+      }
+
+      fn listed_all(&self, members: &[McpMember<'_>], _view: &McpView<'_>) -> Vec<bool> {
+          // Rank once over the whole list: here, the 20 first names.
+          let mut ranked: Vec<usize> = (0..members.len()).collect();
+          ranked.sort_by_key(|&i| members[i].name());
+          let mut keep = vec![false; members.len()];
+          for &i in ranked.iter().take(20) {
+              keep[i] = true;
+          }
+          keep
+      }
+  }
+  # fn main() {}
+  ```
 - Nothing is pushed when the filter's answer changes: call
   `McpSession::notify_list_changed()` (via `McpSessions`) for the sessions
   concerned. A missing filter bean is a boot panic.

@@ -794,6 +794,219 @@ async fn unlisting_works_on_the_loopback() {
     assert_eq!(result.is_error, Some(false));
 }
 
+// ── A decision over the whole list, once per list request (#1485) ──────────
+
+/// Keeps the `top` most used members of each list — a ranking, which no
+/// per-member predicate can express — and records every `listed_all` call
+/// with the members it was handed.
+#[derive(Clone, Default)]
+struct TopUsed {
+    top: Arc<Mutex<usize>>,
+    usage: Arc<Mutex<std::collections::HashMap<String, u32>>>,
+    hidden: Arc<Mutex<HashSet<String>>>,
+    /// One entry per `listed_all` call: the names it was asked about.
+    builds: Arc<Mutex<Vec<Vec<String>>>>,
+    /// `listed` calls: none, the override replaces it.
+    per_member: Arc<Mutex<usize>>,
+}
+
+impl TopUsed {
+    fn new(top: usize, usage: &[(&str, u32)]) -> Self {
+        let filter = TopUsed::default();
+        *filter.top.lock().unwrap() = top;
+        filter.set_usage(usage);
+        filter
+    }
+
+    fn set_usage(&self, usage: &[(&str, u32)]) {
+        *self.usage.lock().unwrap() = usage
+            .iter()
+            .map(|(name, count)| (name.to_string(), *count))
+            .collect();
+    }
+
+    fn builds(&self) -> Vec<Vec<String>> {
+        self.builds.lock().unwrap().clone()
+    }
+}
+
+impl McpViewFilter for TopUsed {
+    fn visible(&self, member: McpMember<'_>, _view: &McpView<'_>) -> bool {
+        !self.hidden.lock().unwrap().contains(member.name())
+    }
+
+    fn listed(&self, _member: McpMember<'_>, _view: &McpView<'_>) -> bool {
+        *self.per_member.lock().unwrap() += 1;
+        true
+    }
+
+    fn listed_all(&self, members: &[McpMember<'_>], _view: &McpView<'_>) -> Vec<bool> {
+        self.builds
+            .lock()
+            .unwrap()
+            .push(members.iter().map(|m| m.name().to_owned()).collect());
+        // The state a real filter resolves once per list.
+        let usage = self.usage.lock().unwrap();
+        let used = |index: usize| usage.get(members[index].name()).copied().unwrap_or(0);
+        let mut ranked: Vec<usize> = (0..members.len()).collect();
+        ranked.sort_by_key(|&index| (std::cmp::Reverse(used(index)), members[index].name()));
+        let mut keep = vec![false; members.len()];
+        for &index in ranked.iter().take(*self.top.lock().unwrap()) {
+            keep[index] = true;
+        }
+        keep
+    }
+}
+
+async fn ranked(filter: TopUsed, plugin: McpServer) -> App {
+    let app = boot!(
+        AppBuilder::new().provide(filter),
+        plugin.view_filter::<TopUsed>()
+    );
+    app.registry
+        .edit(|edit| {
+            for name in ["alpha", "beta", "gamma"] {
+                edit.add_tool(echoing(echo(name), name))?;
+            }
+            edit.add_resource(
+                DynamicResource::new("reg://notes", "notes")
+                    .handler(|_call: ResourceCall| async { "notes" }),
+            )?;
+            edit.add_resource(
+                DynamicResource::new("reg://{doc}", "doc")
+                    .handler(|call: ResourceCall| async move { call.variables["doc"].clone() }),
+            )?;
+            edit.add_prompt(
+                DynamicPrompt::new("extra")
+                    .handler(|_p: EchoIn, _call: PromptCall| async { "extra" }),
+            )
+        })
+        .unwrap();
+    app
+}
+
+#[r2e_core::test]
+async fn a_whole_list_decision_is_taken_once_per_list_request() {
+    // `gamma` is the most used tool, and hidden: a member that does not
+    // exist is not ranked.
+    let filter = TopUsed::new(2, &[("gamma", 9), ("alpha", 5), ("audit", 3), ("ping", 1)]);
+    filter.hidden.lock().unwrap().insert("gamma".into());
+    let App { router, .. } = ranked(filter.clone(), McpServer::new()).await;
+    let a = initialize(&router, "/mcp").await;
+    let sa = Some(a.as_str());
+
+    // Four candidates, one `listed_all` call, handed the whole list in list
+    // order (the session's members, then the registry's) — not the hidden
+    // `gamma`, not `secret` (its group is off).
+    assert_eq!(listed(&router, sa, &[], "tools").await, ["alpha", "audit"]);
+    assert_eq!(filter.builds(), [["ping", "audit", "alpha", "beta"]]);
+
+    // One call per list request, whatever the family.
+    assert_eq!(
+        listed(&router, sa, &[], "resources").await,
+        ["reg://notes", "staff://handbook"]
+    );
+    assert_eq!(
+        listed(&router, sa, &[], "templates").await,
+        ["reg://{doc}", "staff://people/{name}"]
+    );
+    assert_eq!(listed(&router, sa, &[], "prompts").await, ["brief", "extra"]);
+    assert_eq!(
+        filter.builds()[1..],
+        [
+            vec!["staff://handbook", "reg://notes"],
+            vec!["staff://people/{name}", "reg://{doc}"],
+            vec!["brief", "extra"],
+        ]
+    );
+
+    // The override replaces the per-member question.
+    assert_eq!(*filter.per_member.lock().unwrap(), 0);
+
+    // Curation only: a member ranked out still answers by name, a lookup
+    // asks nothing of `listed_all`.
+    assert_eq!(text_of(&call(&router, sa, &[], "beta").await), "beta:x");
+    assert_eq!(filter.builds().len(), 4);
+
+    // Nothing left to decide about: not called.
+    filter
+        .hidden
+        .lock()
+        .unwrap()
+        .extend(["brief".to_string(), "extra".to_string()]);
+    assert!(listed(&router, sa, &[], "prompts").await.is_empty());
+    assert_eq!(filter.builds().len(), 4);
+}
+
+#[r2e_core::test]
+async fn a_whole_list_decision_sees_the_full_list_on_every_page() {
+    let filter = TopUsed::new(3, &[("alpha", 5), ("audit", 3), ("ping", 1)]);
+    let App { router, .. } = ranked(filter.clone(), McpServer::new().with_page_size(2)).await;
+    let a = initialize(&router, "/mcp").await;
+    let sa = Some(a.as_str());
+    let page = |cursor: Option<String>| {
+        let router = router.clone();
+        async move {
+            let params = cursor.map_or_else(|| json!({}), |cursor| json!({ "cursor": cursor }));
+            rpc(&router, sa, &[], "tools/list", params).await
+        }
+    };
+    let names = |message: &Value| -> Vec<String> {
+        message["result"]["tools"]
+            .as_array()
+            .unwrap_or_else(|| panic!("no tools in {message}"))
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap().to_owned())
+            .collect()
+    };
+
+    // Three kept out of five, two per page: the pages are cut from the
+    // decision, each page request takes it once over the full list.
+    let first = page(None).await;
+    assert_eq!(names(&first), ["ping", "audit"]);
+    let cursor = first["result"]["nextCursor"].as_str().unwrap().to_owned();
+    let second = page(Some(cursor)).await;
+    assert_eq!(names(&second), ["alpha"]);
+    assert!(second["result"]["nextCursor"].is_null(), "{second}");
+    let all = ["ping", "audit", "alpha", "beta", "gamma"];
+    assert_eq!(filter.builds(), [all, all]);
+
+    // A decision that changes between two pages changes the list the cursor
+    // was issued for: refused, the client restarts from the first page.
+    let first = page(None).await;
+    let cursor = first["result"]["nextCursor"].as_str().unwrap().to_owned();
+    filter.set_usage(&[("beta", 9), ("gamma", 8), ("alpha", 5)]);
+    let stale = page(Some(cursor)).await;
+    assert_eq!(stale["error"]["code"], -32602, "{stale}");
+    assert_eq!(names(&page(None).await), ["alpha", "beta"]);
+}
+
+/// Answers for the first member only.
+#[derive(Clone)]
+struct FirstOnly;
+
+impl McpViewFilter for FirstOnly {
+    fn visible(&self, _member: McpMember<'_>, _view: &McpView<'_>) -> bool {
+        true
+    }
+
+    fn listed_all(&self, _members: &[McpMember<'_>], _view: &McpView<'_>) -> Vec<bool> {
+        vec![true]
+    }
+}
+
+#[r2e_core::test]
+async fn a_short_whole_list_answer_leaves_the_rest_out() {
+    let App { router, .. } = boot!(
+        AppBuilder::new().provide(FirstOnly),
+        McpServer::new().view_filter::<FirstOnly>()
+    );
+    let a = initialize(&router, "/mcp").await;
+    let sa = Some(a.as_str());
+    assert_eq!(listed(&router, sa, &[], "tools").await, ["ping"]);
+    assert_eq!(text_of(&call(&router, sa, &[], "audit").await), "audited");
+}
+
 #[r2e_core::test]
 #[should_panic(expected = "no `")]
 async fn a_view_filter_without_its_bean_aborts_startup() {

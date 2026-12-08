@@ -43,6 +43,20 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   keys, so a token signed by a brand-new key is not refused with 401 for
   10 s after the last read.
 
+- `McpViewFilter::listed_all(&self, members: &[McpMember<'_>], view:
+  &McpView<'_>) -> Vec<bool>` (#1485): the list decision taken **once per
+  list request** over the whole list, for a filter that ranks (the top N by
+  usage) or resolves its caller once per list instead of once per member.
+  `members` is one family per call — everything `tools/list`,
+  `resources/list`, `resources/templates/list` or `prompts/list` would
+  otherwise carry, after groups, `visible`, shadowing and
+  `mcp.auth.filter-members`, in list order; the result is one `bool` per
+  member. A provided method: the default asks `listed` about each member, so
+  existing filters compile and behave unchanged. Under `mcp.page-size` it
+  receives the whole list on every page request, and a decision that changes
+  between two pages invalidates the cursor (`-32602`). Lookups by name are
+  not concerned (`visible` only).
+
 ### Changed
 
 - The `mcp.auth.allowed-algorithms` default (RS256, ES256, PS256) now comes
