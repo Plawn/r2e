@@ -7225,6 +7225,18 @@ async fn run_thread(
   There is no way to add **headers** to a loopback session, by decision:
   extensions are the one carrier of caller context (typed, unreachable from
   the network). `app.mcp()` has the same `.extension(value)` in tests.
+- A session id you do not choose: `loopback.session_auto().identity(..)
+  .extension(ThreadId(id)).connect().await?` — the endpoint draws the id (a
+  random v4 UUID from the generator of HTTP session ids: unguessable, never
+  shared with a live session — one draw per connect, a taken id is
+  `SessionInUse` like a chosen one), read back with `session.id()`. Use it whenever
+  the id that matters to handlers (a chat thread, a service key) may be
+  carried by several live sessions at once, e.g. a tool that calls back into
+  the thread carrying it: an id names ONE live session (`SessionInUse`
+  otherwise). Carry the logical id as an extension
+  (`call.extension::<ThreadId>()`); do not fabricate unique ids
+  (`"{thread}#{n}"`) and do not use `session(id)` with an id that can be
+  reopened while held.
 - The synthesized request is `POST {mcp.path}` with `Mcp-Session-Id` and,
   for `Bearer(token)`, `Authorization: Bearer {token}` (with or without
   `mcp.auth`; a token that is not a valid header value is `Unauthorized`);
@@ -7438,6 +7450,40 @@ b.provide(PlanFilter)                                      // the filter is a be
   members reached by a name the client learns elsewhere), **not** access
   control: anyone who knows the name can call. An unlisted session-private
   member still shadows its registry namesake.
+- **Whole-list decision** (a ranking such as "top N by usage", or state to
+  resolve once per request instead of once per member): override
+  `listed_all(&self, members: &[McpMember<'_>], view: &McpView<'_>) ->
+  Vec<bool>` — called **once per list request**, one family per call, with
+  every member the list would otherwise carry (after groups, `visible`,
+  shadowing and `mcp.auth.filter-members`), in list order; return one `bool`
+  per member (a shorter result leaves the rest out). The default calls
+  `listed` per member; an override replaces it. Under `mcp.page-size` it
+  always receives the whole list, once per page request — keep the answer
+  stable between pages, a different one invalidates the cursor (-32602). Do
+  not cache per-list state in the filter behind a lock to work around
+  per-member `listed`: use `listed_all`.
+
+  ```rust
+  # #[derive(Clone)]
+  # pub struct TopTools;
+  impl McpViewFilter for TopTools {
+      fn visible(&self, _member: McpMember<'_>, _view: &McpView<'_>) -> bool {
+          true
+      }
+
+      fn listed_all(&self, members: &[McpMember<'_>], _view: &McpView<'_>) -> Vec<bool> {
+          // Rank once over the whole list: here, the 20 first names.
+          let mut ranked: Vec<usize> = (0..members.len()).collect();
+          ranked.sort_by_key(|&i| members[i].name());
+          let mut keep = vec![false; members.len()];
+          for &i in ranked.iter().take(20) {
+              keep[i] = true;
+          }
+          keep
+      }
+  }
+  # fn main() {}
+  ```
 - Nothing is pushed when the filter's answer changes: call
   `McpSession::notify_list_changed()` (via `McpSessions`) for the sessions
   concerned. A missing filter bean is a boot panic.

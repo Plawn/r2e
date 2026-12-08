@@ -622,7 +622,7 @@ interceptors):
 | Transport | Crate feature | Opens a session by | Identity |
 |---|---|---|---|
 | Streamable HTTP (default) | `mcp` | `POST {mcp.path}` + `initialize` | `mcp.auth` bearer / Basic, struct-level `#[inject(identity)]` per request |
-| In-process loopback | `mcp-loopback` (r2e-mcp `loopback`) | `McpLoopback::connect(id, identity)` / `.session(id)…connect()` | resolved once at connect, carried by every message |
+| In-process loopback | `mcp-loopback` (r2e-mcp `loopback`) | `McpLoopback::connect(id, identity)` / `.session(id)…connect()` / `.session_auto()…connect()` | resolved once at connect, carried by every message |
 
 The loopback transport is for code running *inside* the app that needs to call
 its own tools as an MCP client — an agent loop, one session per agent thread —
@@ -708,6 +708,45 @@ carries, so they read exactly like an HTTP layer's: `ToolCall::extension::<T>()`
 first. Identity is not an extension: an `McpPrincipal` passed to
 `.extension(..)` is dropped, only `.identity(..)` authenticates the session.
 `connect(id, identity)` stays as the short form without extensions.
+
+**A session id you do not choose — `session_auto()`.** An id names exactly
+one live session: opening a held id is `SessionInUse`, including from inside
+a call that session is carrying. So an id that *means* something to the
+handlers (a chat thread, a service key) cannot be the session id as soon as
+two sessions stand for the same thing at once — a tool that calls back into
+the thread carrying it. Do not fabricate unique ids (`thread#1`, `thread#2`)
+to get around it: let the endpoint draw the id, and carry the logical id as
+an extension.
+
+```rust
+#[derive(Clone)]
+pub struct ThreadId(pub String);
+
+let session = loopback
+    .session_auto()                                   // the endpoint draws the id
+    .identity(LoopbackIdentity::Principal(principal))
+    .extension(ThreadId(thread.to_owned()))           // what the handlers read
+    .connect()
+    .await?;
+
+// In a member:
+let thread = call.extension::<ThreadId>();            // the logical id
+let session = call.session_id();                      // the drawn transport id
+```
+
+- `session_auto()` returns the same builder as `session(id)`: `.identity(..)`,
+  `.extension(..)`, `.connect()`.
+- The id is drawn at `connect()` by the generator the HTTP transport names
+  its sessions with (a random v4 UUID): as unguessable as an
+  `Mcp-Session-Id`, and indistinguishable from one. It is claimed like a
+  chosen id, so it is never shared with a live session — HTTP or loopback,
+  drawn or chosen. One id is drawn per connect: a drawn id that is already
+  taken (unreachable in practice) is `LoopbackError::SessionInUse`, like a
+  chosen one.
+- Read it from `LoopbackSession::id()`; it is what `ToolCall::session_id()`,
+  `McpView::session_id()` and `McpSessions::get(id)` use. Any number of live
+  sessions may carry the same logical id — nothing in R2E keys on an
+  extension.
 
 Custom **headers** are deliberately not settable on a loopback session: a
 header is the network's encoding of context an in-process caller already
@@ -976,6 +1015,46 @@ AppBuilder::new()
   control — whoever knows the name can call; put access rules in `visible`,
   guards or scopes. An unlisted session-private member still shadows its
   registry namesake.
+- **A decision over the whole list.** `listed` is asked per member, with no
+  view of the others. When the list decision is a ranking (the top N by
+  usage) or needs something resolved once per request rather than once per
+  member (the caller behind the token), override `listed_all` instead — it
+  is called **once per list request** with every member the list would
+  otherwise carry and returns one `bool` per member:
+
+  ```rust
+  fn listed_all(&self, members: &[McpMember<'_>], view: &McpView<'_>) -> Vec<bool> {
+      let usage = self.usage.of(view.subject());          // once per list
+      let mut ranked: Vec<usize> = (0..members.len()).collect();
+      ranked.sort_by_key(|&i| std::cmp::Reverse(usage.count(members[i].name())));
+      let mut keep = vec![false; members.len()];
+      for &i in ranked.iter().take(20) {
+          keep[i] = true;
+      }
+      keep
+  }
+  ```
+
+  - `members` is one family per call (`tools/list`, `resources/list`,
+    `resources/templates/list` or `prompts/list`), in list order — the
+    session's members, then the registry's — after groups, `visible`,
+    shadowing and `mcp.auth.filter-members`: exactly what the list would
+    show if every answer were `true`. It is not called when that is empty.
+  - The default asks `listed` about each member, so a per-member filter
+    needs no change. An override replaces `listed` (nothing else calls it).
+  - A result shorter than `members` leaves the uncovered members out; extra
+    entries are ignored.
+  - **Pagination.** Under `mcp.page-size` the hook always sees the **whole**
+    list, never a page: each page request recomputes the list, calls
+    `listed_all` once, and cuts the page from the result. Keep the decision
+    stable between pages — a result that differs changes the list the cursor
+    fingerprints, so the cursor is refused (`-32602`) and the client restarts
+    from the first page; two pages are never cut from two different
+    decisions.
+  - Same contract as `listed`: synchronous, no I/O, curation only — every
+    member handed to it still answers by name. `subscriptions/listen` serves
+    no list (it forwards `list_changed` and resource updates, the latter
+    checked with `visible`), so it never calls either method.
 - `visible` is synchronous and on the hot path (once per member per list):
   no I/O, no locks held across calls. Resolve what it needs upstream — an
   HTTP layer or a loopback `.extension(..)`, `session_init` — and read it

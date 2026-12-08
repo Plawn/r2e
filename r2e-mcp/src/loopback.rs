@@ -22,6 +22,13 @@
 //! session.close().await;
 //! ```
 //!
+//! The id is the caller's ([`connect`](McpLoopback::connect),
+//! [`session`](McpLoopback::session)) or drawn by the endpoint
+//! ([`session_auto`](McpLoopback::session_auto)) when the caller has no use
+//! for choosing it — several live sessions standing for one logical thing (a
+//! chat thread, a service key), which then travels as a typed
+//! [`extension`](LoopbackConnect::extension).
+//!
 //! Loopback ids never reach the HTTP transport's session table: to HTTP a
 //! loopback id is an unknown id (`404 Session not found`) once the request
 //! gets as far as the session lookup — `mcp.auth`, request scopes and the
@@ -42,6 +49,7 @@ use r2e_core::rt::{self, CancelToken, JobHandle};
 use r2e_core::Late;
 use rmcp::model::{ClientJsonRpcMessage, GetExtensions, JsonRpcMessage, ServerJsonRpcMessage};
 use rmcp::service::{ClientInitializeError, RunningService};
+use rmcp::transport::common::server_side_http::session_id as http_session_id;
 use rmcp::transport::sink_stream::SinkStreamTransport;
 use rmcp::{ClientHandler, RoleClient, ServiceExt};
 
@@ -247,7 +255,50 @@ impl McpLoopback {
     pub fn session(&self, session_id: impl Into<String>) -> LoopbackConnect<'_> {
         LoopbackConnect {
             loopback: self,
-            session_id: session_id.into(),
+            session_id: Some(session_id.into()),
+            identity: LoopbackIdentity::Anonymous,
+            extensions: Extensions::new(),
+        }
+    }
+
+    /// Start describing a session whose id the endpoint draws: like
+    /// [`session`](Self::session), for a caller that has no id to impose.
+    ///
+    /// An id names **one** live session, so an id that means something to
+    /// the handlers — a chat thread, a service key — cannot be the session
+    /// id as soon as two sessions stand for the same thing at once (a tool
+    /// that calls back into the thread carrying it, while that call is still
+    /// in flight). Carry that logical id as a typed
+    /// [`extension`](LoopbackConnect::extension) instead and let the
+    /// endpoint name the session:
+    ///
+    /// ```rust,ignore
+    /// #[derive(Clone)]
+    /// struct ThreadId(String);
+    ///
+    /// let session = loopback
+    ///     .session_auto()
+    ///     .identity(LoopbackIdentity::Principal(principal))
+    ///     .extension(ThreadId(thread.to_owned()))
+    ///     .connect()
+    ///     .await?;
+    /// // In a member: `call.extension::<ThreadId>()`.
+    /// ```
+    ///
+    /// The id is drawn at [`connect`](LoopbackConnect::connect) by the
+    /// generator the HTTP transport names its own sessions with (a random
+    /// v4 UUID): as unguessable as an `Mcp-Session-Id`, and it cannot be
+    /// told apart from one. It is claimed like a chosen id, so it is never
+    /// shared with a live session — HTTP or loopback, drawn or chosen: one
+    /// id is drawn per connect, and a drawn id that is already taken
+    /// (unreachable in practice) is [`LoopbackError::SessionInUse`], like a
+    /// chosen one. Read it from [`LoopbackSession::id`]; it is what
+    /// [`ToolCall::session_id`](crate::ToolCall::session_id) and
+    /// [`McpSessions::get`](crate::McpSessions::get) report.
+    pub fn session_auto(&self) -> LoopbackConnect<'_> {
+        LoopbackConnect {
+            loopback: self,
+            session_id: None,
             identity: LoopbackIdentity::Anonymous,
             extensions: Extensions::new(),
         }
@@ -395,14 +446,16 @@ impl McpLoopback {
     }
 }
 
-/// A loopback session being described, from [`McpLoopback::session`].
+/// A loopback session being described, from [`McpLoopback::session`] or
+/// [`McpLoopback::session_auto`].
 ///
 /// Anonymous and without extensions until told otherwise;
 /// [`connect`](Self::connect) opens it.
 #[must_use = "a LoopbackConnect does nothing until `.connect()` is awaited"]
 pub struct LoopbackConnect<'a> {
     loopback: &'a McpLoopback,
-    session_id: String,
+    /// `None`: drawn at connect ([`McpLoopback::session_auto`]).
+    session_id: Option<String>,
     identity: LoopbackIdentity,
     extensions: Extensions,
 }
@@ -434,8 +487,13 @@ impl LoopbackConnect<'_> {
 
     /// Open the session — see [`McpLoopback::connect`] for the refusals.
     pub async fn connect(self) -> Result<LoopbackSession, LoopbackError> {
+        // A drawn id comes from the generator of HTTP session ids and is
+        // claimed like a chosen one.
+        let session_id = self
+            .session_id
+            .unwrap_or_else(|| http_session_id().to_string());
         self.loopback
-            .connect_with(self.session_id, self.identity, self.extensions, ())
+            .connect_with(session_id, self.identity, self.extensions, ())
             .await
     }
 }
@@ -587,7 +645,9 @@ pub struct LoopbackSession<H: ClientHandler = ()> {
 }
 
 impl<H: ClientHandler> LoopbackSession<H> {
-    /// The session id given to [`connect`](McpLoopback::connect).
+    /// The session id: the one given to [`connect`](McpLoopback::connect) /
+    /// [`session`](McpLoopback::session), or the one the endpoint drew for
+    /// [`session_auto`](McpLoopback::session_auto).
     pub fn id(&self) -> &SessionId {
         &self.id
     }

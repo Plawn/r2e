@@ -208,7 +208,14 @@ references.
   synthesized `Parts` — the existing carrier — instead of adding a loopback
   "context" argument; this confirms the #1076 rejection of a
   transport-neutral call context. A smuggled `McpPrincipal` is dropped so
-  `.identity(..)` stays the only way in. Arbitrary headers on a loopback
+  `.identity(..)` stays the only way in. A logical session id distinct from
+  the transport id (#1483) is the same carrier again:
+  `McpLoopback::session_auto()` draws the transport id (rmcp's HTTP session
+  id generator — same namespace, same unguessability, claimed atomically,
+  one draw per connect: no redraw loop, a taken id is `SessionInUse`)
+  and the caller's id travels as an extension; rejected: a first-class
+  `ToolCall::logical_session_id()` (a second id concept on every call type
+  for one transport, when `extension::<T>()` already types it). Arbitrary headers on a loopback
   session are refused by design: extensions are the single carrier (typed,
   not forgeable from the network); a header-reading scope stays HTTP-only. (3) *Dynamic groups + view filter*:
   `Dynamic*::group/opt_in_group` reuse `McpGroup`; group state for names the

@@ -665,9 +665,11 @@ async fn session_private_resources_templates_and_prompts_shadow_global_namesakes
     registry
         .edit(|edit| {
             edit.add_resource(resource_route("ui://same", "global"))?;
+            edit.add_resource(resource_route("ui://lone", "global"))?;
             edit.add_resource(resource_route("ui://{id}/same", "global"))?;
             edit.add_resource(resource_route("ui://{id}/lone", "global"))?;
-            edit.add_prompt(prompt_route("same", "global"))
+            edit.add_prompt(prompt_route("same", "global"))?;
+            edit.add_prompt(prompt_route("lone", "global"))
         })
         .unwrap();
     let handle = sessions.get(&a).unwrap();
@@ -684,6 +686,13 @@ async fn session_private_resources_templates_and_prompts_shadow_global_namesakes
         let same = entries(&resources, "resources", "uri", "ui://same");
         assert_eq!(same.len(), 1, "{resources}");
         assert_eq!(same[0]["name"], owner, "{resources}");
+        // A global resource without a private namesake is not shadowed,
+        // whatever other resources the session's view holds.
+        assert_eq!(
+            entries(&resources, "resources", "uri", "ui://lone").len(),
+            1,
+            "{resources}"
+        );
 
         let templates = list(&router, session, "resources/templates/list", json!({})).await;
         let same = entries(&templates, "resourceTemplates", "uriTemplate", "ui://{id}/same");
@@ -707,6 +716,8 @@ async fn session_private_resources_templates_and_prompts_shadow_global_namesakes
         let same = entries(&prompts, "prompts", "name", "same");
         assert_eq!(same.len(), 1, "{prompts}");
         assert_eq!(same[0]["description"], owner, "{prompts}");
+        // Nor is a global prompt without a private namesake.
+        assert_eq!(entries(&prompts, "prompts", "name", "lone").len(), 1, "{prompts}");
     }
 }
 
