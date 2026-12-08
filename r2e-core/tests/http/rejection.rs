@@ -196,6 +196,21 @@ async fn json_rejection_kinds() {
     assert_eq!(r.kind, RejectionKind::InvalidBody);
     assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
 
+    // #1507: a value of the wrong type is named in the hub message, hence in
+    // every envelope; kind, status and (absent) details are what they were.
+    let r = Rejection::from(
+        Json::<Payload>::from_bytes(br#"{"name":"a","count":"many"}"#).unwrap_err(),
+    );
+    assert_eq!(r.kind, RejectionKind::InvalidBody);
+    assert_eq!(r.status, StatusCode::UNPROCESSABLE_ENTITY);
+    assert!(r.details().is_none());
+    assert!(
+        r.message
+            .starts_with("Failed to deserialize the JSON body into the target type: count: "),
+        "{}",
+        r.message
+    );
+
     let req = Request::builder()
         .method("POST")
         .body(Body::from(r#"{"name":"a","count":1}"#))

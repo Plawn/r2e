@@ -103,13 +103,34 @@ Content-Type: application/json
 
 ### 4. Response on invalid JSON
 
-If the body is not valid JSON (deserialization error), a standard 400 is returned:
+A body that cannot be deserialized is refused before validation runs, by the
+route's error envelope (`{"error": "..."}` with the default `HttpError`):
+
+| Body | Status | Kind |
+|---|---|---|
+| not JSON at all, or cut short | 400 | `MalformedBody` |
+| well-formed JSON that does not fit the target type | 422 | `InvalidBody` |
+
+The 422 names the faulty value, with the path to it in front of the codec's
+message — `items[1].qty` for the second element's `qty`, `owner.email` for a
+nested field, the containing object for a missing field:
 
 ```json
 {
-    "error": "Failed to deserialize the JSON body ..."
+    "error": "Failed to deserialize the JSON body into the target type: items[1].qty: invalid type: string \"two\", expected u64 at line 1 column 58"
 }
 ```
+
+The text after the path is the JSON codec's own and depends on the compiled-in
+backend (`serde_json` by default, `sonic-rs` with `json-sonic`); the path does
+not. When the whole document is the wrong type there is no path and the message
+is the codec's alone. A handler that takes
+`Result<Json<T>, JsonRejection>` reads the path from
+`JsonRejection::Data(err)` with `err.path()`.
+
+The path costs nothing on a body that deserializes: it is computed only once a
+body has been found to be a 422, by a second, path-tracking pass over the bytes
+already in memory.
 
 ## Params — aggregated parameter extraction
 

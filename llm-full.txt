@@ -699,6 +699,14 @@ never trips clippy's `result_large_err` / `large_enum_variant`. Never
 `RateLimited` 429, `Internal` 500, `Unavailable` 503, `Timeout` 504, and
 `Opaque` for a pre-rendered `Response` the framework could not type.
 
+A `Json<T>` body of the wrong shape (`InvalidBody`, 422) names the faulty value
+in `message`: `Failed to deserialize the JSON body into the target type:
+items[1].qty: invalid type: string "two", expected u64 at line 1 column 58`.
+The path (`items[1].qty`, `owner.email`; the containing object for a missing
+field; absent when the whole document is the wrong type) is stable, the text
+after it is the JSON codec's. It is in `message` only, never in `details`;
+`JsonRejection::Data(err)` exposes it as `err.path()`.
+
 Faults reach the hub through std `From`, implemented in the crate that owns the
 fault: `JsonRejection` / `PathRejection` / `QueryRejection` / `FormRejection`,
 `ParamError` (by `location`), `HttpError`, `GuardError` (kind from the status,

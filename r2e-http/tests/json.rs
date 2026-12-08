@@ -230,6 +230,103 @@ async fn body_rejections_map_to_status_and_keep_their_source() {
     );
 }
 
+// ── path of a data error (#1507) ───────────────────────────────────────────
+
+#[derive(Debug, serde::Deserialize)]
+#[allow(dead_code)]
+struct Order {
+    owner: Owner,
+    items: Vec<Item>,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[allow(dead_code)]
+struct Owner {
+    email: String,
+}
+
+#[derive(Debug, serde::Deserialize)]
+#[allow(dead_code)]
+struct Item {
+    qty: u64,
+}
+
+fn order_rejection(body: &str) -> JsonRejection {
+    Json::<Order>::from_bytes(body.as_bytes()).unwrap_err()
+}
+
+fn data_error(rejection: &JsonRejection) -> &JsonError {
+    match rejection {
+        JsonRejection::Data(e) => e,
+        other => panic!("expected a data error, got {other:?}"),
+    }
+}
+
+#[test]
+fn data_error_names_the_faulty_field() {
+    let cases = [
+        // a nested sequence element
+        (
+            r#"{"owner":{"email":"a@b.c"},"items":[{"qty":1},{"qty":"two"}]}"#,
+            "items[1].qty",
+        ),
+        // a nested map
+        (r#"{"owner":{"email":7},"items":[]}"#, "owner.email"),
+        // a missing field is reported on the object that lacks it
+        (r#"{"owner":{},"items":[]}"#, "owner"),
+        // a top-level field
+        (r#"{"owner":{"email":"a@b.c"},"items":3}"#, "items"),
+    ];
+    for (body, path) in cases {
+        let rejection = order_rejection(body);
+        let err = data_error(&rejection);
+        assert_eq!(err.path(), Some(path), "{body}");
+        // Status untouched; the message gains `<path>: ` before the codec's
+        // own text, the way `axum::Json` words it.
+        assert_eq!(rejection.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        assert_eq!(
+            rejection.body_text(),
+            format!("Failed to deserialize the JSON body into the target type: {path}: {err}"),
+        );
+        // `Display` stays the codec's own message: the prefix is added once,
+        // by the rejection.
+        assert!(!err.to_string().starts_with(&format!("{path}: ")), "{err}");
+    }
+}
+
+#[test]
+fn data_error_on_the_root_value_has_no_path() {
+    // The whole document is the wrong type: there is no field to name, and
+    // the message keeps its previous form.
+    let rejection = order_rejection(r#""an order""#);
+    let err = data_error(&rejection);
+    assert_eq!(err.path(), None);
+    assert_eq!(
+        rejection.body_text(),
+        format!("Failed to deserialize the JSON body into the target type: {err}"),
+    );
+}
+
+#[test]
+fn only_extractor_data_errors_carry_a_path() {
+    // Malformed documents are not data errors.
+    for body in [r#"{"owner":{"email":"a@b.c"},"items":[{"qty":}]}"#, r#"{"owner":"#] {
+        let rejection = order_rejection(body);
+        assert_eq!(rejection.status(), StatusCode::BAD_REQUEST, "{body}");
+        let source = rejection.source().unwrap();
+        let err = source.downcast_ref::<JsonError>().unwrap();
+        assert_eq!(err.path(), None, "{body}");
+    }
+    // The bare façade does one pass and tracks nothing.
+    let err = json::from_slice::<Order>(br#"{"owner":{"email":7},"items":[]}"#).unwrap_err();
+    assert!(err.is_data());
+    assert_eq!(err.path(), None);
+    // A body that fits is unaffected.
+    let Json(order) =
+        Json::<Order>::from_bytes(br#"{"owner":{"email":"a@b.c"},"items":[{"qty":2}]}"#).unwrap();
+    assert_eq!(order.items[0].qty, 2);
+}
+
 // ── responses ──────────────────────────────────────────────────────────────
 
 async fn body_string(resp: r2e_http::response::Response) -> String {

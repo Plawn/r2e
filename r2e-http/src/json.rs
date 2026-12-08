@@ -136,6 +136,8 @@ pub enum JsonErrorKind {
 pub struct JsonError {
     kind: JsonErrorKind,
     source: Box<dyn std::error::Error + Send + Sync + 'static>,
+    /// Where in the document a `Data` error sits; see [`JsonError::path`].
+    path: Option<Box<str>>,
 }
 
 impl JsonError {
@@ -143,7 +145,20 @@ impl JsonError {
         Self {
             kind: backend::kind(&e),
             source: Box::new(e),
+            path: None,
         }
+    }
+
+    /// Path to the value a [`Data`](JsonErrorKind::Data) error is about, in
+    /// the notation of `serde_path_to_error`: `items[0].qty`, `owner.email`.
+    ///
+    /// Set by [`Json::from_bytes`] (hence by the `Json<T>` extractor) when the
+    /// path could be located and is not the document root; `None` for every
+    /// other kind and for errors coming from the bare [`from_slice`] /
+    /// [`from_str`] functions, which do not track it. Not part of `Display`:
+    /// the message stays the backend's own.
+    pub fn path(&self) -> Option<&str> {
+        self.path.as_deref()
     }
 
     /// Classification of the failure.
@@ -177,6 +192,7 @@ impl fmt::Debug for JsonError {
         f.debug_struct("JsonError")
             .field("kind", &self.kind)
             .field("source", &self.source)
+            .field("path", &self.path)
             .finish()
     }
 }
@@ -200,6 +216,7 @@ impl From<serde_json::Error> for JsonError {
         Self {
             kind: serde_json_kind(&e),
             source: Box::new(e),
+            path: None,
         }
     }
 }
@@ -346,13 +363,51 @@ impl<T: DeserializeOwned> Json<T> {
     /// Deserialize a body that has already been read. What the extractor
     /// does after the content-type check; usable directly from middleware or
     /// tests.
+    ///
+    /// A value of the wrong type is reported with the path to it
+    /// ([`JsonError::path`], and in the rejection's message). The path is
+    /// computed on the failure only (`data_error_path`), so a body that
+    /// deserializes costs exactly one pass of the compiled-in codec.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, JsonRejection> {
-        from_slice(bytes).map(Json).map_err(|e| match e.kind() {
-            JsonErrorKind::Data => JsonRejection::Data(e),
+        from_slice(bytes).map(Json).map_err(|mut e| match e.kind() {
+            JsonErrorKind::Data => {
+                e.path = data_error_path::<T>(bytes);
+                JsonRejection::Data(e)
+            }
             JsonErrorKind::Eof => JsonRejection::Eof(e),
             JsonErrorKind::Syntax | JsonErrorKind::Io => JsonRejection::Syntax(e),
         })
     }
+}
+
+/// Locate the value a `Data` error is about, by deserializing the already
+/// buffered body a second time with path tracking (#1507).
+///
+/// Path tracking wraps every visitor of the document, which is why it is not
+/// on the success path: it runs here, once a body is known to be a 422. The
+/// second pass always goes through `serde_json`, whatever the compiled-in
+/// backend — the path is a property of the document and of `T`, and
+/// `serde_json` is the one deserializer every build has. `None` when the
+/// second pass does not fail the same way (the backends disagree on the
+/// document) or when the error is about the root value itself.
+#[cold]
+#[inline(never)]
+fn data_error_path<T: DeserializeOwned>(bytes: &[u8]) -> Option<Box<str>> {
+    use serde_path_to_error::Segment;
+
+    let mut de = serde_json::Deserializer::from_slice(bytes);
+    let err = serde_path_to_error::deserialize::<_, T>(&mut de).err()?;
+    if !err.inner().is_data() {
+        return None;
+    }
+    let path = err.path();
+    if path
+        .iter()
+        .all(|segment| matches!(segment, Segment::Unknown))
+    {
+        return None;
+    }
+    Some(path.to_string().into_boxed_str())
 }
 
 // ── rejection ────────────────────────────────────────────────────────────────
@@ -372,7 +427,8 @@ pub enum JsonRejection {
     },
     /// Malformed JSON (400).
     Syntax(JsonError),
-    /// Well-formed JSON of the wrong shape (422).
+    /// Well-formed JSON of the wrong shape (422). The message names the
+    /// faulty value when [`JsonError::path`] is known.
     Data(JsonError),
     /// Body ended early (400).
     Eof(JsonError),
@@ -404,9 +460,14 @@ impl JsonRejection {
             }
             JsonRejection::BodyRead { message, .. } => message.clone(),
             JsonRejection::Syntax(e) => format!("Failed to parse the request body as JSON: {e}"),
-            JsonRejection::Data(e) => {
-                format!("Failed to deserialize the JSON body into the target type: {e}")
-            }
+            JsonRejection::Data(e) => match e.path() {
+                Some(path) => format!(
+                    "Failed to deserialize the JSON body into the target type: {path}: {e}"
+                ),
+                None => {
+                    format!("Failed to deserialize the JSON body into the target type: {e}")
+                }
+            },
             JsonRejection::Eof(e) => format!("Failed to parse the request body as JSON: {e}"),
         }
     }
