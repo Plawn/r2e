@@ -60,6 +60,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Changed
 
+- Documented on `merge_router` that merged routes are absent from the route
+  metadata (#1502): `with_meta_consumer::<RouteInfo, _>` and the OpenAPI
+  document only see controller routes, and nothing lists the final router
+  (the backend router does not expose its route table). No behaviour change.
+
 - The WARN `build_state()` logs when a `tracing` subscriber installed before
   the builder makes it drop the contributed layers now says who contributed
   them and what to do (#1493): `r2e: 3 tracing layer(s) ignored (app: 1,

@@ -1,7 +1,7 @@
 ---
 topic: coming-from-axum
 features: core
-tokens: ~1600
+tokens: ~1700
 requires: 
 ---
 
@@ -76,3 +76,10 @@ app-scoped bean with the `BeanExtract` extractor (prelude) instead of a
 `State<Arc<…>>`: `BeanExtract(pool, _): BeanExtract<SqlitePool, I>`, the
 handler generic over the index witness `I` (inferred from the app state, like
 every bean lookup).
+
+Routes merged with `merge_router` (and anything added in `with_layer_fn`) are
+**not** in the route metadata: `with_meta_consumer::<RouteInfo, _>` and the
+OpenAPI document only see controller routes, and there is no listing of the
+final router. To check a route-by-route migration, keep the expected
+`(method, path)` list in the test and send one request per entry through
+`TestApp` (status neither 404 nor 405).
