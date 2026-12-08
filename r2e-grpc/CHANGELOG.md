@@ -15,6 +15,19 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Added
+
+- A domain error projects onto `tonic::Status` (#1218). `IntoStatus` (for
+  `Status`, `Rejection`, `HttpError`), `http_error_to_status` (any
+  `IntoHttpResponse` error, e.g. a `#[derive(ApiError)]` enum) and
+  `response_to_status` (a rendered HTTP error response) all go through
+  `rejection_to_status`, so the code follows the one kind table and the
+  message is what the HTTP body shows — never an error `source`.
+  `From<HttpError> for tonic::Status` is not expressible (orphan rule); a
+  `#[grpc_routes]` method may instead return `Result<Response<T>, E>` for any
+  such `E` and the generated tonic method projects it (needs the matching
+  `r2e-macros`).
+
 ## [0.13.1] - 2026-11-29
 
 ### Changed

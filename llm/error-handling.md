@@ -1,7 +1,7 @@
 ---
 topic: error-handling
 features: core
-tokens: ~4400
+tokens: ~4500
 requires: core-concepts
 ---
 
@@ -29,6 +29,11 @@ requires: core-concepts
   any other return type uses `AppBuilder::error_projection::<E>()` (default
   `HttpError`), which also renders the framework's own 404 / 405 / 413 and the
   panic 500. There is no attribute to write.
+- Other ports reuse the HTTP projection: a `#[grpc_routes]` method may return
+  `Result<Response<T>, E>` with `E` an `HttpError`, a `Rejection` or a
+  `#[derive(ApiError)]` enum, projected onto `tonic::Status` by the same kind
+  table (`r2e_grpc::IntoStatus`, llm/grpc.md); a `#[tool]` takes any
+  `E: Into<McpError>` (`HttpError`, `Rejection`).
 - Panics are caught automatically (no plugin): JSON 500, plus one `error` event
   on target `r2e::panic` inside the request span (so `request_id` + `route`).
   Count them with `.on_panic(|report| ...)` — one hook for HTTP handlers,
