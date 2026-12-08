@@ -1,7 +1,7 @@
 ---
 topic: mcp-server
 features: mcp (`### In-process (loopback) transport`: mcp-loopback; `app.mcp()` test client: mcp-testing)
-tokens: ~15400
+tokens: ~15500
 requires: guards, security
 ---
 
@@ -505,6 +505,13 @@ stale or replayed cursor → -32602),
 protection — REQUIRED behind a proxy/public hostname; default accepts loopback
 `Host` headers only; an empty list or entry fails at boot), `allowed-origins`,
 `max-request-body-bytes`.
+
+Logs: `McpServer` contributes `r2e::r2e_mcp::rmcp_noise()` (a `Vec<Suppress>`
+dropping rmcp's known-benign ERRORs, e.g. a stateless client disconnecting
+first) to the subscriber `build_state()` installs. An app that installs **its
+own** `tracing` subscriber must add `.with(r2e::r2e_mcp::rmcp_noise())` to it
+(and set `tracing.enabled: false`) — R2E cannot add layers to an installed
+subscriber and only logs one WARN naming `McpServer`.
 
 Sharded serving (`server.workers`) shares one session map across workers;
 graceful shutdown terminates live SSE streams. Test with `app.mcp()` (feature

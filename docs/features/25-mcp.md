@@ -1109,14 +1109,32 @@ capped list). The value must be a known revision: anything else (`2027-01-01`,
 rmcp service. When the client closes first — typically a `subscriptions/listen`
 SSE stream dropped after the client's idle period — rmcp ≤ 3.8 logs the drain
 at ERROR (`failed to send pending response during drain`). Nothing leaks: the
-response simply has no reader. `McpServer::setup` contributes one
-`Suppress::error(target, message)` layer per `r2e_mcp::RMCP_NOISE` entry
-(`ctx.tracing_layer(..)`), and `build_state()` installs it with the subscriber:
-the event is vetoed for the console and every sibling layer, OpenTelemetry
-included. An app that sets `tracing.enabled: false` and builds its own
-subscriber adds the same layers itself
-(`.with(r2e::Suppress::error(target, message))` for each `RMCP_NOISE` entry).
-The rule goes away once the upstream fix is R2E's minimum rmcp.
+response simply has no reader. `McpServer::setup` contributes
+`r2e_mcp::rmcp_noise()` — one `Suppress::error(target, message)` layer per
+known event — and `build_state()` installs them with the subscriber: the event
+is vetoed for the console and every sibling layer, OpenTelemetry included.
+The rules go away once the upstream fix is R2E's minimum rmcp.
+
+An application that installs **its own** `tracing` subscriber (before the
+builder, to log its bootstrap, or because it sets `tracing.enabled: false`)
+does not get them: a layer cannot be added to a subscriber that is already
+installed, and `build_state()` says so with one WARN (`… tracing layer(s)
+ignored (McpServer: 2) …`). Add them to your own stack — anywhere in it, a
+`Suppress` vetoes the event for every layer:
+
+```rust,ignore
+use tracing_subscriber::prelude::*;
+
+tracing_subscriber::registry()
+    .with(r2e_mcp::rmcp_noise())             // r2e::r2e_mcp::rmcp_noise() through the facade
+    .with(tracing_subscriber::fmt::layer())
+    .init();
+```
+
+and set `tracing.enabled: false` so R2E knows the subscriber is yours (it
+also silences the WARN). If the early install only exists to see bootstrap
+logs, the alternative is to drop it: `let _boot = r2e::capture_boot_logs();`
+first in `main` buffers them until `build_state()` installs the subscriber.
 
 **Session idle timeout.** rmcp's session worker ends an HTTP session after
 `mcp.session.idle-timeout-secs` (or `McpServer::with_session_idle_timeout`)

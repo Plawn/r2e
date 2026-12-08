@@ -24,6 +24,14 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Added
 
+- `r2e_mcp::rmcp_noise() -> Vec<Suppress>`: the `tracing` layers `McpServer`
+  contributes (one rule per known-benign rmcp ERROR event), as a public
+  function (#1493). An application that installs its own subscriber —
+  before the builder, or under `tracing.enabled: false` — never received
+  them, so the two rmcp drain ERRORs surfaced in its logs; it now adds
+  `.with(r2e_mcp::rmcp_noise())` to its own stack. `McpServer::setup`
+  contributes the same function's result.
+
 - `McpAuthorizer`, a bean the `McpServer` plugin provides (#1486): the `/mcp`
   request check, for a REST API served next to the endpoint.
   `authorize(&HeaderMap).await -> Result<McpPrincipal, Response>` runs what

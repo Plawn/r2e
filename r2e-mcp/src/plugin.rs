@@ -75,6 +75,36 @@ pub const RMCP_NOISE: &[(&str, &str)] = &[
     ("rmcp::service", "fail to response message"),
 ];
 
+/// The `tracing` layers [`McpServer`] contributes to the subscriber
+/// `build_state()` installs: one [`Suppress`](r2e_core::Suppress) rule per
+/// known-benign rmcp ERROR event (a stateless client disconnecting first —
+/// see the `mcp.stateless` notes in the user guide).
+///
+/// R2E adds them itself when it installs the subscriber. An application that
+/// installs **its own** subscriber adds them to it, since a layer cannot be
+/// added to a subscriber once it is installed:
+///
+/// ```ignore
+/// use tracing_subscriber::prelude::*;
+///
+/// tracing_subscriber::registry()
+///     .with(r2e_mcp::rmcp_noise())          // anywhere in the stack
+///     .with(tracing_subscriber::fmt::layer())
+///     .init();
+/// // application.yaml — `tracing: { enabled: false }`: the app owns the subscriber
+/// ```
+///
+/// A `Suppress` vetoes its event for the whole stack, whatever its position,
+/// and the `Vec` is itself a layer. The list is static (it does not depend on
+/// the plugin's configuration) and may shrink in a later release as rmcp
+/// fixes the underlying events; it never needs to be kept in sync by hand.
+pub fn rmcp_noise() -> Vec<r2e_core::Suppress> {
+    RMCP_NOISE
+        .iter()
+        .map(|(target, message)| r2e_core::Suppress::error(*target, *message))
+        .collect()
+}
+
 /// MCP server plugin for R2E.
 ///
 /// Install as a `Plugin` before `build_state()`, then register services after
@@ -580,8 +610,8 @@ impl Plugin for McpServer {
         ctx.store_data(self.registry.clone());
         // rmcp's known-benign drain errors (#1185) never reach the framework
         // subscriber's output: `build_state()` installs these with it.
-        for (target, message) in RMCP_NOISE {
-            ctx.tracing_layer(r2e_core::Suppress::error(*target, *message));
+        for rule in rmcp_noise() {
+            ctx.tracing_layer(rule);
         }
     }
 

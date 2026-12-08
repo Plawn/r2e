@@ -75,7 +75,7 @@ There is no other install path: no plugin, no entry-point macro argument, no
 |---|---|---|
 | `r2e-tracing` (bottom of the graph, next to `r2e-rt`; deps: `tracing`, `tracing-core`, `tracing-subscriber`, `tracing-log` only; **not** a dependency of `r2e-http`) | the stack, the one-shot install, the boot-log buffer | `TracingOptions` (`#[non_exhaustive]` + `with_*`), `LogFormat`, `SpanEvents`, `JsonOptions`, `BoxedLayer = Box<dyn Layer<Registry> + Send + Sync>`, `install(&TracingOptions, Vec<BoxedLayer>) -> Result<(), AlreadyInstalled>`, `installed() -> Option<&'static TracingOptions>`, `AlreadyInstalled { installed: Option<TracingOptions> }` (`None` = a foreign subscriber won), `capture_boot_logs() -> BootLogs`, `boot_logs_captured() -> bool`, `discard_boot_logs()`, `Suppress`, `LogFields`, `pub use tracing_subscriber` |
 | `r2e-core` | binding `tracing.*`, collecting layers, calling `install` | `TracingConfig` (+ nested `JsonLogConfig`), `From<&TracingConfig> for TracingOptions`, `AppBuilder::tracing_layer`, `PluginSetupContext::tracing_layer`, `runtime/tracing.rs::install_tracing` (crate-private), the entry points' `capture_boot_logs()` calls; re-exports `r2e_tracing` and `{capture_boot_logs, installed, AlreadyInstalled, BootLogs, BoxedLayer, JsonOptions, LogFields, Suppress, TracingOptions}` + `{JsonLogConfig, LogFormat, SpanEvents, TracingConfig}` at the root (the `r2e` facade re-exports the same) |
-| integrations | their own layers, contributed in `Plugin::setup` | `Observability` → `otel_layer()` + `OtelIds`; `McpServer` → one `Suppress::error` per `RMCP_NOISE` entry |
+| integrations | their own layers, contributed in `Plugin::setup` | `Observability` → `otel_layer()` + `OtelIds`; `McpServer` → `r2e_mcp::rmcp_noise()` (one `Suppress::error` per `RMCP_NOISE` entry) |
 
 ### TracingConfig
 
@@ -172,9 +172,16 @@ fallible, so a later boot error is logged through the real subscriber:
    `Err(AlreadyInstalled { installed: Some(_) })` (R2E installed it already:
    a second `TestApp::boot`, dev-reload cycle 2+) ⇒ one DEBUG line when layers
    were contributed. `Err(AlreadyInstalled { installed: None })` (foreign
-   subscriber) ⇒ one WARN when layers were contributed: "N tracing layer(s)
-   ignored: a subscriber was installed before the builder; set
-   `tracing.enabled: false` to silence".
+   subscriber) ⇒ one WARN when layers were contributed
+   (`ignored_layers_warning`): "N tracing layer(s) ignored (app: 1,
+   McpServer: 2): a subscriber was installed before the builder, and a layer
+   cannot be added to an installed subscriber. Either let build_state()
+   install it — … `r2e::capture_boot_logs()` … — or keep yours: add each
+   contributor's layers to your own subscriber … and set `tracing.enabled:
+   false` …". The contributors come from `tracing_layer_sources`, kept index
+   for index with the layers: the plugin's short name
+   (`push_tracing_layers(name, ..)` in `PluginInstall::install`), `app` for
+   `AppBuilder::tracing_layer`.
 
 ### Boot sequence (entry points)
 
@@ -253,12 +260,50 @@ a thread-local `set_default` guard held across awaits.
 | `launch` / `app_main!` / `TestApp::boot*` + `build_state()` | R2E installs from `tracing:` (profile-aware) + contributed layers; boot logs replayed |
 | `TestApp::boot*` | same, profile `test` (`application-test.yaml` honoured) |
 | `tracing.enabled: false` | nothing installed, buffer dropped, layers ignored; the app owns the subscriber (add `Suppress`, `otel_layer()` + `OtelIds`, … to its own `Registry`) |
-| foreign subscriber installed before the builder | it wins; contributed layers dropped (one WARN if any); `installed()` = `None` |
+| foreign subscriber installed before the builder | it wins; contributed layers dropped (one WARN if any, naming the contributors and the two ways out); `installed()` = `None` |
 | second `build_state()` in a process R2E already installed in | first subscriber kept; layers dropped (one DEBUG); the OTel layer still exports through the latest provider |
 | test without an app that wants logs | `let _ = r2e::r2e_tracing::install(&TracingOptions::default(), vec![]);` |
 | `#[r2e::main]` / `#[r2e::test]` / `#[r2e::test_suite]` | runtime only, install nothing (`tracing = …` is a compile error naming the migration page) |
 
 `LaunchOptions` has no field left (`#[non_exhaustive]`, `Default`).
+
+### An application that keeps its own subscriber (#1493)
+
+R2E cannot hand a plugin's layers to a subscriber the application installed
+first, and there is deliberately no API pretending to:
+
+- the global default is one-shot, and plugin layers only exist once
+  `Plugin::setup` has run — after the application's install;
+- a contributed layer is a `BoxedLayer = Box<dyn Layer<Registry>>`: it only
+  composes directly onto a `Registry` that is still being built, not onto an
+  arbitrary finished stack;
+- the one mechanism that fills a subscriber after the fact is a
+  `tracing_subscriber::reload` slot the app would put in its stack and hand to
+  the builder. `reload` is on the rejected-alternatives list above, and the
+  slot would have to sit directly on the app's `Registry` (see the previous
+  point) while a layer swapped in late has not seen the spans opened before
+  it (no per-span extensions for the OTel layer or a `LogFields` writer).
+  Not built; reopening it is a design decision, not a patch.
+
+What works, and is the documented contract:
+
+1. **Let R2E install.** An app that installs early only to see its own
+   bootstrap logs does not need to: `let _boot = r2e::capture_boot_logs();`
+   first in `main` (or `r2e::launch`) buffers them and `build_state()`
+   replays them through the real subscriber.
+2. **Keep yours, add the layers yourself, set `tracing.enabled: false`.**
+   For that to be possible **a plugin that contributes layers exposes them
+   as a public function** whose result does not depend on the built plugin:
+   `r2e_mcp::rmcp_noise() -> Vec<Suppress>` (a `Vec<L>` is a `Layer`, and a
+   `Suppress` is `Layer<S>` for every `S`, so it goes anywhere in the stack),
+   `r2e_observability::tracing_setup::otel_layer()` + `OtelIds`. `setup`
+   contributes exactly that function's result, so the two cannot drift.
+
+The WARN above names the contributors so the app knows whose function to
+call. Tests: `r2e-core/tests/tracing_foreign/` (WARN text + contributors, and
+rules added to the foreign subscriber veto their events),
+`r2e-mcp/tests/server/plugin.rs::stateless_client_disconnect_logs_no_error`
+(`rmcp_noise()` on a hand-built stack silences the real rmcp drain ERRORs).
 
 Tests: `r2e-tracing/tests/{boot,boot_bound,boot_disabled,boot_flush,boot_foreign,boot_rust_log,boot_rust_log_directives,install,install_invalid_filter,format,options}/`
 (one binary each where process-global state is touched),

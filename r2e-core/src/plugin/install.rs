@@ -461,7 +461,7 @@ where
         let mut builder = app;
         // Layers for the subscriber `build_state()` installs — unconditional:
         // the subscriber exists before any `enabled` flag is read.
-        builder.push_tracing_layers(tracing_layers);
+        builder.push_tracing_layers(name, tracing_layers);
         for action in deferred {
             // Setup actions are UNCONDITIONAL — never gated on
             // `<prefix>.enabled`, and that is sound only because

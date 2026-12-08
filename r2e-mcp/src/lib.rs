@@ -89,7 +89,7 @@ pub use loopback::{
 pub use params::{ObjectParams, Params, ToolParams};
 pub use plugin::McpServer;
 #[doc(hidden)]
-pub use plugin::RMCP_NOISE;
+pub use plugin::{rmcp_noise, RMCP_NOISE};
 #[doc(hidden)]
 pub use uri_template::UriTemplate;
 pub use progress::Progress;

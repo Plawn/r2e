@@ -58,6 +58,19 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   (`server`, `tracing`, …) as is — the caller filters. Nothing changes for
   code that does not call it.
 
+### Changed
+
+- The WARN `build_state()` logs when a `tracing` subscriber installed before
+  the builder makes it drop the contributed layers now says who contributed
+  them and what to do (#1493): `r2e: 3 tracing layer(s) ignored (app: 1,
+  McpServer: 2): a subscriber was installed before the builder, and a layer
+  cannot be added to an installed subscriber. Either let build_state()
+  install it — … — or keep yours: add each contributor's layers to your own
+  subscriber … and set `tracing.enabled: false` …` (was `N tracing layer(s)
+  ignored: a subscriber was installed before the builder; set
+  `tracing.enabled: false` to silence`). Behaviour is unchanged: the foreign
+  subscriber still wins and the layers are still dropped.
+
 ### Fixed
 
 - An `Opaque` rejection re-wrapped by a non-passthrough envelope keeps the

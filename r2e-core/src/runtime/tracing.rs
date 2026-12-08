@@ -24,12 +24,18 @@ use r2e_tracing::{AlreadyInstalled, BoxedLayer, TracingOptions};
 /// - Already installed by R2E (a second `TestApp::boot` in one process, a
 ///   dev-reload cycle after the first) → the contributed layers are ignored
 ///   (one DEBUG line).
-/// - A foreign global subscriber won → one WARN when layers were contributed.
+/// - A foreign global subscriber won → one WARN when layers were contributed
+///   ([`ignored_layers_warning`]): who contributed them (`sources`, one entry
+///   per layer) and what to do about it.
 /// - Installed here → one INFO line with the effective options and where they
 ///   came from ([`install_summary`]), plus one WARN when no boot-log capture
 ///   was in place: whatever was logged before `build_state()` (a hand-written
 ///   `main` without `launch`) went nowhere.
-pub(crate) fn install_tracing(config: Option<&R2eConfig>, layers: Vec<BoxedLayer>) {
+pub(crate) fn install_tracing(
+    config: Option<&R2eConfig>,
+    layers: Vec<BoxedLayer>,
+    sources: &[&'static str],
+) {
     let (tracing, bind_error) = match config {
         Some(config) => match TracingConfig::from_config(config, Some("tracing")) {
             Ok(tracing) => (tracing, None),
@@ -69,10 +75,7 @@ pub(crate) fn install_tracing(config: Option<&R2eConfig>, layers: Vec<BoxedLayer
         }
         Err(AlreadyInstalled { installed: None }) => {
             if contributed > 0 {
-                tracing::warn!(
-                    "r2e: {contributed} tracing layer(s) ignored: a subscriber was installed \
-                     before the builder; set `tracing.enabled: false` to silence"
-                );
+                tracing::warn!("{}", ignored_layers_warning(contributed, sources));
             }
         }
     }
@@ -82,6 +85,39 @@ pub(crate) fn install_tracing(config: Option<&R2eConfig>, layers: Vec<BoxedLayer
             "r2e: the `tracing:` section is invalid, using the built-in defaults — {e}"
         );
     }
+}
+
+/// The WARN `build_state()` logs when a subscriber installed before the
+/// builder makes it drop the contributed layers.
+///
+/// A layer cannot be added to an installed subscriber (the global default is
+/// one-shot, and a `Layer<Registry>` only composes onto a `Registry` that is
+/// still being built), so the message says who asked for the layers — one
+/// `sources` entry per layer: a plugin's short name, or `app` for
+/// `AppBuilder::tracing_layer` — and the two ways out.
+fn ignored_layers_warning(contributed: usize, sources: &[&'static str]) -> String {
+    let mut counts: Vec<(&str, usize)> = Vec::new();
+    for source in sources {
+        match counts.iter_mut().find(|(name, _)| name == source) {
+            Some((_, count)) => *count += 1,
+            None => counts.push((source, 1)),
+        }
+    }
+    let contributors = counts
+        .iter()
+        .map(|(name, count)| format!("{name}: {count}"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    format!(
+        "r2e: {contributed} tracing layer(s) ignored ({contributors}): a subscriber was \
+         installed before the builder, and a layer cannot be added to an installed subscriber. \
+         Either let build_state() install it — drop your own install and call \
+         `let _boot = r2e::capture_boot_logs();` first in main to keep what is logged before \
+         build_state() — or keep yours: add each contributor's layers to your own subscriber \
+         (a plugin documents the ones it contributes; `app` is your `.tracing_layer(..)` calls) \
+         and set `tracing.enabled: false` to tell r2e you own it, which also silences this \
+         warning"
+    )
 }
 
 /// The WARN `build_state()` logs when it installs the subscriber while no

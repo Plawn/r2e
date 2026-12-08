@@ -41,6 +41,7 @@ impl AppBuilder<NoState, BuiltinProvisions, TNil, TNil> {
                 deferred_boot_error: None,
                 endpoint_cores: Default::default(),
                 tracing_layers: Vec::new(),
+                tracing_layer_sources: Vec::new(),
             },
             state: NoState,
             bean_context: Arc::new(crate::beans::BeanContext::empty()),
@@ -114,7 +115,16 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
 
     /// Append layers a plugin's `setup` contributed through
     /// [`PluginSetupContext::tracing_layer`](crate::plugin::PluginSetupContext::tracing_layer).
-    pub(crate) fn push_tracing_layers(&mut self, layers: Vec<r2e_tracing::BoxedLayer>) {
+    /// `plugin` is the contributor's short name, reported if the layers end
+    /// up dropped (a subscriber installed before the builder).
+    pub(crate) fn push_tracing_layers(
+        &mut self,
+        plugin: &'static str,
+        layers: Vec<r2e_tracing::BoxedLayer>,
+    ) {
+        self.shared
+            .tracing_layer_sources
+            .extend(std::iter::repeat_n(plugin, layers.len()));
         self.shared.tracing_layers.extend(layers);
     }
 
@@ -140,7 +150,10 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
     ///
     /// Ignored when `tracing.enabled` is `false`, when R2E already installed
     /// the subscriber in this process (one DEBUG line), or when another global
-    /// subscriber was set first (one WARN line).
+    /// subscriber was set first (one WARN line naming the contributors and
+    /// the two ways out). A layer cannot be added to a subscriber that is
+    /// already installed: an app that keeps its own adds the layers to it
+    /// itself.
     pub fn tracing_layer<L>(mut self, layer: L) -> Self
     where
         L: r2e_tracing::tracing_subscriber::Layer<r2e_tracing::tracing_subscriber::Registry>
@@ -149,6 +162,7 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
             + 'static,
     {
         self.shared.tracing_layers.push(Box::new(layer));
+        self.shared.tracing_layer_sources.push("app");
         self
     }
 
@@ -1120,6 +1134,7 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
         crate::runtime::tracing::install_tracing(
             self.shared.config.as_ref(),
             std::mem::take(&mut self.shared.tracing_layers),
+            &std::mem::take(&mut self.shared.tracing_layer_sources),
         );
 
         assert!(
@@ -1330,6 +1345,7 @@ impl<P, R> AppBuilder<NoState, P, R, TNil> {
         crate::runtime::tracing::install_tracing(
             self.shared.config.as_ref(),
             std::mem::take(&mut self.shared.tracing_layers),
+            &std::mem::take(&mut self.shared.tracing_layer_sources),
         );
         AppBuilder::<S>::from_pre(
             self.shared,

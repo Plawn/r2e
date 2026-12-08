@@ -516,8 +516,8 @@ impl Plugin for McpServer {
     // ...
     fn setup(&mut self, ctx: &mut PluginSetupContext) {
         // Drop a known-benign upstream ERROR (exact level + target + message).
-        for (target, message) in RMCP_NOISE {
-            ctx.tracing_layer(Suppress::error(*target, *message));
+        for rule in rmcp_noise() {   // pub fn rmcp_noise() -> Vec<Suppress>
+            ctx.tracing_layer(rule);
         }
     }
 }
@@ -525,6 +525,14 @@ impl Plugin for McpServer {
 
 `Observability` contributes `tracing_setup::otel_layer()` then
 `tracing_setup::OtelIds` (writes `trace_id`/`span_id` into `LogFields`).
+
+**Expose what you contribute.** The layers reach the subscriber only when
+`build_state()` installs it. An application that installed its own first gets
+one WARN naming the contributing plugins, and has to add the layers to its
+subscriber itself — which it can only do if the plugin makes them reachable.
+So build the layers in a `pub fn` that needs no plugin instance (as
+`r2e_mcp::rmcp_noise()` does), have `setup` contribute that function's result,
+and document it.
 Install details: `subsystems.md` § Tracing.
 
 ### Enabled gate: `<prefix>.enabled`

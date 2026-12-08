@@ -154,8 +154,9 @@ values and whether they came from the `tracing:` section or these defaults
 4. **Own subscriber.** An app that builds its own `tracing_subscriber`
    stack sets `tracing.enabled: false`. R2E then installs nothing, drops the
    boot-log buffer, and ignores contributed layers — add the ones you need
-   (`Suppress`, `r2e_observability::tracing_setup::otel_layer()` +
-   `OtelIds`, …) to your own `Registry` directly.
+   (`Suppress`, `r2e_mcp::rmcp_noise()`,
+   `r2e_observability::tracing_setup::otel_layer()` + `OtelIds`, …) to your
+   own `Registry` directly.
 
 ## The foreign-subscriber rule
 
@@ -165,8 +166,11 @@ The global subscriber is one-shot. If something installs one **before**
 
 - that subscriber wins and keeps receiving every event;
 - the layers contributed with `.tracing_layer(..)` are dropped, and
-  `build_state()` logs **one WARN** naming how many
-  (`set tracing.enabled: false to silence`);
+  `build_state()` logs **one WARN** naming how many, who contributed them
+  (`app: 1, McpServer: 2`) and the two ways out: let `build_state()` install
+  the subscriber (`r2e::capture_boot_logs()` first in `main` keeps the
+  bootstrap logs), or keep yours, add each contributor's layers to it
+  yourself and set `tracing.enabled: false`;
 - `r2e::installed()` returns `None` (R2E installed nothing).
 
 A **second** `build_state()` in a process where R2E already installed (a
