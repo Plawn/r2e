@@ -233,6 +233,43 @@ A `#[sse(...)]` route's stream is wrapped in `take_until(shutdown)` by the gener
 
 The reason is step 3: an SSE response is an in-flight HTTP request, so an idle subscriber holds the drain open for the full `drain_timeout` (30s by default) and the app takes half a minute to exit for no work. With the wrapper the stream ends as the listener stops accepting, the response completes, and the drain finishes on time. A stream that genuinely must outlive the drain has to be served outside `#[sse]`.
 
+#### …and not before: `on_drain` never sees them end
+
+The token is cancelled at step 3, once the `on_drain` hooks (step 1) and the plugin shutdown hooks and disposers (step 2) have **returned** — `RunningApp::shutdown` in `r2e-core/src/builder/running.rs` and the `run()` shutdown future in `prepared.rs` both cancel last. So for the whole of `on_drain` every `#[sse]` stream is still open and still delivering, and an `on_drain` hook that waits for those streams to finish (a subscriber count reaching zero, a set of per-stream guards being dropped) waits for something only its own return can cause. `on_drain` is unbounded (see the table above): that is a shutdown that never completes, not a slow one.
+
+What to do instead depends on what the hook wanted:
+
+| The hook wants… | Do this |
+|---|---|
+| streams not to hold the process open | nothing — the wrapper ends them at step 3 and the HTTP drain is bounded by `drain_timeout` |
+| to tell clients before closing | send the last event from `on_drain` (streams are live), then return; they end at step 3 |
+| the streams to be **gone** before it continues (e.g. before releasing what they read from) | end them itself: an application-owned `CancelToken` bean that the stream also observes, cancelled from the hook — then wait under the hook's own bound |
+| to run something once the streams have ended | put it in `on_stop` (step 6, after the drain), not in `on_drain` |
+
+```rust
+#[derive(Clone)]
+pub struct StreamScope(pub r2e::rt::CancelToken);
+
+#[sse("/events")]
+async fn events(&self) -> impl futures_core::Stream<Item = Result<SseEvent, Infallible>> {
+    use futures_util::StreamExt as _;
+    self.broadcaster
+        .subscribe()
+        .take_until(self.streams.0.clone().cancelled_owned())
+}
+
+AppBuilder::new()
+    .provide(StreamScope(r2e::rt::CancelToken::new()))
+    .build_state()
+    .await
+    .on_drain(|state| async move {
+        state.bean::<StreamScope>().unwrap().0.cancel();      // streams end here
+        // wait for the app's own stream accounting, with a timeout of its own
+    })
+```
+
+The application token is in addition to the built-in one, not instead of it: the `#[sse]` wrapper still ends the stream on the uncontrolled exits (a panicking hook, an `r2e dev` hot patch) where no `on_drain` runs. The order is deliberate — cancelling the root before `on_drain` would stop the listener and every `spawn_service` task before the "prepare the outside world" work that `on_drain` exists for.
+
 ## Interactions
 
 - **Sharded serving (`server.workers`)**: the stop handle works identically — workers observe the shared token's cancellation. A cancel-on-drop guard inside the shutdown future guarantees the token fires even if a drain/plugin hook panics. `drain_timeout` is applied by each worker to its own drain, on its own child token, so the sharded and single-listener strategies bound the drain the same way. Worker runtimes are dropped **after** step 4, not at the end of their serve loop, so tracked work that owns a socket a worker accepted (a WebSocket session) still has a live I/O driver for its whole grace period.

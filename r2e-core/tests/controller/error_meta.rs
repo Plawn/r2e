@@ -396,6 +396,30 @@ impl StreamsController {
     {
         r2e_core::rt::stream::empty()
     }
+
+    /// A fallible `#[sse]` (#1508): the envelope of `Result<S, E>` is the
+    /// route's, as on a verb route.
+    #[sse("/fallible")]
+    async fn fallible(
+        &self,
+    ) -> Result<
+        impl futures_core::Stream<Item = Result<r2e_core::http::response::SseEvent, Infallible>>,
+        Envelope,
+    > {
+        Ok(r2e_core::rt::stream::empty())
+    }
+
+    /// `Result<S, E>` with an `E` that is not an envelope: application
+    /// projection, like any other non-envelope return type.
+    #[sse("/fallible-status")]
+    async fn fallible_status(
+        &self,
+    ) -> Result<
+        impl futures_core::Stream<Item = Result<r2e_core::http::response::SseEvent, Infallible>>,
+        StatusCode,
+    > {
+        Ok(r2e_core::rt::stream::empty())
+    }
 }
 
 #[cfg(feature = "ws")]
@@ -692,6 +716,21 @@ fn opaque_success_type_still_captures_the_envelope_schema() {
 fn infallible_route_documents_through_the_application_projection() {
     assert!(route!(OpenController, "/open/bare").error_schema.is_none());
     assert!(route!(SecuredController, "/secured/events")
+        .error_schema
+        .is_none());
+}
+
+#[test]
+fn fallible_sse_route_captures_its_envelope() {
+    let schema = route!(StreamsController, "/streams/fallible")
+        .error_schema
+        .expect("envelope captured from an #[sse] returning Result<impl Stream, Envelope>");
+    assert_eq!(schema.type_name(), std::any::type_name::<Envelope>());
+    // A bare stream, or an error type that is no envelope: application projection.
+    assert!(route!(StreamsController, "/streams/events")
+        .error_schema
+        .is_none());
+    assert!(route!(StreamsController, "/streams/fallible-status")
         .error_schema
         .is_none());
 }

@@ -1365,6 +1365,8 @@ fn generate_sse_route_metadata(
                 &sm.member.fn_item.attrs,
                 None,
                 "SSE stream",
+                // The same projection the entry fn renders with.
+                super::handlers::Projection::for_sse(&sm.member.fn_item.sig).schema_expr(&krate),
             )
         })
         .collect()
@@ -1409,6 +1411,7 @@ fn generate_ws_route_metadata(
                 // extractor — it is not a documentable parameter.
                 wm.ws_param.as_ref().map(|p| p.index),
                 "WebSocket endpoint",
+                quote! { None },
             )
         })
         .collect()
@@ -1457,8 +1460,9 @@ fn streaming_effective_roles(
 /// `extracted` feeds the runtime garde probes and `body_probe` a custom body
 /// extractor's declared kinds (SSE only — a WS endpoint reads no body), so a
 /// `Query<T>` or a validated parameter is documented exactly as on a verb
-/// route. Its return type is a stream, never an envelope, so `error_schema` is
-/// `None` (application projection).
+/// route. `error_schema` is the caller's: `None` (application projection)
+/// for a WS endpoint and an `#[sse]` returning a bare stream, the probed
+/// envelope for an `#[sse]` returning `Result<S, E>`.
 #[allow(clippy::too_many_arguments)]
 fn emit_streaming_route_info(
     controller_name: &syn::Ident,
@@ -1476,6 +1480,7 @@ fn emit_streaming_route_info(
     attrs: &[syn::Attribute],
     ws_param: Option<usize>,
     fallback_summary: &str,
+    error_schema: TokenStream,
 ) -> TokenStream {
     let krate = r2e_core_path();
     let op_id = format!("{}_{}", controller_name, sig.ident);
@@ -1518,7 +1523,7 @@ fn emit_streaming_route_info(
                 tag: Some(#meta_mod::OPENAPI_TAG.to_string()),
                 deprecated: false,
                 rejection_kinds: __kinds,
-                error_schema: None,
+                error_schema: #error_schema,
             }
         }
     }
