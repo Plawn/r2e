@@ -45,7 +45,7 @@ r2e = { version = "0.3" }
 
 ### 2. `#[sse]` Attribute
 
-Annotate a method in a `#[routes]` block with `#[sse("/path")]`. The method must return `impl Stream<Item = Result<SseEvent, Infallible>>`. The macro wraps the returned stream in `Sse::new()` and adds a default keep-alive.
+Annotate a method in a `#[routes]` block with `#[sse("/path")]`. The method returns `impl Stream<Item = Result<SseEvent, Infallible>>` — or `Result<impl Stream<…>, E>` when it can refuse before the stream opens (see [Refusing before the stream opens](#refusing-before-the-stream-opens)). The macro wraps the returned stream in `Sse::new()` and adds a default keep-alive.
 
 ```rust
 use std::convert::Infallible;
@@ -98,6 +98,86 @@ async fn user_stream(
 ) -> impl futures_core::Stream<Item = Result<SseEvent, Infallible>> {
     self.notification_service.sse_broadcaster(&user_id).subscribe()
 }
+```
+
+### Refusing before the stream opens
+
+A stream that depends on something that may not exist — a run, a room, a
+resource the caller may not read — checks it first and answers a normal error
+response instead of opening a stream. Declare the method `-> Result<S, E>`,
+where `E` is any error a verb route could return (`HttpError`, a
+`#[derive(ApiError)]` enum, anything implementing `IntoHttpResponse`):
+
+```rust
+#[sse("/runs/{id}/events")]
+async fn run_events(
+    &self,
+    Path(id): Path<String>,
+) -> Result<impl futures_core::Stream<Item = Result<SseEvent, Infallible>>, HttpError> {
+    let id: RunId = id.parse().map_err(|_| HttpError::bad_request("unreadable run id"))?;
+    if !self.runs.exists(id).await {
+        return Err(HttpError::not_found("no such run"));
+    }
+    Ok(self.logs.subscribe(id))
+}
+```
+
+- `Err(e)` is `e`'s own response — `404 {"error": "no such run"}` here, with
+  its own `Content-Type`; no `text/event-stream`, no keep-alive, no stream.
+- `Ok(stream)` is exactly what a bare stream return gives: `Sse::new`, the
+  declared `keep_alive`, and the shutdown wrapper described below.
+- `E` is also the route's **error envelope**, as on `#[get]`: when `E`
+  implements `From<Rejection> + IntoHttpResponse + ErrorSchema`, what the
+  framework rejects before the method runs (a bad `Path`/`Query`, a missing
+  identity, a guard) is rendered through `E` too, and the route documents `E`
+  in OpenAPI. An `E` that is not an envelope, and a bare stream return, keep
+  the application projection (`docs/migration/error-projection.md`).
+- The return type must be spelled `Result<S, E>` (or `std::result::Result` /
+  `core::result::Result`) with both arguments: the macro reads the signature,
+  so an alias such as `JsonResult<S>` or a crate-local `Result<S>` is taken for
+  a stream type and does not compile.
+
+Once the stream is open the status line is sent: a failure after that point is
+an event (or the end of the stream), not an HTTP error.
+
+### Streams end at shutdown — after `on_drain`
+
+Every `#[sse]` stream (the `Ok` one included) is wrapped in
+`take_until(shutdown)` on the app's `rt::ShutdownToken`, so an idle subscriber
+does not hold the HTTP drain open. That token is cancelled at step 3 of the
+shutdown sequence — **after** the `on_drain` hooks and the plugins' stop hooks
+have returned (`docs/features/22-serve-lifecycle.md`). Two consequences:
+
+- During `on_drain` streams are still live and still deliver events. That is
+  the place to send a last "server going away" event.
+- An `on_drain` hook must **not** wait for `#[sse]` streams to finish on their
+  own: nothing ends them before the hook returns, and `on_drain` has no
+  timeout, so the shutdown would hang. A hook that needs the streams gone
+  first ends them itself, with a token the application owns:
+
+```rust
+#[derive(Clone)]
+pub struct StreamScope(pub r2e::rt::CancelToken);
+
+#[sse("/events")]
+async fn events(&self) -> impl futures_core::Stream<Item = Result<SseEvent, Infallible>> {
+    use futures_util::StreamExt as _;
+    self.broadcaster
+        .subscribe()
+        .take_until(self.streams.0.clone().cancelled_owned())
+}
+
+// main.rs
+AppBuilder::new()
+    .provide(StreamScope(r2e::rt::CancelToken::new()))
+    .provide(broadcaster.clone())
+    .build_state()
+    .await
+    .on_drain(move |state| async move {
+        let _ = broadcaster.send_event("bye", "server shutting down");
+        state.bean::<StreamScope>().unwrap().0.cancel();   // streams end now, not at step 3
+        // …then wait for whatever the app tracks, under its own bound.
+    })
 ```
 
 ### 3. Creating an SseBroadcaster
@@ -417,6 +497,9 @@ impl SseController {
 | `#[sse("/path")]` | SSE endpoint with default keep-alive |
 | `#[sse("/path", keep_alive = N)]` | Custom keep-alive interval in seconds |
 | `#[sse("/path", keep_alive = false)]` | Disable keep-alive |
+
+Return type: `impl Stream<Item = Result<SseEvent, Infallible>>`, or
+`Result<that, E>` to refuse with `E`'s response before the stream opens.
 
 ## Validation Criteria
 

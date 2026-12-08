@@ -20,7 +20,7 @@ requires: core-concepts
 | `#[get/post/put/delete/patch("/path")]` | method | Verb route |
 | `#[any("/path")]` | method | All-methods route (wildcards: `{*path}`) |
 | `#[fallback]` | method | App-wide catch-all (no path arg) |
-| `#[sse("/path")]`, `#[sse("/path", keep_alive = 15)]`, `keep_alive = false` | method | SSE endpoint; keep-alive on by default, interval in seconds, `false` disables it |
+| `#[sse("/path")]`, `#[sse("/path", keep_alive = 15)]`, `keep_alive = false` | method | SSE endpoint; keep-alive on by default, interval in seconds, `false` disables it. Returns a stream, or `Result<stream, E>` to refuse before it opens (llm/sse.md) |
 | `#[ws("/path")]`, `#[ws("/path", protocols = ["v2", "v1"], max_message_size = 64 * 1024, max_frame_size = "method")]` | method | WebSocket endpoint; `protocols` negotiates a subprotocol (`ws.protocol()`); `max_message_size` / `max_frame_size` bound what the session reads (a `usize` expression or a `&self -> usize` method name) |
 | `#[anonymous]` | method | Skip struct-level identity for this route |
 | `#[roles("r1", "r2")]` | method or impl | Any-of role check (403); impl = every non-anonymous route |

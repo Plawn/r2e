@@ -133,7 +133,9 @@ Design record: `plans/error-projection.md`. User guide: `llm/error-handling.md`.
    needs no change: it inherits `HttpError`'s projection.
 
 6. **App-wide envelope.** For routes that return something other than
-   `Result<T, E>` (plain `Json<T>`, SSE, WS) and for the framework's own 404 / 405 /
+   `Result<T, E>` (plain `Json<T>`, an `#[sse]` returning a bare stream, WS — an
+   `#[sse]` returning `Result<S, E>` selects `E` like a verb route, #1508) and for
+   the framework's own 404 / 405 /
    413 / panic 500, set the fallback once:
 
    ```rust,ignore

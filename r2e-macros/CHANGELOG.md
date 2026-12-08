@@ -33,6 +33,21 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Added
 
+- `#[sse]` accepts `-> Result<S, E>` (#1508): a method can refuse before the
+  stream opens. `Err(e)` is answered as `e`'s own response, the way a verb
+  route renders its error (`E: IntoResponse` — `HttpError`, a
+  `#[derive(ApiError)]` enum, any `IntoHttpResponse` type bridged with
+  `impl_into_response!`); `Ok(stream)` is wrapped in the shutdown terminator
+  and the declared keep-alive exactly like a bare stream return, which is
+  unchanged. `E` also selects the route's error envelope as on `#[get]`: with
+  an envelope `E`, the rejections raised before the method (extractors,
+  identity, guards) project through it and `RouteInfo::error_schema` carries
+  it, where an `#[sse]` route used to render and document through the
+  application projection only. The `Result` is recognised from the signature
+  (`Result`, `std::result::Result`, `core::result::Result`, two type
+  arguments); an alias is still taken for a stream type. No change to the
+  codegen contract: the generated code names only items `r2e-core` already
+  exports (`IntoResponse`, `ProjectionProbe`, `web::sse::until_shutdown`).
 - `#[grpc_routes]` accepts `-> Result<X, E>` with any error `E` that
   implements `r2e_grpc::IntoStatus` (`Status`, `HttpError`, `Rejection`) or
   `IntoHttpResponse` (a `#[derive(ApiError)]` enum): the tonic method is

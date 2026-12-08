@@ -2663,7 +2663,7 @@ impl DemoController {
 | `#[get/post/put/delete/patch("/path")]` | method | Verb route |
 | `#[any("/path")]` | method | All-methods route (wildcards: `{*path}`) |
 | `#[fallback]` | method | App-wide catch-all (no path arg) |
-| `#[sse("/path")]`, `#[sse("/path", keep_alive = 15)]`, `keep_alive = false` | method | SSE endpoint; keep-alive on by default, interval in seconds, `false` disables it |
+| `#[sse("/path")]`, `#[sse("/path", keep_alive = 15)]`, `keep_alive = false` | method | SSE endpoint; keep-alive on by default, interval in seconds, `false` disables it. Returns a stream, or `Result<stream, E>` to refuse before it opens (llm/sse.md) |
 | `#[ws("/path")]`, `#[ws("/path", protocols = ["v2", "v1"], max_message_size = 64 * 1024, max_frame_size = "method")]` | method | WebSocket endpoint; `protocols` negotiates a subprotocol (`ws.protocol()`); `max_message_size` / `max_frame_size` bound what the session reads (a `usize` expression or a `&self -> usize` method name) |
 | `#[anonymous]` | method | Skip struct-level identity for this route |
 | `#[roles("r1", "r2")]` | method or impl | Any-of role check (403); impl = every non-anonymous route |
@@ -5660,6 +5660,8 @@ aggregation via `ask_all` every 10s, `/whoami`, `/stats`, `/workers`, `/metrics`
 - One stream per entity (per-run logs, per-user feeds): inject `SseRooms<K>` and `subscribe(key)`; call `remove(&key)` / `reap_empty()` so rooms do not grow unbounded.
 - A slow subscriber silently drops events by default; `subscribe_lagged("lagged")` emits a synthetic event carrying the dropped count instead.
 - Streams from `#[sse]` are wrapped in `take_until(shutdown)` automatically — nothing to write or inject; a stream that must outlive the drain cannot use `#[sse]`.
+- To refuse before the stream opens (400/404/403…), return `Result<impl Stream<…>, E>` from the `#[sse]` method: `Err(e)` is answered as `e`'s normal response, `Ok(stream)` is streamed as usual. Do NOT fall back to `#[get]` + `Sse<…>` for that — it loses the shutdown wrapper and the declared keep-alive.
+- The shutdown token fires AFTER `on_drain` hooks return: never wait for `#[sse]` streams to end inside `on_drain` (it hangs); end them yourself with your own `CancelToken` bean if the hook needs them gone.
 
 ```rust
 use std::convert::Infallible;
@@ -5690,6 +5692,59 @@ once per route at registration, not per request), so an idle subscriber does not
 hold the HTTP drain open until `drain_timeout` expires. Nothing to write in the
 handler and nothing to inject; a stream that must outlive the drain has to be
 served outside `#[sse]`.
+
+That token is cancelled only after the `on_drain` hooks and the plugins' stop
+hooks have returned. During `on_drain` the streams are still open (send a last
+event from there if you want one), and a hook that waits for them to finish on
+their own never returns — `on_drain` has no timeout. A hook that needs the
+streams gone ends them itself: provide your own `r2e::rt::CancelToken` in a
+newtype bean, `take_until(token.clone().cancelled_owned())` in the handler
+(`futures_util::StreamExt`), and `cancel()` it from the hook.
+
+### Refusing before the stream opens
+
+An `#[sse]` method may return `Result<S, E>`: validate first, answer a typed
+error, open the stream only on `Ok`.
+
+```rust
+use std::convert::Infallible;
+use r2e::http::response::SseEvent;
+use r2e::web::sse::SseRooms;
+
+#[controller(path = "/runs")]
+pub struct RunEventsController {
+    #[inject] logs: SseRooms<u64>,
+}
+
+#[routes]
+impl RunEventsController {
+    #[sse("/{id}/events")]
+    async fn events(
+        &self,
+        Path(id): Path<String>,
+    ) -> Result<impl futures_core::Stream<Item = Result<SseEvent, Infallible>>, HttpError> {
+        let id: u64 = id
+            .parse()
+            .map_err(|_| HttpError::bad_request("unreadable run id"))?;
+        if id == 0 {
+            return Err(HttpError::not_found("no such run"));
+        }
+        Ok(self.logs.subscribe(id))
+    }
+}
+# fn main() {}
+```
+
+- `Err(e)` → `e`'s own response (`404 {"error":"no such run"}`), not an event
+  stream. `E` is anything a verb route can return as an error: `HttpError`, a
+  `#[derive(ApiError)]` enum, any `IntoHttpResponse` type.
+- `Ok(stream)` → same as a bare stream: `Sse`, the declared `keep_alive`, the
+  shutdown wrapper.
+- `E` is the route's error envelope exactly as on `#[get]`: with an envelope
+  `E`, framework rejections (bad `Path`/`Query`, identity, guards) render
+  through it and OpenAPI documents it (llm/error-handling.md).
+- Spell the type `Result<S, E>` with both arguments; an alias (`JsonResult<S>`,
+  a crate-local `Result<S>`) is not recognised and fails to compile.
 
 ### Sending, lag, rooms
 
