@@ -19,3 +19,37 @@ pub fn is_message_too_big(err: &crate::Error) -> bool {
     }
     false
 }
+
+/// What an oversized message or frame measured against the bound it broke.
+///
+/// Read from a receive error by [`message_too_big`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub struct MessageTooBig {
+    /// The size, in bytes, that broke the bound: the length a frame announced
+    /// in its header (it is refused before its payload is read), or what a
+    /// fragmented message had accumulated when it passed the bound.
+    pub size: usize,
+    /// The bound, in bytes, that was in force for that frame or message.
+    pub limit: usize,
+}
+
+/// The sizes behind a receive error for which [`is_message_too_big`] holds:
+/// what the peer sent and the bound it broke. `None` for any other error.
+#[must_use]
+pub fn message_too_big(err: &crate::Error) -> Option<MessageTooBig> {
+    let mut source = std::error::Error::source(err);
+    while let Some(cause) = source {
+        if let Some(tungstenite::Error::Capacity(
+            tungstenite::error::CapacityError::MessageTooLong { size, max_size },
+        )) = cause.downcast_ref::<tungstenite::Error>()
+        {
+            return Some(MessageTooBig {
+                size: *size,
+                limit: *max_size,
+            });
+        }
+        source = cause.source();
+    }
+    None
+}

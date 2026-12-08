@@ -5923,6 +5923,11 @@ impl RealtimeController {
   client receives a `1009` Message Too Big close frame
   (`r2e::web::ws::CLOSE_MESSAGE_TOO_BIG`); the oversized message is never
   delivered to the handler.
+- **The `1009` reason is yours to word.** It is `"message too big"` unless the
+  session calls `ws.set_too_big_reason(|m| format!("{} bytes over the {} allowed", m.size, m.limit))`
+  (`FnOnce(MessageTooBig) -> String + Send + 'static`; `size` and `limit` in
+  bytes). The result is truncated to 123 bytes on a UTF-8 boundary, like a
+  `close_with` reason.
 - **It is not buffered first.** With `max_message_size` set, the frame limit
   is clamped to it (`min(max_frame_size or 16 MiB, max_message_size)`), so an
   oversized single-frame message is refused on its frame header, before its

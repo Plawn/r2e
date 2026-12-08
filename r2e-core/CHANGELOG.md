@@ -15,6 +15,15 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Added
+
+- `WsStream::set_too_big_reason` words the `1009` Message Too Big close
+  frame (#1529). The reason was the fixed `"message too big"`; a session can
+  now give a closure called, when an oversized message arrives, with the size
+  that broke the bound and the bound (`web::ws::MessageTooBig { size, limit }`).
+  Its result is bounded like any close reason (123 bytes, cut on a UTF-8
+  boundary). Without the call the frame is unchanged.
+
 ### Fixed
 
 - An `Opaque` rejection re-wrapped by a non-passthrough envelope keeps the

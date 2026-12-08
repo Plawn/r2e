@@ -755,6 +755,99 @@ mod closing {
         assert!(finished(done).await.is_ok());
     }
 
+    /// Send one oversized binary message and return the close frame the
+    /// server answers with, as `(code, reason)`.
+    async fn close_frame_after_oversized(client: &mut ClientStream, len: usize) -> (u16, String) {
+        client
+            .send(ClientMessage::binary(vec![7u8; len]))
+            .await
+            .unwrap();
+        loop {
+            match tokio::time::timeout(Duration::from_secs(5), client.next())
+                .await
+                .expect("timed out waiting for the close frame")
+            {
+                Some(Ok(ClientMessage::Close(frame))) => {
+                    let frame = frame.expect("a coded close frame");
+                    return (u16::from(frame.code), frame.reason.to_string());
+                }
+                Some(Ok(_)) => {}
+                other => panic!("expected a close frame, got {other:?}"),
+            }
+        }
+    }
+
+    /// #1529: the session words the `1009` reason itself, from the size that
+    /// broke the bound and the bound.
+    #[r2e_core::test]
+    async fn too_big_reason_states_the_limit_and_the_size() {
+        let (mut client, done) = connect(Some(1024), WsStream::new, |mut ws| async move {
+            ws.set_too_big_reason(|m| format!("{} bytes sent, {} allowed", m.size, m.limit));
+            assert!(matches!(ws.next().await, Some(Err(WsError::Recv(_)))));
+            assert!(ws.next().await.is_none());
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            close_frame_after_oversized(&mut client, 4096).await,
+            (CLOSE_MESSAGE_TOO_BIG, "4096 bytes sent, 1024 allowed".to_string())
+        );
+        assert!(finished(done).await.is_ok());
+    }
+
+    /// The wording is replaceable, and the last one set wins.
+    #[r2e_core::test]
+    async fn too_big_reason_set_twice_keeps_the_last() {
+        let (mut client, done) = connect(Some(1024), WsStream::new, |mut ws| async move {
+            ws.set_too_big_reason(|_| "first".to_string());
+            ws.set_too_big_reason(|_| "update too large for this room".to_string());
+            let _ = ws.next().await;
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            close_frame_after_oversized(&mut client, 4096).await,
+            (CLOSE_MESSAGE_TOO_BIG, "update too large for this room".to_string())
+        );
+        assert!(finished(done).await.is_ok());
+    }
+
+    /// The 123-byte bound of #1528 applies to a hook's reason too: an
+    /// unbounded one would make the close frame unsendable.
+    #[r2e_core::test]
+    async fn too_big_reason_is_bounded_to_123_bytes() {
+        let (mut client, done) = connect(Some(1024), WsStream::new, |mut ws| async move {
+            ws.set_too_big_reason(|_| "é".repeat(100));
+            let _ = ws.next().await;
+            Ok(())
+        })
+        .await;
+        assert_eq!(
+            close_frame_after_oversized(&mut client, 4096).await,
+            (CLOSE_MESSAGE_TOO_BIG, "é".repeat(61))
+        );
+        assert!(finished(done).await.is_ok());
+    }
+
+    /// A message within the bound never calls the hook.
+    #[r2e_core::test]
+    async fn too_big_reason_is_not_called_within_the_limit() {
+        let (mut client, done) = connect(Some(1024), WsStream::new, |mut ws| async move {
+            ws.set_too_big_reason(|_| panic!("the hook must not run for an accepted message"));
+            match ws.next().await {
+                Some(Ok(Message::Binary(bytes))) => assert_eq!(bytes.len(), 1024),
+                other => panic!("expected the binary message, got {other:?}"),
+            }
+            Ok(())
+        })
+        .await;
+        client
+            .send(ClientMessage::binary(vec![7u8; 1024]))
+            .await
+            .unwrap();
+        assert!(finished(done).await.is_ok());
+    }
+
     #[r2e_core::test]
     async fn message_within_the_limit_is_not_refused() {
         let (mut client, done) = connect(Some(1024), WsStream::new, |mut ws| async move {

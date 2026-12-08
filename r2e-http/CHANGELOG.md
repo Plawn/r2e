@@ -15,6 +15,13 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Added
+
+- `ws::message_too_big(&Error) -> Option<MessageTooBig>` reads, from a
+  WebSocket receive error, the size the peer sent and the bound it broke
+  (#1529). `r2e-core` hands them to the reason hook of the `1009` close
+  frame (`WsStream::set_too_big_reason`).
+
 ## [0.7.2] - 2026-11-29
 
 ### Added

@@ -223,6 +223,9 @@ impl std::error::Error for WsError {}
 /// `ws:<Controller>::<method>`. See `docs/features/22-serve-lifecycle.md`.
 pub struct WsStream {
     inner: WebSocket,
+    /// The reason written in the [`CLOSE_MESSAGE_TOO_BIG`] frame, when the
+    /// session chose one ([`set_too_big_reason`](Self::set_too_big_reason)).
+    too_big_reason: Option<TooBigReason>,
     /// The app shutdown token, when this stream belongs to a serving app.
     /// `None` for a hand-built stream ([`new`](Self::new)) and for a session in
     /// an app that is not served through `run()` (`TestApp`), which is exactly
@@ -273,6 +276,21 @@ fn bound_close_reason(mut reason: String) -> String {
     reason
 }
 
+pub use crate::http::ws::MessageTooBig;
+
+/// The session's own wording for the [`CLOSE_MESSAGE_TOO_BIG`] close frame.
+type TooBigReason = Box<dyn FnOnce(MessageTooBig) -> String + Send>;
+
+/// The reason of the [`CLOSE_MESSAGE_TOO_BIG`] frame answering `error`: the
+/// session's wording when it set one and the sizes are known, the fixed
+/// `"message too big"` otherwise. Bounded like any close reason.
+fn too_big_close_reason(hook: Option<TooBigReason>, error: &crate::http::Error) -> String {
+    match (hook, crate::http::ws::message_too_big(error)) {
+        (Some(hook), Some(sizes)) => bound_close_reason(hook(sizes)),
+        _ => "message too big".to_owned(),
+    }
+}
+
 impl crate::http::ws::IsWebSocket for WsStream {}
 
 impl WsStream {
@@ -285,6 +303,7 @@ impl WsStream {
     pub fn new(socket: WebSocket) -> Self {
         Self {
             inner: socket,
+            too_big_reason: None,
             shutdown: None,
             closed: false,
         }
@@ -298,6 +317,7 @@ impl WsStream {
     pub fn with_shutdown(socket: WebSocket, shutdown: Option<CancelToken>) -> Self {
         Self {
             inner: socket,
+            too_big_reason: None,
             shutdown,
             closed: false,
         }
@@ -314,6 +334,27 @@ impl WsStream {
     /// connection on their side when they asked for one and got none).
     pub fn protocol(&self) -> Option<&str> {
         self.inner.protocol().and_then(|value| value.to_str().ok())
+    }
+
+    /// Choose the reason of the [`CLOSE_MESSAGE_TOO_BIG`] (`1009`) close frame
+    /// this stream writes when the peer sends a message or a frame over the
+    /// route's `max_message_size` / `max_frame_size`.
+    ///
+    /// Without it the reason is the fixed `"message too big"`. `reason` is
+    /// called at most once, when the oversized message arrives, with the size
+    /// that broke the bound and the bound itself ([`MessageTooBig`]). What it
+    /// returns is bounded like any close reason: truncated to 123 bytes on a
+    /// UTF-8 character boundary (see [`close_with`](Self::close_with)).
+    /// Calling this again replaces the previous wording.
+    ///
+    /// ```ignore
+    /// ws.set_too_big_reason(|m| format!("message of {} bytes over the {} allowed", m.size, m.limit));
+    /// ```
+    pub fn set_too_big_reason<F>(&mut self, reason: F)
+    where
+        F: FnOnce(MessageTooBig) -> String + Send + 'static,
+    {
+        self.too_big_reason = Some(Box::new(reason));
     }
 
     /// The app shutdown token this session observes, if any.
@@ -493,13 +534,15 @@ impl WsStream {
     /// A message or frame over the route's `max_message_size` /
     /// `max_frame_size` is reported as `Some(Err(WsError::Recv(_)))`, after a
     /// [`CLOSE_MESSAGE_TOO_BIG`] close frame has been sent to the peer; the
-    /// stream is over from then on.
+    /// stream is over from then on. The frame's reason is `"message too big"`
+    /// unless [`set_too_big_reason`](Self::set_too_big_reason) chose another.
     pub async fn next(&mut self) -> Option<Result<Message, WsError>> {
         let received = self.receive().await;
         if let Some(Err(WsError::Recv(error))) = &received
             && crate::http::ws::is_message_too_big(error)
         {
-            self.refuse_too_big().await;
+            let reason = too_big_close_reason(self.too_big_reason.take(), error);
+            self.refuse_too_big(reason).await;
         }
         received
     }
@@ -562,11 +605,11 @@ impl WsStream {
     /// left to drain here: when the oversized frame was refused on its header,
     /// its payload is still inbound and the connection may be reset once the
     /// socket is dropped. The close frame is flushed before that.
-    async fn refuse_too_big(&mut self) {
+    async fn refuse_too_big(&mut self, reason: String) {
         self.closed = true;
         let frame = CloseFrame {
             code: CLOSE_MESSAGE_TOO_BIG,
-            reason: "message too big".into(),
+            reason: reason.into(),
         };
         let _ = crate::rt::timeout(CLOSE_HANDSHAKE_TIMEOUT, async {
             if self.send(Message::Close(Some(frame))).await.is_ok() {

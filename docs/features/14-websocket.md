@@ -541,6 +541,18 @@ impl RealtimeController {
 
 A message over the bound ends the connection: the server answers with a **`1009` Message Too Big** close frame (`CLOSE_MESSAGE_TOO_BIG`), the read fails (`next()` yields the error, then `None`), and the message never reaches the handler. It is not buffered first — with `max_message_size` set, the frame limit is clamped to it (`min(max_frame_size or 16 MiB, max_message_size)`), so an oversized single-frame message is refused on its frame header, and a fragmented one is cut as soon as the accumulated size passes the bound. `max_frame_size` alone bounds each frame and leaves the message default.
 
+The close frame's reason is `"message too big"` unless the session words it itself with `set_too_big_reason`. The closure runs at most once, when the oversized message arrives, with the size that broke the bound and the bound (`MessageTooBig { size, limit }`, in bytes — `size` is the length the refused frame announced, or what a fragmented message had accumulated):
+
+```rust
+#[ws("/collab", max_message_size = "collab_limit")]
+async fn collab(&self, mut ws: WsStream) {
+    ws.set_too_big_reason(|m| format!("update of {} bytes over the {} allowed", m.size, m.limit));
+    while let Some(Ok(msg)) = ws.next().await { /* ... */ }
+}
+```
+
+A close reason holds at most 123 bytes: a longer one is truncated on a UTF-8 character boundary, as with `close_with`.
+
 The limits apply to what the server reads, not to what the handler sends. In tests, `WsTestClient::assert_closed()` waits for the server to end the connection.
 
 ## Summary
