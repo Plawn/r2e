@@ -21,6 +21,7 @@
 //! tagged enums, `#[serde(flatten)]` and `serde_json::Value` fields see the
 //! value as stored. Map keys are strings and are not parsed.
 
+use std::cell::RefCell;
 use std::collections::hash_map;
 use std::fmt;
 
@@ -54,12 +55,93 @@ impl de::Error for DeError {
 pub(crate) fn from_value<'de, T: de::Deserialize<'de>>(
     value: &'de ConfigValue,
 ) -> Result<T, DeError> {
-    T::deserialize(ValueDeserializer(value))
+    T::deserialize(ValueDeserializer::new(value))
+}
+
+/// The values a deserialization skipped: every node handed to
+/// `deserialize_ignored_any`, i.e. a key no field of the target type read
+/// (serde's derive sends an unknown struct field there).
+///
+/// Nodes are recorded by address — the tree is borrowed for the whole
+/// deserialization, so an address identifies one node — and turned back into
+/// key paths by [`paths`](Self::paths). Recording here, inside the one
+/// deserializer every config value goes through, is what keeps the coercions
+/// of a tracked read identical to those of a normal one.
+#[derive(Default)]
+pub(crate) struct IgnoredLog(RefCell<Vec<*const ConfigValue>>);
+
+impl IgnoredLog {
+    /// The dotted path, relative to `tree`, of every recorded node, sorted.
+    /// `tree` must be the value the tracked deserializer was built over.
+    pub(crate) fn paths(&self, tree: &ConfigValue) -> Vec<String> {
+        fn walk(
+            node: &ConfigValue,
+            path: &mut Vec<String>,
+            ignored: &[*const ConfigValue],
+            out: &mut Vec<String>,
+        ) {
+            if ignored.contains(&std::ptr::from_ref(node)) {
+                out.push(path.join("."));
+                return;
+            }
+            match node {
+                ConfigValue::Map(map) => {
+                    for (key, value) in map {
+                        path.push(key.clone());
+                        walk(value, path, ignored, out);
+                        path.pop();
+                    }
+                }
+                ConfigValue::List(items) => {
+                    for (index, value) in items.iter().enumerate() {
+                        path.push(index.to_string());
+                        walk(value, path, ignored, out);
+                        path.pop();
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let ignored = self.0.borrow();
+        let mut out = Vec::new();
+        if !ignored.is_empty() {
+            walk(tree, &mut Vec::new(), &ignored, &mut out);
+            out.sort();
+        }
+        out
+    }
 }
 
 /// Serde deserializer over a borrowed [`ConfigValue`].
 #[derive(Clone, Copy)]
-pub(crate) struct ValueDeserializer<'de>(pub(crate) &'de ConfigValue);
+pub(crate) struct ValueDeserializer<'de> {
+    value: &'de ConfigValue,
+    /// Where skipped values are recorded, when the caller asked for them.
+    ignored: Option<&'de IgnoredLog>,
+}
+
+impl<'de> ValueDeserializer<'de> {
+    pub(crate) fn new(value: &'de ConfigValue) -> Self {
+        Self {
+            value,
+            ignored: None,
+        }
+    }
+
+    /// Like [`new`](Self::new), recording every skipped value into `ignored`.
+    pub(crate) fn tracking(value: &'de ConfigValue, ignored: &'de IgnoredLog) -> Self {
+        Self {
+            value,
+            ignored: Some(ignored),
+        }
+    }
+
+    /// The deserializer of a value nested in this one: same log.
+    fn child(self, value: &'de ConfigValue) -> Self {
+        Self { value, ..self }
+    }
+}
 
 fn parse_bool(s: &str) -> Option<bool> {
     match s.to_ascii_lowercase().as_str() {
@@ -73,7 +155,7 @@ macro_rules! coerce_signed {
     ($($method:ident),+) => {
         $(
             fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
-                match self.0 {
+                match self.value {
                     ConfigValue::String(s) => match s.parse::<i64>() {
                         Ok(i) => visitor.visit_i64(i),
                         Err(_) => self.deserialize_any(visitor),
@@ -89,7 +171,7 @@ macro_rules! coerce_unsigned {
     ($($method:ident),+) => {
         $(
             fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
-                match self.0 {
+                match self.value {
                     ConfigValue::String(s) => {
                         if let Ok(i) = s.parse::<i64>() {
                             visitor.visit_i64(i)
@@ -110,7 +192,7 @@ macro_rules! coerce_float {
     ($($method:ident),+) => {
         $(
             fn $method<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
-                match self.0 {
+                match self.value {
                     ConfigValue::String(s) => match s.parse::<f64>() {
                         Ok(f) => visitor.visit_f64(f),
                         Err(_) => self.deserialize_any(visitor),
@@ -126,14 +208,14 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     type Error = DeError;
 
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
-        match self.0 {
+        match self.value {
             ConfigValue::String(s) => visitor.visit_borrowed_str(s),
             ConfigValue::Integer(i) => visitor.visit_i64(*i),
             ConfigValue::Float(f) => visitor.visit_f64(*f),
             ConfigValue::Bool(b) => visitor.visit_bool(*b),
             ConfigValue::Null => visitor.visit_unit(),
-            ConfigValue::List(items) => visit_seq(items, visitor),
-            ConfigValue::Map(map) => visit_map(map.iter(), visitor),
+            ConfigValue::List(items) => visit_seq(items, self.ignored, visitor),
+            ConfigValue::Map(map) => visit_map(map.iter(), self.ignored, visitor),
         }
     }
 
@@ -152,7 +234,7 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     coerce_float!(deserialize_f32, deserialize_f64);
 
     fn deserialize_bool<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
-        match self.0 {
+        match self.value {
             ConfigValue::String(s) => match parse_bool(s) {
                 Some(b) => visitor.visit_bool(b),
                 None => self.deserialize_any(visitor),
@@ -162,7 +244,7 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     }
 
     fn deserialize_str<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
-        match self.0 {
+        match self.value {
             ConfigValue::Integer(i) => visitor.visit_string(i.to_string()),
             ConfigValue::Float(f) => visitor.visit_string(f.to_string()),
             ConfigValue::Bool(b) => visitor.visit_string(b.to_string()),
@@ -179,7 +261,7 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     }
 
     fn deserialize_option<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
-        match self.0 {
+        match self.value {
             ConfigValue::Null => visitor.visit_none(),
             _ => visitor.visit_some(self),
         }
@@ -206,11 +288,11 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     }
 
     fn deserialize_seq<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
-        match self.0 {
-            ConfigValue::List(items) => visit_seq(items, visitor),
-            ConfigValue::Null => visit_seq(&[], visitor),
+        match self.value {
+            ConfigValue::List(items) => visit_seq(items, self.ignored, visitor),
+            ConfigValue::Null => visit_seq(&[], self.ignored, visitor),
             ConfigValue::Map(_) => self.deserialize_any(visitor),
-            scalar => visit_seq(std::slice::from_ref(scalar), visitor),
+            scalar => visit_seq(std::slice::from_ref(scalar), self.ignored, visitor),
         }
     }
 
@@ -232,8 +314,8 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     }
 
     fn deserialize_map<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
-        match self.0 {
-            ConfigValue::Null => visit_map(Default::default(), visitor),
+        match self.value {
+            ConfigValue::Null => visit_map(Default::default(), self.ignored, visitor),
             _ => self.deserialize_any(visitor),
         }
     }
@@ -253,11 +335,14 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
         _variants: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, DeError> {
-        match self.0 {
+        match self.value {
             ConfigValue::String(s) => visitor.visit_enum(BorrowedStrDeserializer::new(s)),
             ConfigValue::Map(map) if map.len() == 1 => {
                 let (variant, value) = map.iter().next().expect("len == 1");
-                visitor.visit_enum(EnumDeserializer { variant, value })
+                visitor.visit_enum(EnumDeserializer {
+                    variant,
+                    value: self.child(value),
+                })
             }
             other => Err(de::Error::invalid_type(unexpected(other), &visitor)),
         }
@@ -276,6 +361,9 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     }
 
     fn deserialize_ignored_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+        if let Some(ignored) = self.ignored {
+            ignored.0.borrow_mut().push(std::ptr::from_ref(self.value));
+        }
         visitor.visit_unit()
     }
 }
@@ -294,11 +382,13 @@ fn unexpected(value: &ConfigValue) -> de::Unexpected<'_> {
 
 fn visit_seq<'de, V: Visitor<'de>>(
     items: &'de [ConfigValue],
+    ignored: Option<&'de IgnoredLog>,
     visitor: V,
 ) -> Result<V::Value, DeError> {
     let mut seq = SeqDeserializer {
         iter: items.iter(),
         consumed: 0,
+        ignored,
     };
     let value = visitor.visit_seq(&mut seq)?;
     let remaining = seq.iter.len();
@@ -314,14 +404,20 @@ fn visit_seq<'de, V: Visitor<'de>>(
 
 fn visit_map<'de, V: Visitor<'de>>(
     iter: hash_map::Iter<'de, String, ConfigValue>,
+    ignored: Option<&'de IgnoredLog>,
     visitor: V,
 ) -> Result<V::Value, DeError> {
-    visitor.visit_map(MapDeserializer { iter, value: None })
+    visitor.visit_map(MapDeserializer {
+        iter,
+        value: None,
+        ignored,
+    })
 }
 
 struct SeqDeserializer<'de> {
     iter: std::slice::Iter<'de, ConfigValue>,
     consumed: usize,
+    ignored: Option<&'de IgnoredLog>,
 }
 
 impl<'de> SeqAccess<'de> for SeqDeserializer<'de> {
@@ -334,7 +430,11 @@ impl<'de> SeqAccess<'de> for SeqDeserializer<'de> {
         match self.iter.next() {
             Some(value) => {
                 self.consumed += 1;
-                seed.deserialize(ValueDeserializer(value)).map(Some)
+                seed.deserialize(ValueDeserializer {
+                    value,
+                    ignored: self.ignored,
+                })
+                .map(Some)
             }
             None => Ok(None),
         }
@@ -348,6 +448,7 @@ impl<'de> SeqAccess<'de> for SeqDeserializer<'de> {
 struct MapDeserializer<'de> {
     iter: hash_map::Iter<'de, String, ConfigValue>,
     value: Option<&'de ConfigValue>,
+    ignored: Option<&'de IgnoredLog>,
 }
 
 impl<'de> MapAccess<'de> for MapDeserializer<'de> {
@@ -372,7 +473,10 @@ impl<'de> MapAccess<'de> for MapDeserializer<'de> {
             .value
             .take()
             .ok_or_else(|| <DeError as de::Error>::custom("value requested before key"))?;
-        seed.deserialize(ValueDeserializer(value))
+        seed.deserialize(ValueDeserializer {
+            value,
+            ignored: self.ignored,
+        })
     }
 
     fn size_hint(&self) -> Option<usize> {
@@ -383,7 +487,7 @@ impl<'de> MapAccess<'de> for MapDeserializer<'de> {
 /// Externally tagged enum: `{ variant: value }`.
 struct EnumDeserializer<'de> {
     variant: &'de str,
-    value: &'de ConfigValue,
+    value: ValueDeserializer<'de>,
 }
 
 impl<'de> EnumAccess<'de> for EnumDeserializer<'de> {
@@ -399,24 +503,24 @@ impl<'de> EnumAccess<'de> for EnumDeserializer<'de> {
     }
 }
 
-struct VariantDeserializer<'de>(&'de ConfigValue);
+struct VariantDeserializer<'de>(ValueDeserializer<'de>);
 
 impl<'de> VariantAccess<'de> for VariantDeserializer<'de> {
     type Error = DeError;
 
     fn unit_variant(self) -> Result<(), DeError> {
-        match self.0 {
+        match self.0.value {
             ConfigValue::Null => Ok(()),
             other => Err(de::Error::invalid_type(unexpected(other), &"unit variant")),
         }
     }
 
     fn newtype_variant_seed<T: DeserializeSeed<'de>>(self, seed: T) -> Result<T::Value, DeError> {
-        seed.deserialize(ValueDeserializer(self.0))
+        seed.deserialize(self.0)
     }
 
     fn tuple_variant<V: Visitor<'de>>(self, _len: usize, visitor: V) -> Result<V::Value, DeError> {
-        de::Deserializer::deserialize_seq(ValueDeserializer(self.0), visitor)
+        de::Deserializer::deserialize_seq(self.0, visitor)
     }
 
     fn struct_variant<V: Visitor<'de>>(
@@ -424,6 +528,6 @@ impl<'de> VariantAccess<'de> for VariantDeserializer<'de> {
         _fields: &'static [&'static str],
         visitor: V,
     ) -> Result<V::Value, DeError> {
-        de::Deserializer::deserialize_map(ValueDeserializer(self.0), visitor)
+        de::Deserializer::deserialize_map(self.0, visitor)
     }
 }

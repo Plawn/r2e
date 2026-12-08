@@ -592,6 +592,37 @@ The path stops at a buffered (internally tagged / untagged) enum: an error
 inside one reports the enum's own key (`app.engines.1`). Through
 `load_config` it fails the boot in the usual missing-key report.
 
+**Unread keys** (#1477). `SerdeConfig::<T>::unread_keys(config, prefix) ->
+Result<Vec<String>, ConfigError>` returns every key under `prefix` that no
+field of `T` read, as full r2e keys (`memory.retentoin`,
+`memory.stores.1.readonyl`), sorted, a skipped subtree once by its root. It is
+a second, discarded deserialization of the same `tree(prefix)` through
+`ValueDeserializer::tracking`: the deserializer records the address of every
+node handed to `deserialize_ignored_any` in an `IgnoredLog`, and
+`IgnoredLog::paths` walks the tree to turn addresses back into paths
+(`config/de.rs`). Design notes:
+
+- **Why not expose `ValueDeserializer`** so an app plugs `serde_ignored`: that
+  would freeze the deserializer (and its coercion rules) as public API for one
+  use case, and push a serde-wrapper recipe onto every app. A strict mode on
+  `SerdeConfig` meets the same acceptance criteria with one method and no new
+  dependency; `mod de` stays private.
+- **Why inside the deserializer, not a `serde_ignored` wrapper**: the tracked
+  read is the normal read plus one `push` — the coercions cannot drift.
+- **Limits** (tested as such in `tests/config/serde_config.rs`): no false
+  positive, but unknown keys next to a `#[serde(flatten)]` field (and inside
+  the flattened value) and inside internally tagged / adjacently tagged /
+  untagged enum variants are not seen — serde derive buffers them into
+  `Content` via `deserialize_any` and never calls `deserialize_ignored_any`
+  on our deserializer. `serde_ignored` has the same blind spot.
+- **Root reads return the list as is**: with `prefix = None`, `server`,
+  `tracing`, `r2e`, `cors`, plugin prefixes… are listed like any other
+  undeclared section. Core cannot enumerate the prefixes of plugins (they are
+  only known per `Plugin::CONFIG_PREFIX`, at install), so no filter is
+  applied; the caller filters, or reads under a prefix.
+- Not wired into `load_config`: it is opt-in and the caller decides between a
+  warning and a refusal.
+
 **Trade-offs vs. the derive** (deliberate):
 
 - **No aggregated report** — serde stops at the first error, so a boot lists

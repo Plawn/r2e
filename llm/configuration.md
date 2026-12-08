@@ -1,7 +1,7 @@
 ---
 topic: configuration
 features: core
-tokens: ~4900
+tokens: ~5200
 requires: di-beans
 ---
 
@@ -168,6 +168,40 @@ b.load_config::<Settings>()                 // or load_config::<SerdeConfig<Work
 - Errors name the r2e key (`worker.backends.1.remote.url`).
 - Trade-offs vs. the derive: serde stops at the first error (no every-key
   report), and no `PropertyMeta` (field introspection is empty).
+
+**Unknown keys.** A key no field reads (a typo, a leftover) is silently accepted
+by `load_config`. `SerdeConfig::<T>::unread_keys(&config, prefix)` returns all of
+them at once as full keys (`memory.retentoin`), sorted; warn or refuse to start:
+
+```rust
+#[derive(serde::Deserialize, Clone, Debug)]
+pub struct MemorySettings {
+    #[serde(default)]
+    pub retention: u32,
+}
+
+fn reject_unknown_keys(config: &R2eConfig) -> Result<(), String> {
+    let unread = SerdeConfig::<MemorySettings>::unread_keys(config, Some("memory"))
+        .map_err(|e| e.to_string())?;
+    if unread.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("unknown config keys: {}", unread.join(", ")))
+    }
+}
+# fn main() {}
+```
+
+- Same deserializer as `load_config`, so the string coercions are identical; a
+  skipped subtree is listed once, by its root.
+- It never lists a key that was read, but misses unknown keys next to a
+  `#[serde(flatten)]` field and inside internally tagged / adjacently tagged /
+  untagged enum variants (serde buffers those). `HashMap` fields accept any key.
+- With `prefix = None` every top-level section `T` does not declare is listed,
+  the framework's and plugins' own included (`server`, `tracing`, `r2e`, …):
+  filter out the roots your app does not own.
+- Call it wherever you hold the `R2eConfig` — e.g. a fallible `#[bean]` /
+  `#[producer]` constructor taking `config: R2eConfig`, whose `Err` aborts the boot.
 
 ### Config providers and rotation
 

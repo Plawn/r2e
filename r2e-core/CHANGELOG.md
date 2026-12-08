@@ -44,6 +44,20 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   an implementation detail (`docs/claude/beans-di.md` § Construction order),
   and a bean kept private to a module is a `pub struct` in a private `mod`.
 
+### Added
+
+- `SerdeConfig::<T>::unread_keys(config, prefix)` returns the config keys
+  present in a section that no field of `T` read (#1477): a misspelt key
+  comes back as its full r2e key (`memory.retentoin`), every unknown key in
+  one call, sorted, a skipped subtree once by its root. The tracked read goes
+  through the same deserializer as `load_config`, so the string coercions
+  (`${VAR}` / `R2E_*` into integers and bools) are unchanged. No false
+  positive; unknown keys next to a `#[serde(flatten)]` field and inside
+  internally tagged / untagged enum variants are not seen (serde buffers
+  them). Read at the root, the list includes the framework's own sections
+  (`server`, `tracing`, …) as is — the caller filters. Nothing changes for
+  code that does not call it.
+
 ### Fixed
 
 - An `Opaque` rejection re-wrapped by a non-passthrough envelope keeps the

@@ -288,6 +288,171 @@ fn error_key_falls_back_to_prefix_then_root() {
     assert_eq!(key, "<root>");
 }
 
+// ── unread_keys: the keys no field read (#1477) ────────────────────────────
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+struct Store {
+    url: String,
+    #[serde(default)]
+    readonly: bool,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+#[serde(rename_all = "kebab-case")]
+struct Memory {
+    #[serde(default)]
+    retention_days: u32,
+    #[serde(default)]
+    compact: bool,
+    #[serde(default)]
+    stores: Vec<Store>,
+    #[serde(default)]
+    labels: std::collections::HashMap<String, String>,
+    region: Option<String>,
+}
+
+const MEMORY_YAML: &str = r#"
+memory:
+  retention-days: 30
+  retentoin: 7
+  stores:
+    - url: http://one
+    - url: http://two
+      readonyl: true
+  labels:
+    anything: goes
+  legacy:
+    nested:
+      deep: 1
+other:
+  key: 1
+"#;
+
+/// The acceptance case: a misspelt key in a section read through
+/// `SerdeConfig<T>` comes back as its full r2e key — and so does every other
+/// unread key, in one call, a skipped subtree being named once by its root.
+#[test]
+fn unread_keys_lists_every_key_no_field_read() {
+    let config = R2eConfig::from_yaml_str(MEMORY_YAML).unwrap();
+    let unread = SerdeConfig::<Memory>::unread_keys(&config, Some("memory")).unwrap();
+    assert_eq!(
+        unread,
+        ["memory.legacy", "memory.retentoin", "memory.stores.1.readonyl"]
+    );
+}
+
+/// A section whose every key is read reports nothing — including the keys of
+/// a `HashMap` field (any key is legitimate there) and an `Option` field.
+#[test]
+fn unread_keys_is_empty_when_every_key_is_read() {
+    let config = R2eConfig::from_yaml_str(
+        "memory:\n  retention-days: 30\n  region: eu\n  labels:\n    a: b\n  stores:\n    - url: u\n      readonly: true\n",
+    )
+    .unwrap();
+    assert!(SerdeConfig::<Memory>::unread_keys(&config, Some("memory"))
+        .unwrap()
+        .is_empty());
+    // An absent section reads as an empty map: nothing to report either.
+    assert!(SerdeConfig::<Memory>::unread_keys(&config, Some("absent"))
+        .unwrap()
+        .is_empty());
+}
+
+/// The tracked read goes through the same deserializer as `from_config`: a
+/// string (what `${VAR}` and `R2E_*` produce) still coerces into an integer
+/// and a bool, so a coerced key is neither rejected nor reported.
+#[test]
+fn unread_keys_keeps_the_string_coercions_of_the_normal_path() {
+    let mut config = R2eConfig::from_yaml_str("memory:\n  typo: 1\n").unwrap();
+    config.set("memory.retention-days", "30".into());
+    config.set("memory.compact", "yes".into());
+
+    let normal = SerdeConfig::<Memory>::from_config(&config, Some("memory")).unwrap();
+    assert_eq!(normal.retention_days, 30);
+    assert!(normal.compact);
+
+    let unread = SerdeConfig::<Memory>::unread_keys(&config, Some("memory")).unwrap();
+    assert_eq!(unread, ["memory.typo"]);
+}
+
+/// A section that does not deserialize fails exactly as `from_config` does.
+#[test]
+fn unread_keys_returns_the_deserialize_error_of_the_normal_path() {
+    let config = R2eConfig::from_yaml_str("memory:\n  retention-days: [nope]\n").unwrap();
+    match SerdeConfig::<Memory>::unread_keys(&config, Some("memory")) {
+        Err(ConfigError::Deserialize { key, .. }) => assert_eq!(key, "memory.retention-days"),
+        other => panic!("expected a Deserialize error, got {other:?}"),
+    }
+}
+
+/// Read at the root, the list is returned as is: every top-level section the
+/// type does not declare is named — the framework's own (`server`, `tracing`)
+/// included. Filtering those is the caller's job (documented on the method).
+#[test]
+fn unread_keys_at_the_root_lists_framework_sections_too() {
+    let config = R2eConfig::from_yaml_str(
+        "name: root\nnmae: typo\nserver:\n  port: 8080\ntracing:\n  filter: info\n",
+    )
+    .unwrap();
+    let unread = SerdeConfig::<RootSettings>::unread_keys(&config, None).unwrap();
+    assert_eq!(unread, ["nmae", "server", "tracing"]);
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+struct Limits {
+    #[serde(default)]
+    rps: u32,
+}
+
+#[derive(Deserialize, Clone, Debug, Default, PartialEq)]
+struct Tuning {
+    #[serde(default)]
+    depth: Limits,
+}
+
+#[derive(Deserialize, Clone, Debug, PartialEq)]
+struct Flattened {
+    name: String,
+    #[serde(default)]
+    tuning: Tuning,
+    #[serde(flatten)]
+    limits: Limits,
+}
+
+/// `#[serde(flatten)]`: a key read through the flattened field is never
+/// reported wrongly. The documented limit, pinned here: the struct buffers
+/// every key it does not name itself and drops the leftovers silently, so an
+/// unknown key **at that level** (`flat.rsp`) is not reported. A named,
+/// non-flattened field of the same struct is still deserialized directly, so
+/// unknown keys below it are.
+#[test]
+fn unread_keys_never_reports_a_flattened_key_and_misses_its_siblings() {
+    let config = R2eConfig::from_yaml_str(
+        "flat:\n  name: n\n  rps: 5\n  rsp: 6\n  tuning:\n    depth:\n      rps: 1\n      rsp: 2\n",
+    )
+    .unwrap();
+    let read = SerdeConfig::<Flattened>::from_config(&config, Some("flat")).unwrap();
+    assert_eq!(read.limits.rps, 5);
+
+    let unread = SerdeConfig::<Flattened>::unread_keys(&config, Some("flat")).unwrap();
+    assert_eq!(unread, ["flat.tuning.depth.rsp"]);
+}
+
+/// Internally tagged enum (`Engine` is `#[serde(tag = "kind")]`): neither the
+/// tag nor a variant's fields are reported wrongly. The documented limit,
+/// pinned here: the variant's content is buffered by serde, so an unknown key
+/// **inside a variant** (`app.engines.0.kye`) is not reported, while one next
+/// to the enum list (`app.enginse`) is.
+#[test]
+fn unread_keys_never_reports_a_tagged_enum_key_and_misses_keys_inside_it() {
+    let config = R2eConfig::from_yaml_str(
+        "app:\n  name: catalog\n  enginse: []\n  engines:\n    - kind: local\n      key: l1\n      kye: oops\n",
+    )
+    .unwrap();
+    let unread = SerdeConfig::<Settings>::unread_keys(&config, Some("app")).unwrap();
+    assert_eq!(unread, ["app.enginse"]);
+}
+
 // ── AppBuilder integration ─────────────────────────────────────────────────
 
 #[derive(Deserialize, Clone, Debug)]
