@@ -806,7 +806,7 @@ pub fn parse(item: syn::ItemImpl) -> syn::Result<RoutesImplDef> {
             ("max_frame_size", &wm.max_frame_size),
         ] {
             if let Some(limit) = limit {
-                check_ws_limit(name, limit, other_methods.iter())?;
+                check_ws_limit(name, limit, wm, &other_methods, &request_helper_methods)?;
             }
         }
     }
@@ -831,22 +831,27 @@ pub fn parse(item: syn::ItemImpl) -> syn::Result<RoutesImplDef> {
 }
 
 /// Check a `#[ws(max_message_size = "...")]` / `#[ws(max_frame_size = "...")]`
-/// method name against the host impl block's *plain* methods. The provider
-/// must be a **sync** `&self`-only method: it is called at each upgrade, between
-/// the pipeline and the handshake. Its `usize` return is enforced by an
-/// ascription at the call site. An expression limit needs no check.
-fn check_ws_limit<'a>(
+/// method name against the host impl block's helpers: its *plain* methods and
+/// its `#[request_helper]`s. The provider must be a **sync** `&self` method:
+/// it is called at each upgrade, between the pipeline and the handshake. Its
+/// `usize` return is enforced by an ascription at the call site. Beyond
+/// `&self` it may take any of the route's own parameters by shared reference
+/// (#1505) — see [`ws_limit_args`]. An expression limit needs no check.
+fn check_ws_limit(
     name: &str,
     limit: &crate::extract::route::WsLimit,
-    plain_methods: impl Iterator<Item = &'a syn::ImplItemFn>,
+    wm: &WsMethod,
+    plain_methods: &[syn::ImplItemFn],
+    request_helpers: &[syn::ImplItemFn],
 ) -> syn::Result<()> {
     let crate::extract::route::WsLimit::Method(lit) = limit else {
         return Ok(());
     };
-    let (_, is_async) = crate::util::self_method::resolve_self_method(
-        lit,
-        plain_methods,
-        |target| {
+    let target = lit.value();
+    let Some((provider, on_facade)) = ws_limit_provider(lit, plain_methods, request_helpers)
+    else {
+        return Err(syn::Error::new(
+            lit.span(),
             format!(
                 "{name} = \"{target}\" does not name a plain method in this impl block\n\n\
                  A string names a plain, sync `&self` method returning `usize` (a size in \
@@ -858,11 +863,21 @@ fn check_ws_limit<'a>(
                  The method is called at each upgrade; read the limit from a \
                  `#[config(\"...\")]` field or an injected bean. For a fixed size, pass an \
                  expression instead: `{name} = 64 * 1024`."
-            )
-        },
-        "a #[ws] size limit provider must take only `&self` (no parameters) and return `usize`",
-    )?;
-    if is_async {
+            ),
+        ));
+    };
+    let takes_shared_self = matches!(
+        provider.sig.inputs.first(),
+        Some(syn::FnArg::Receiver(receiver))
+            if receiver.reference.is_some() && receiver.mutability.is_none()
+    );
+    if !takes_shared_self {
+        return Err(syn::Error::new_spanned(
+            &provider.sig,
+            "a #[ws] size limit provider must be a `&self` method returning `usize`",
+        ));
+    }
+    if provider.sig.asyncness.is_some() {
         return Err(syn::Error::new(
             lit.span(),
             format!(
@@ -873,5 +888,157 @@ fn check_ws_limit<'a>(
             ),
         ));
     }
-    Ok(())
+    if on_facade && wm.member.decorators.anonymous {
+        return Err(syn::Error::new(
+            lit.span(),
+            format!(
+                "{name} = \"{target}\" names a #[request_helper], which an #[anonymous] route \
+                 cannot call\n\n\
+                 A #[request_helper] lives on the request façade and reads the struct-level \
+                 identity; an #[anonymous] route skips identity extraction and has no façade. \
+                 Make `{target}` a plain method (drop #[request_helper]), or drop #[anonymous]."
+            ),
+        ));
+    }
+    ws_limit_args(name, lit, provider, wm).map(|_| ())
+}
+
+/// The method a `#[ws]` size limit names, and whether it lives on the request
+/// façade (a `#[request_helper]`) rather than on the core (a plain method).
+pub(crate) fn ws_limit_provider<'a>(
+    lit: &syn::LitStr,
+    plain_methods: &'a [syn::ImplItemFn],
+    request_helpers: &'a [syn::ImplItemFn],
+) -> Option<(&'a syn::ImplItemFn, bool)> {
+    let target = lit.value();
+    let named = |methods: &'a [syn::ImplItemFn]| methods.iter().find(|m| m.sig.ident == target);
+    named(plain_methods)
+        .map(|m| (m, false))
+        .or_else(|| named(request_helpers).map(|m| (m, true)))
+}
+
+/// Resolve the parameters of a `#[ws]` size limit provider against the
+/// route's own (#1505): each provider parameter `&T` receives the route
+/// parameter of type `T` — a `Path`, a `Query`, a param-level identity — which
+/// the entry function has extracted by the time it reads the limit. Returns,
+/// per provider parameter, the index of the route parameter it borrows (the
+/// `__arg_<i>` numbering of the generated entry function).
+///
+/// Matched by type, compared token for token: a route has at most one
+/// parameter of a given extractor type in practice, and a pattern
+/// (`Path(room): Path<String>`) has no name to match on.
+pub(crate) fn ws_limit_args(
+    name: &str,
+    lit: &syn::LitStr,
+    provider: &syn::ImplItemFn,
+    wm: &WsMethod,
+) -> syn::Result<Vec<usize>> {
+    use quote::ToTokens;
+
+    let target = lit.value();
+    let route = &wm.member.fn_item.sig.ident;
+    // Token spelling: what types are compared on, and — spaces around the
+    // punctuation removed — how they are shown.
+    let spelling = |ty: &syn::Type| {
+        ty.to_token_stream()
+            .to_string()
+            .replace(" < ", "<")
+            .replace(" >", ">")
+            .replace(" :: ", "::")
+            .replace(" ,", ",")
+            .replace("& ", "&")
+    };
+    let route_params: Vec<(usize, &syn::Type)> = wm
+        .member
+        .fn_item
+        .sig
+        .inputs
+        .iter()
+        .filter_map(|arg| match arg {
+            syn::FnArg::Typed(pt) => Some(&*pt.ty),
+            syn::FnArg::Receiver(_) => None,
+        })
+        .enumerate()
+        .collect();
+    let socket = wm.ws_param.as_ref().map(|p| p.index);
+
+    let mut args = Vec::new();
+    for input in provider.sig.inputs.iter().skip(1) {
+        let syn::FnArg::Typed(param) = input else {
+            continue;
+        };
+        let wanted = match &*param.ty {
+            syn::Type::Reference(reference) if reference.mutability.is_none() => &*reference.elem,
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    &param.ty,
+                    format!(
+                        "a #[ws] size limit provider takes the route's parameters by shared \
+                         reference\n\n\
+                         `{name} = \"{target}\"` is called before the upgrade with `&self` and, \
+                         for each of its parameters `&T`, a borrow of the parameter of type `T` \
+                         of the #[ws] method — the route still owns them for the session.\n\n\
+                         example:\n  fn {target}(&self, Path(room): &Path<String>) -> usize \
+                         {{ /* ... */ }}"
+                    ),
+                ));
+            }
+        };
+        let wanted_spelling = spelling(wanted);
+        let matches: Vec<usize> = route_params
+            .iter()
+            .filter(|(_, ty)| spelling(ty) == wanted_spelling)
+            .map(|(index, _)| *index)
+            .collect();
+        match matches.as_slice() {
+            [index] if Some(*index) == socket => {
+                return Err(syn::Error::new_spanned(
+                    &param.ty,
+                    format!(
+                        "a #[ws] size limit provider cannot take the socket\n\n\
+                         `{name} = \"{target}\"` is called before the upgrade, to bound what the \
+                         socket will accept: there is no socket yet. Take the route's request \
+                         parameters (`&Path<..>`, `&Query<..>`, the identity) instead."
+                    ),
+                ));
+            }
+            [index] => args.push(*index),
+            [] => {
+                let available: Vec<String> = route_params
+                    .iter()
+                    .filter(|(index, _)| Some(*index) != socket)
+                    .map(|(_, ty)| format!("`&{}`", spelling(ty)))
+                    .collect();
+                let available = if available.is_empty() {
+                    "it takes no request parameter".to_string()
+                } else {
+                    format!("it offers {}", available.join(", "))
+                };
+                return Err(syn::Error::new_spanned(
+                    &param.ty,
+                    format!(
+                        "#[ws] method `{route}` has no parameter of type `{wanted_spelling}` to \
+                         lend to `{name} = \"{target}\"`\n\n\
+                         Each parameter `&T` of a size limit provider borrows the parameter of \
+                         type `T` of the #[ws] method that names it, matched by type exactly as \
+                         written; {available}. Add the parameter to `{route}`, or read the \
+                         value from `&self`."
+                    ),
+                ));
+            }
+            _ => {
+                return Err(syn::Error::new_spanned(
+                    &param.ty,
+                    format!(
+                        "#[ws] method `{route}` has several parameters of type \
+                         `{wanted_spelling}`: `{name} = \"{target}\"` cannot tell which one to \
+                         borrow\n\n\
+                         Provider parameters are matched to the route's by type. Give the two \
+                         parameters distinct types (a newtype, or one struct for both)."
+                    ),
+                ));
+            }
+        }
+    }
+    Ok(args)
 }

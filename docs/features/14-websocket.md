@@ -572,7 +572,7 @@ The refusal is an ordinary HTTP response rendered by the application's error env
 
 `max_message_size` and `max_frame_size` bound, in bytes, what a session accepts from the client. Both are optional; a route that sets neither keeps the defaults (64 MiB per message, 16 MiB per frame).
 
-Each takes either a `usize` expression, or a string naming a plain, sync `&self -> usize` method of the same impl block — the way to read the bound from configuration or a bean. The method is called at each upgrade, after guards and identity:
+Each takes either a `usize` expression, or a string naming a sync method of the same impl block returning `usize` — the way to read the bound from configuration, a bean, or the request (below). The method is called at each upgrade, after guards and identity:
 
 ```rust
 #[controller(path = "/rt")]
@@ -594,6 +594,39 @@ impl RealtimeController {
     async fn collab(&self, mut ws: WsStream) { /* ... */ }
 }
 ```
+
+#### A bound that depends on the request
+
+The method can also see the upgrade request. After `&self` it takes any of the route's own parameters **by shared reference**: each parameter `&T` borrows the parameter of type `T` of the `#[ws]` method that names it — a `Path`, a `Query`, a parameter-level `#[inject(identity)]`. They are matched by type, exactly as written, in any order; the route keeps the values for the session.
+
+```rust
+#[routes]
+impl CollabController {
+    /// Bounded by the room of the document the connection joins.
+    fn room_limit(&self, Path(doc): &Path<DocId>, user: &AuthenticatedUser) -> usize {
+        self.rooms.max_update_size(doc, user.sub())
+    }
+
+    #[ws("/doc/{doc}", max_message_size = "room_limit")]
+    async fn join(
+        &self,
+        #[inject(identity)] user: AuthenticatedUser,
+        Path(doc): Path<DocId>,
+        mut ws: WsStream,
+    ) { /* ... */ }
+}
+```
+
+A controller whose identity is a struct field (`#[inject(identity)] user: ..`) reads it from `self` by marking the method `#[request_helper]`:
+
+```rust
+#[request_helper]
+fn member_limit(&self, Path(doc): &Path<DocId>) -> usize {
+    self.rooms.max_update_size(doc, self.user.sub())
+}
+```
+
+The method is still sync and still runs once per upgrade, after pre-auth guards, identity, guards and parameter extraction — so a refused request never calls it — and before the handshake is answered. It is a compile error for a parameter not to be a `&T`, to name a type the route does not take (or takes twice), or to ask for the socket (`&WsStream`): there is no socket yet. `max_frame_size = "method"` works the same way.
 
 A message over the bound ends the connection: the server answers with a **`1009` Message Too Big** close frame (`CLOSE_MESSAGE_TOO_BIG`), the read fails (`next()` yields the error, then `None`), and the message never reaches the handler. It is not buffered first — with `max_message_size` set, the frame limit is clamped to it (`min(max_frame_size or 16 MiB, max_message_size)`), so an oversized single-frame message is refused on its frame header, and a fragmented one is cut as soon as the accumulated size passes the bound. `max_frame_size` alone bounds each frame and leaves the message default.
 

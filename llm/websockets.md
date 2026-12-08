@@ -1,7 +1,7 @@
 ---
 topic: websockets
 features: ws
-tokens: ~4000
+tokens: ~4400
 requires: core-concepts
 ---
 
@@ -14,7 +14,7 @@ requires: core-concepts
 - `WsStream` implements `futures::Sink<Message>`, so `SinkExt` combinators (`send_all`, `forward`) work; `WsBroadcaster` / `WsRooms` give fan-out and rooms.
 - To read and write from two tasks, `let (mut writer, mut reader) = ws.split();` — never `into_inner()` + a raw split, which loses the `1001` on shutdown, the `1009` answer and the closing handshake.
 - Subprotocols: `#[ws("/path", protocols = ["v2", "v1"])]` (most preferred first) echoes the first one the client offered; the handler reads it with `ws.protocol()`.
-- Size limits: `#[ws("/path", max_message_size = 64 * 1024, max_frame_size = ..)]` — each a `usize` expression or `"method"`, a plain sync `&self -> usize` method (config-driven bound); an oversized message closes the connection with a `1009` close frame, without being buffered.
+- Size limits: `#[ws("/path", max_message_size = 64 * 1024, max_frame_size = ..)]` — each a `usize` expression or `"method"`, a sync `&self -> usize` method (config-driven bound) that may also borrow the route's parameters (`fn limit(&self, Path(room): &Path<String>) -> usize`) for a per-request bound; an oversized message closes the connection with a `1009` close frame, without being buffered.
 - Guards, pre-auth guards and identity run **before** the upgrade: a refusal is an ordinary HTTP response in the app's error envelope, and `requested_protocols(ctx.headers)` reads what the client offered (a ticket carried as a subprotocol, say).
 - The handshake itself is judged **first**: a request that is not a WebSocket upgrade (method, `Connection`, `Upgrade`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version`) is refused with 400 before any pre-auth guard, identity extractor or guard runs, so a single-use ticket is never consumed by it.
 - Every `#[ws]` session is a tracked task joined at shutdown under `shutdown_grace_period` (it does not hold the HTTP drain).
@@ -287,6 +287,42 @@ impl RealtimeController {
   handler sends.
 - A string that names no plain method, an `async` method, or a value that is
   not `usize` is a compile error on the attribute.
+
+**A bound that depends on the request.** After `&self`, the method may take
+any of the route's own parameters **by shared reference**; each `&T` borrows
+the `#[ws]` method's parameter of type `T` (a `Path`, a `Query`, a
+parameter-level `#[inject(identity)]`), matched by type exactly as written, in
+any order. A `#[request_helper]` method reads a struct-level identity from
+`self` instead. Still sync, still called once per upgrade — after guards,
+identity and parameter extraction, so a refused request never reaches it.
+
+```rust
+use r2e::prelude::*;
+use r2e::web::ws::WsStream;
+
+#[controller(path = "/rooms")]
+pub struct RoomController;
+
+#[routes]
+impl RoomController {
+    // `&Path<String>` borrows the route's `Path<String>`.
+    fn room_limit(&self, Path(room): &Path<String>) -> usize {
+        if room == "whiteboard" { 1 << 20 } else { 64 * 1024 }
+    }
+
+    #[ws("/{room}", max_message_size = "room_limit")]
+    async fn join(&self, Path(room): Path<String>, mut ws: WsStream) {
+        ws.send_text(format!("joined {room}")).await.ok();
+        ws.on_each(|msg| async move { Some(msg) }).await;
+    }
+}
+# fn main() {}
+```
+
+- Compile errors, on the method's parameter: not a `&T` (the route keeps the
+  values), a `T` the route does not take or takes twice, `&WsStream` (there is
+  no socket before the upgrade).
+- A `#[request_helper]` provider cannot be named by an `#[anonymous]` route.
 
 In tests, `WsTestClient::assert_closed()` waits for the server to end the
 connection:
