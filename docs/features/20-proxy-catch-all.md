@@ -98,6 +98,26 @@ Reach for the first rung that fits; each step down trades framework integration 
 3. **`with_layer_fn(|router| ...)`** — transform the final state-erased `Routes` (add tower layers, nest sub-apps). Runs **after** `with_state`, so the `State` extractor is unusable inside — capture what you need in the closure. It runs in the default `LayerSlot::App` band. Routes the closure adds (`routes.nest(..)`, `routes.merge(..)`) are therefore wrapped by the four outer bands: trace, metrics, CORS and **auth gates**. They are not wrapped by the `App` layers registered before the closure. Use `with_layer_fn_in(LayerSlot::X, ..)` (or `with_layer_in` for a plain layer) when the position matters. See [HTTP stack § Layer bands](./26-http-stack.md).
 4. **`r2e::http::axum_compat`** — the raw axum API, for what `r2e::http` does not re-export (a tower layer with axum-typed bounds, `axum::debug_handler`, a third-party crate spelled in axum types). This rung is **outside R2E's public promise** ("R2E types under `r2e::http`") and is deliberately greppable; prefer asking for a re-export from `r2e::http`. See `plans/runtime-http-dependency-containment.md` §5.3d.
 
+### Merged routes are not in the route metadata
+
+Route metadata — `RouteInfo`, read with `with_meta_consumer::<RouteInfo, _>`,
+which is also what the OpenAPI document is built from — is emitted by
+`#[routes]`. It lists controller routes (`#[sse]` and `#[ws]` included, as
+`GET`) and **nothing from rungs 2 to 4**: a fragment passed to `merge_router`
+/ `register_routes`, or added inside `with_layer_fn`, is an opaque router.
+The backend router does not expose its route table, so R2E cannot enumerate
+it after the fact, and it does not guess. There is consequently no listing of
+the *final* router.
+
+When migrating an axum application route by route, do not use the metadata to
+check that nothing vanished: keep the expected `(method, path)` list in the
+test and send one request per entry through `TestApp`, asserting the status
+is neither `404` nor `405`. That exercises the router that is actually
+served, merged fragments included. (It runs the handlers, and it cannot tell
+a missing route from a matched one once an app-wide `#[fallback]` or a
+catch-all `{*path}` answers everything: check those apps against the
+fallback's own response instead.)
+
 ## Testing
 
 Everything works through `TestApp` / `oneshot` as usual:

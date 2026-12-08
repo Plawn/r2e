@@ -42,7 +42,23 @@ pub enum BeanError {
     /// A bean declares a dependency that is neither registered nor provided.
     MissingDependency { bean: String, dependency: String },
     /// The same type was registered more than once.
-    DuplicateBean { type_name: String },
+    ///
+    /// The bean graph is keyed by type for the whole app, so this also covers
+    /// two feature modules each keeping a *private* provider of the same
+    /// type. `Display` names the owners and proposes one exported provider or
+    /// a newtype per module when a module is involved, and the
+    /// default/override recipe when every registration is app-level.
+    DuplicateBean {
+        /// The type registered more than once.
+        type_name: String,
+        /// Rendered owner labels, one per registration of the type, in
+        /// registration order — the same labels as
+        /// [`DuplicatePlugin::owners`](Self::DuplicatePlugin):
+        /// `"app"` for an app-level `.register()` / `.provide()`,
+        /// `"module 'Billing'"` for a module's provider. A `.provide()`-d
+        /// instance, kept apart from the registrations, is listed first.
+        owners: Vec<String>,
+    },
     /// The same plugin was installed more than once — by the app and a
     /// module, or by two modules. A plugin has exactly one owner; every other
     /// module that needs it declares `requires_plugins(..)` instead.
@@ -120,6 +136,10 @@ pub enum BeanError {
         /// The bean type whose construction failed (a producer is named by
         /// its `Output` type — the type the graph knows it by).
         bean: &'static str,
+        /// The feature module whose `Providers` registered the bean (its
+        /// short type name, as in `DuplicatePlugin`'s `module 'Billing'`);
+        /// `None` for an app-level registration.
+        module: Option<&'static str>,
         source: BootError,
     },
     /// A post-construct hook failed.
@@ -129,6 +149,34 @@ pub enum BeanError {
         plugin: &'static str,
         source: Box<dyn std::error::Error + Send + Sync>,
     },
+}
+
+/// The owner label of an app-level registration or install.
+pub(super) const APP_OWNER: &str = "app";
+
+/// The owner label of one registration or install: `module 'Billing'`, or
+/// `app`. Shared by [`BeanError::DuplicateBean`] and
+/// [`BeanError::DuplicatePlugin`] so the two read alike.
+pub(super) fn owner_label(owner: Option<&str>) -> String {
+    match owner {
+        Some(module) => format!("module '{module}'"),
+        None => APP_OWNER.to_string(),
+    }
+}
+
+/// `by app and by module 'Billing'` / `by a, by b and by c`.
+fn render_owners(owners: &[String]) -> String {
+    match owners.split_last() {
+        Some((last, [])) => format!("by {last}"),
+        Some((last, head)) => format!(
+            "by {} and by {last}",
+            head.iter()
+                .map(String::as_str)
+                .collect::<Vec<_>>()
+                .join(", by ")
+        ),
+        None => "more than once".to_string(),
+    }
 }
 
 impl fmt::Display for BeanError {
@@ -145,28 +193,33 @@ impl fmt::Display for BeanError {
                     bean, dependency
                 )
             }
-            BeanError::DuplicateBean { type_name } => {
-                write!(
-                    f,
-                    "Bean of type '{}' is registered more than once. Remove the \
-                     duplicate .register()/.provide(). For an intentional override, \
-                     register the base with .with_default_bean() (last-wins); in \
-                     tests, pin a replacement with .override_bean()",
-                    type_name
-                )
+            BeanError::DuplicateBean { type_name, owners } => {
+                if owners.iter().any(|owner| owner != APP_OWNER) {
+                    // A module is involved: the override remedy below would
+                    // be wrong (two modules each need their own instance).
+                    write!(
+                        f,
+                        "Bean of type '{type_name}' is registered more than once: {}. \
+                         The bean graph is keyed by type across the whole app: a module's \
+                         private provider is hidden from the other modules at compile time, \
+                         but it still occupies the single slot for its type. Keep one \
+                         provider (export it from one module and import it in the other), \
+                         or give each module its own newtype",
+                        render_owners(owners)
+                    )
+                } else {
+                    write!(
+                        f,
+                        "Bean of type '{}' is registered more than once. Remove the \
+                         duplicate .register()/.provide(). For an intentional override, \
+                         register the base with .with_default_bean() (last-wins); in \
+                         tests, pin a replacement with .override_bean()",
+                        type_name
+                    )
+                }
             }
             BeanError::DuplicatePlugin { plugin, owners } => {
-                let rendered = match owners.split_last() {
-                    Some((last, [])) => format!("by {last}"),
-                    Some((last, head)) => format!(
-                        "by {} and by {last}",
-                        head.iter()
-                            .map(String::as_str)
-                            .collect::<Vec<_>>()
-                            .join(", by ")
-                    ),
-                    None => "more than once".to_string(),
-                };
+                let rendered = render_owners(owners);
                 write!(
                     f,
                     "Plugin '{plugin}' is installed {rendered}. A plugin has exactly one \
@@ -215,9 +268,19 @@ impl fmt::Display for BeanError {
                      registration"
                 )
             }
-            BeanError::BeanBuild { bean, source } => {
-                write!(f, "Bean '{}' failed to build: {}", bean, source)
-            }
+            BeanError::BeanBuild {
+                bean,
+                module: Some(module),
+                source,
+            } => write!(
+                f,
+                "Bean '{bean}' (provided by module '{module}') failed to build: {source}"
+            ),
+            BeanError::BeanBuild {
+                bean,
+                module: None,
+                source,
+            } => write!(f, "Bean '{}' failed to build: {}", bean, source),
             BeanError::PostConstruct(msg) => {
                 write!(f, "Post-construct hook failed: {}", msg)
             }

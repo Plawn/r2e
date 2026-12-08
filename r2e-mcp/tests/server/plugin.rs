@@ -415,19 +415,19 @@ async fn canary_rmcp_still_logs_stateless_disconnect_at_error() {
     );
 }
 
-/// `McpServer::setup` contributes `RMCP_NOISE` as `Suppress` layers, so
-/// through a stack carrying them (as the framework subscriber does once
-/// `build_state()` installs it) the same disconnect logs nothing at ERROR
-/// (#1185).
+/// `McpServer::setup` contributes `rmcp_noise()` — one `Suppress` layer per
+/// `RMCP_NOISE` entry — so through a stack carrying them the same disconnect
+/// logs nothing at ERROR (#1185). The stack here is hand-built, which is also
+/// the recipe for an application that installs its own subscriber: R2E cannot
+/// add layers to it, so the app adds `r2e_mcp::rmcp_noise()` itself (#1493).
 #[r2e_core::test(flavor = "current_thread")]
 async fn stateless_client_disconnect_logs_no_error() {
     let events = disconnect::Events::default();
-    let suppress: Vec<_> = r2e_mcp::RMCP_NOISE
-        .iter()
-        .map(|(target, message)| r2e_core::Suppress::error(*target, *message))
-        .collect();
-    let _guard =
-        tracing::subscriber::set_default(Registry::default().with(events.clone()).with(suppress));
+    let _guard = tracing::subscriber::set_default(
+        Registry::default()
+            .with(events.clone())
+            .with(r2e_mcp::rmcp_noise()),
+    );
 
     let after = disconnect::listen_then_disconnect(&events).await;
     let errors: Vec<_> = after
@@ -438,6 +438,18 @@ async fn stateless_client_disconnect_logs_no_error() {
         errors.is_empty(),
         "ERROR events after a client disconnect: {errors:?}"
     );
+}
+
+/// The public recipe and the canary read the same table: `rmcp_noise()` is
+/// exactly one ERROR-level rule per `RMCP_NOISE` entry, in order.
+#[test]
+fn rmcp_noise_is_one_error_rule_per_known_event() {
+    let expected: Vec<_> = r2e_mcp::RMCP_NOISE
+        .iter()
+        .map(|(target, message)| r2e_core::Suppress::error(*target, *message))
+        .collect();
+    assert!(!expected.is_empty());
+    assert_eq!(r2e_mcp::rmcp_noise(), expected);
 }
 
 #[r2e_core::test]

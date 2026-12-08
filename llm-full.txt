@@ -384,6 +384,13 @@ app-scoped bean with the `BeanExtract` extractor (prelude) instead of a
 handler generic over the index witness `I` (inferred from the app state, like
 every bean lookup).
 
+Routes merged with `merge_router` (and anything added in `with_layer_fn`) are
+**not** in the route metadata: `with_meta_consumer::<RouteInfo, _>` and the
+OpenAPI document only see controller routes, and there is no listing of the
+final router. To check a route-by-route migration, keep the expected
+`(method, path)` list in the test and send one request per entry through
+`TestApp` (status neither 404 nor 405).
+
 ---
 
 ## Core Concepts
@@ -1105,8 +1112,9 @@ for `Result<T, anyhow::Error>` (or `-> T`) rather than registering the bean
 under the alias itself with `Error = Infallible`.
 
 The first failure aborts the build: `try_build_state()` returns
-`BeanError::BeanBuild { bean, source }` — `"Bean '<type>' failed to build: <e>"`,
-with the original error kept as `source()` — and the beans already constructed in
+`BeanError::BeanBuild { bean, module, source }` — `"Bean '<type>' failed to build:
+<e>"`, with the original error kept as `source()` and `module: Some("M")` when a
+feature module's `providers(...)` registered the bean — and the beans already constructed in
 that cycle are dropped as the stack unwinds. `build_state()` is the panicking
 form of the same thing. So a constructor **returns** its error instead of calling
 `process::exit`/`panic!`: under `TestApp::boot` the failure becomes one failing
@@ -1278,6 +1286,15 @@ keyed by type, so two beans of the same underlying type need two **newtypes**:
 
 A newtype is typed, compiler-checked, and works at **every** injection site
 (controllers, beans, decorator beans, background services, plugins, guards).
+
+### Construction order
+
+A bean is built after every bean it depends on — that is the only guarantee. The
+order of two beans with no dependency path between them is an implementation
+detail (today: reverse registration order) and must not be relied on. A bean that
+reads a registry other beans fill from their constructors must either depend on
+those beans (`#[producer(after(A, B))]` when the body never reads them) or read
+the registry in `#[post_construct]` / `#[on_start]`, when every bean is built.
 
 ---
 
@@ -1779,7 +1796,24 @@ b.plugin(Executor)                        // requires_plugins(Executor): install
 An `imports(...)` entry is either a bean type (satisfied by the app's
 `provide`/`load_config`) or `module(OtherModule)`, which pulls in that module's
 `exports` without restating them. Importing a module only *requires* its exports —
-you must still `.register_module::<OtherModule>()` yourself.
+you must still `.register_module::<OtherModule>()` yourself. Forgetting to is a
+compile error on `build_state()` that names the missing **bean**
+(`TNil: Contains<BillingService, _>`), not the module: register the module that
+exports that type.
+
+**Private beans.** A provider left out of `exports(...)` is private: other modules
+and app controllers cannot inject it. Two rules follow:
+
+- Declare it `pub` inside a private `mod` (`mod repo { pub struct UserRepo; }`,
+  no `pub use`). A non-`pub` struct named by a `pub` bean's constructor or a
+  `pub` module's `providers(...)` is rustc error E0446 on the `#[bean]` /
+  `#[controller]` / `#[module]` attribute.
+- The bean graph is keyed by type for the whole app, so two modules cannot each
+  keep a private bean of the **same type**: startup fails with `Bean of type 'T'
+  is registered more than once: by module 'A' and by module 'B'`. Keep one
+  provider (export it, import it in the other module) or use one newtype per
+  module. A failing constructor likewise reads `Bean 'T' (provided by module 'M')
+  failed to build: …`.
 
 `plugins(...)` vs `requires_plugins(...)`:
 
@@ -2187,6 +2221,40 @@ b.load_config::<Settings>()                 // or load_config::<SerdeConfig<Work
 - Errors name the r2e key (`worker.backends.1.remote.url`).
 - Trade-offs vs. the derive: serde stops at the first error (no every-key
   report), and no `PropertyMeta` (field introspection is empty).
+
+**Unknown keys.** A key no field reads (a typo, a leftover) is silently accepted
+by `load_config`. `SerdeConfig::<T>::unread_keys(&config, prefix)` returns all of
+them at once as full keys (`memory.retentoin`), sorted; warn or refuse to start:
+
+```rust
+#[derive(serde::Deserialize, Clone, Debug)]
+pub struct MemorySettings {
+    #[serde(default)]
+    pub retention: u32,
+}
+
+fn reject_unknown_keys(config: &R2eConfig) -> Result<(), String> {
+    let unread = SerdeConfig::<MemorySettings>::unread_keys(config, Some("memory"))
+        .map_err(|e| e.to_string())?;
+    if unread.is_empty() {
+        Ok(())
+    } else {
+        Err(format!("unknown config keys: {}", unread.join(", ")))
+    }
+}
+# fn main() {}
+```
+
+- Same deserializer as `load_config`, so the string coercions are identical; a
+  skipped subtree is listed once, by its root.
+- It never lists a key that was read, but misses unknown keys next to a
+  `#[serde(flatten)]` field and inside internally tagged / adjacently tagged /
+  untagged enum variants (serde buffers those). `HashMap` fields accept any key.
+- With `prefix = None` every top-level section `T` does not declare is listed,
+  the framework's and plugins' own included (`server`, `tracing`, `r2e`, …):
+  filter out the roots your app does not own.
+- Call it wherever you hold the `R2eConfig` — e.g. a fallible `#[bean]` /
+  `#[producer]` constructor taking `config: R2eConfig`, whose `Err` aborts the boot.
 
 ### Config providers and rotation
 
@@ -7154,6 +7222,13 @@ protection — REQUIRED behind a proxy/public hostname; default accepts loopback
 `Host` headers only; an empty list or entry fails at boot), `allowed-origins`,
 `max-request-body-bytes`.
 
+Logs: `McpServer` contributes `r2e::r2e_mcp::rmcp_noise()` (a `Vec<Suppress>`
+dropping rmcp's known-benign ERRORs, e.g. a stateless client disconnecting
+first) to the subscriber `build_state()` installs. An app that installs **its
+own** `tracing` subscriber must add `.with(r2e::r2e_mcp::rmcp_noise())` to it
+(and set `tracing.enabled: false`) — R2E cannot add layers to an installed
+subscriber and only logs one WARN naming `McpServer`.
+
 Sharded serving (`server.workers`) shares one session map across workers;
 graceful shutdown terminates live SSE streams. Test with `app.mcp()` (feature
 `mcp-testing`, see *Testing* under MCP auth below); raw HTTP is a POST of the
@@ -8351,7 +8426,24 @@ An app installing **its own** subscriber sets `tracing.enabled: false` (R2E
 then installs nothing and contributed layers are dropped) and adds the layers
 it wants to its own `Registry` — `Suppress` included. A foreign subscriber
 installed before `build_state()` without `enabled: false` wins too, and the
-contributed layers are dropped with one WARN.
+contributed layers are dropped with one WARN naming who contributed them
+(`app: 1, McpServer: 2`).
+
+R2E cannot add a layer to a subscriber that is already installed, so plugin
+layers never reach an app-owned subscriber on their own. Either let
+`build_state()` install it (call `let _boot = r2e::capture_boot_logs();` first
+in `main` if the early install was only there to see bootstrap logs), or add
+the plugin's layers yourself — each plugin exposes the ones it contributes:
+
+```rust,ignore
+use tracing_subscriber::prelude::*;
+
+tracing_subscriber::registry()
+    .with(r2e::r2e_mcp::rmcp_noise())        // McpServer's rmcp noise rules (Vec<Suppress>)
+    .with(tracing_subscriber::fmt::layer())
+    .init();
+// application.yaml: tracing: { enabled: false }
+```
 
 Boot logs: `r2e::launch` / `app_main!` / `TestApp::boot` buffer the events
 emitted before the install (`App::setup`, config loading, plugin `setup`) and

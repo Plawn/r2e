@@ -82,24 +82,43 @@ impl BeanRegistry {
         entries: &HashMap<TypeId, Box<dyn Any + Send + Sync>>,
         plugin_owners: &HashMap<TypeId, (&'static str, Vec<Option<&'static str>>)>,
     ) -> Result<(), BeanError> {
-        let mut seen: HashMap<TypeId, &str> = HashMap::new();
+        let mut seen: HashSet<TypeId> = HashSet::new();
         for reg in beans {
-            if entries.contains_key(&reg.type_id) {
-                return Err(Self::duplicate_error(reg, plugin_owners));
-            }
-            if seen.insert(reg.type_id, reg.type_name).is_some() {
-                return Err(Self::duplicate_error(reg, plugin_owners));
+            if entries.contains_key(&reg.type_id) || !seen.insert(reg.type_id) {
+                return Err(Self::duplicate_error(reg, beans, entries, plugin_owners));
             }
         }
         Ok(())
     }
 
+    /// The rendered owner label of every registration of `type_id`, in
+    /// registration order: `app` for an app-level one, `module 'M'` for a
+    /// module's provider. A provided instance (`.provide()`, config beans) is
+    /// always app-level and lives in a separate map, so it is listed first.
+    fn owners_of(
+        type_id: TypeId,
+        entries: &HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+        beans: &[BeanRegistration],
+        lazy_beans: &[LazyBeanRegistration],
+    ) -> Vec<String> {
+        entries
+            .contains_key(&type_id)
+            .then_some(None)
+            .into_iter()
+            .chain(beans.iter().filter(|r| r.type_id == type_id).map(|r| r.owner))
+            .chain(lazy_beans.iter().filter(|r| r.type_id == type_id).map(|r| r.owner))
+            .map(super::error::owner_label)
+            .collect()
+    }
+
     /// Turn a duplicate registration into the most specific diagnostic: a
     /// plugin **group** node duplicate means the same plugin was installed
     /// twice, so name the plugin and both owners rather than the internal
-    /// `PluginOut<..>` type.
+    /// `PluginOut<..>` type. Any other duplicate lists every owner of the type.
     fn duplicate_error(
         reg: &BeanRegistration,
+        beans: &[BeanRegistration],
+        entries: &HashMap<TypeId, Box<dyn Any + Send + Sync>>,
         plugin_owners: &HashMap<TypeId, (&'static str, Vec<Option<&'static str>>)>,
     ) -> BeanError {
         if let Some(&(plugin, ref owners)) = plugin_owners.get(&reg.type_id)
@@ -108,15 +127,13 @@ impl BeanRegistry {
                     plugin,
                     owners: owners
                         .iter()
-                        .map(|owner| match owner {
-                            Some(module) => format!("module '{module}'"),
-                            None => "app".to_string(),
-                        })
+                        .map(|owner| super::error::owner_label(*owner))
                         .collect(),
                 };
             }
         BeanError::DuplicateBean {
             type_name: reg.type_name.to_string(),
+            owners: Self::owners_of(reg.type_id, entries, beans, &[]),
         }
     }
 
@@ -127,16 +144,15 @@ impl BeanRegistry {
         beans: &[BeanRegistration],
     ) -> Result<(), BeanError> {
         let eager_ids: HashSet<TypeId> = beans.iter().map(|r| r.type_id).collect();
-        let mut seen: HashMap<TypeId, &str> = HashMap::new();
+        let mut seen: HashSet<TypeId> = HashSet::new();
         for reg in lazy_beans {
-            if entries.contains_key(&reg.type_id) || eager_ids.contains(&reg.type_id) {
+            if entries.contains_key(&reg.type_id)
+                || eager_ids.contains(&reg.type_id)
+                || !seen.insert(reg.type_id)
+            {
                 return Err(BeanError::DuplicateBean {
                     type_name: reg.type_name.to_string(),
-                });
-            }
-            if seen.insert(reg.type_id, reg.type_name).is_some() {
-                return Err(BeanError::DuplicateBean {
-                    type_name: reg.type_name.to_string(),
+                    owners: Self::owners_of(reg.type_id, entries, beans, lazy_beans),
                 });
             }
         }

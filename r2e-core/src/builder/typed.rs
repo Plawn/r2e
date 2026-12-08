@@ -583,6 +583,12 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
     /// pre-existing backend router, bridge it first with
     /// `r2e::http::axum_compat::from_router`.
     ///
+    /// They are also absent from the route metadata: a
+    /// [`with_meta_consumer::<RouteInfo, _>`](Self::with_meta_consumer) (and so
+    /// the OpenAPI document) only sees the routes `#[routes]` generated. The
+    /// fragment is an opaque router whose route table the backend does not
+    /// expose, so nothing lists the routes of the final router.
+    ///
     /// This is a convenience alias for [`register_routes`](Self::register_routes),
     /// with the same fallback rule: the router's `.fallback(..)` becomes the
     /// application's, and a second one is a boot panic.

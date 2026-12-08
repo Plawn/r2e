@@ -319,15 +319,15 @@ impl BeanRegistry {
         entries: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
         mut reused_instances: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     ) -> Result<BeanContext, BeanError> {
-        let mut bean_data: Vec<Option<(TypeId, Factory)>> = beans
+        let mut bean_data: Vec<Option<(TypeId, Option<&'static str>, Factory)>> = beans
             .into_iter()
-            .map(|r| Some((r.type_id, r.factory)))
+            .map(|r| Some((r.type_id, r.owner, r.factory)))
             .collect();
 
         let mut ctx = BeanContext::new(entries);
 
         for idx in sorted_order {
-            let (type_id, factory) = bean_data[idx].take().unwrap();
+            let (type_id, owner, factory) = bean_data[idx].take().unwrap();
             // Dev-reload partial rebuild: an unchanged bean's instance is
             // inserted at its topological position (dependents constructed
             // later read it from the context) — its factory never runs.
@@ -335,7 +335,15 @@ impl BeanRegistry {
                 ctx = ctx.with_new_entry(type_id, inst);
                 continue;
             }
-            let (returned_ctx, bean_value) = factory(ctx).await?;
+            let (returned_ctx, bean_value) = factory(ctx).await.map_err(|err| match err {
+                // A failing constructor of a module-owned bean names the module.
+                BeanError::BeanBuild { bean, source, .. } => BeanError::BeanBuild {
+                    bean,
+                    module: owner,
+                    source,
+                },
+                err => err,
+            })?;
             ctx = returned_ctx.with_new_entry(type_id, bean_value);
         }
 

@@ -165,3 +165,51 @@ async fn empty_registry() {
     let ctx = reg.resolve().await.unwrap();
     assert!(ctx.try_get::<i32>().is_none());
 }
+
+// ── Construction order (#1492) ─────────────────────────────────────────────
+
+static BUILD_ORDER: std::sync::Mutex<Vec<&'static str>> = std::sync::Mutex::new(Vec::new());
+
+macro_rules! order_probe {
+    ($name:ident $(, $dep:ident : $dep_ty:ty)?) => {
+        #[derive(Clone)]
+        struct $name;
+
+        #[r2e_core::prelude::bean]
+        impl $name {
+            fn new($($dep: $dep_ty)?) -> Self {
+                $(let _ = $dep;)?
+                BUILD_ORDER.lock().unwrap().push(stringify!($name));
+                Self
+            }
+        }
+    };
+}
+
+order_probe!(OrderFirst);
+order_probe!(OrderSecond);
+order_probe!(OrderNeedsSecond, second: OrderSecond);
+
+/// The only ordering the graph guarantees is "a bean is built after the beans
+/// it declares as dependencies": here the dependent is registered *first* and
+/// still built after its dependency. Where the unrelated `OrderFirst` lands is
+/// whatever the topological sort yields (today: unrelated beans come out in
+/// reverse registration order) — an implementation detail, which is why the
+/// assertion deliberately does not pin it.
+#[r2e_core::test]
+async fn construction_order_follows_declared_dependencies_only() {
+    BUILD_ORDER.lock().unwrap().clear();
+    let mut reg = BeanRegistry::new();
+    reg.register::<OrderNeedsSecond>();
+    reg.register::<OrderFirst>();
+    reg.register::<OrderSecond>();
+    reg.resolve().await.expect("graph resolves");
+
+    let order = BUILD_ORDER.lock().unwrap().clone();
+    let position = |name| order.iter().position(|built| *built == name).unwrap();
+    assert_eq!(order.len(), 3, "{order:?}");
+    assert!(
+        position("OrderSecond") < position("OrderNeedsSecond"),
+        "{order:?}"
+    );
+}

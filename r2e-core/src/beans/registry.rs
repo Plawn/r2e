@@ -105,6 +105,10 @@ pub(super) type DecoFillHook = Box<dyn FnOnce(&BeanContext) + Send>;
 pub(super) struct LazyBeanRegistration {
     pub(super) type_id: TypeId,
     pub(super) type_name: &'static str,
+    /// The feature module whose `Providers` registered this bean (or, for a
+    /// plugin node, the module that brought the plugin); `None` for an
+    /// app-level registration. Diagnostics only.
+    pub(super) owner: Option<&'static str>,
     /// (TypeId, human-readable name) for each dependency — used for validation only.
     pub(super) dependencies: Vec<(TypeId, &'static str)>,
     /// (config_key, expected_type_name, kind) for config validation and
@@ -215,6 +219,11 @@ pub struct BeanRegistry {
     /// [`register_plugin_group`](Self::register_plugin_group) to attribute each
     /// install to its owner.
     pub(super) plugin_owner: Option<&'static str>,
+    /// The module currently registering its `Providers`, if any — the bean
+    /// peer of [`plugin_owner`](Self::plugin_owner). Copied onto every
+    /// registration made while it is set, so a duplicate or a failing
+    /// constructor can name the owning module.
+    pub(super) bean_owner: Option<&'static str>,
     /// Owners of every installed plugin, keyed by its hidden group-node
     /// `TypeId`: `(plugin short name, one owner entry per install)`. More than
     /// one entry means the plugin was installed twice — reported as
@@ -239,6 +248,10 @@ pub struct BeanRegistry {
 pub(super) struct BeanRegistration {
     pub(super) type_id: TypeId,
     pub(super) type_name: &'static str,
+    /// The feature module whose `Providers` registered this bean (or, for a
+    /// plugin node, the module that brought the plugin); `None` for an
+    /// app-level registration. Diagnostics only.
+    pub(super) owner: Option<&'static str>,
     /// (TypeId, human-readable name) for each dependency.
     pub(super) dependencies: Vec<(TypeId, &'static str)>,
     /// (config_key, expected_type_name, kind) for config validation and

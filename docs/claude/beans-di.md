@@ -36,9 +36,10 @@ impls (`associated_type_defaults` is unstable, so there is no `Infallible`
 default); write `type Error = std::convert::Infallible;` for an infallible one.
 
 A failure aborts the build at that node: the factory maps it to
-`BeanError::BeanBuild { bean: type_name::<T>(), source }`, rendered as
-`Bean '<type>' failed to build: <error>` with the original error preserved as
-`source()`. `try_build_state()` returns it; `build_state()` panics with it.
+`BeanError::BeanBuild { bean: type_name::<T>(), module, source }`, rendered as
+`Bean '<type>' failed to build: <error>` (`Bean '<type>' (provided by module
+'<M>') failed to build: <error>` when a feature module registered the bean —
+`module: Some("<M>")`) with the original error preserved as `source()`. `try_build_state()` returns it; `build_state()` panics with it.
 Everything constructed earlier in that cycle is dropped as `construct_beans_in_order`
 unwinds — which is the point of returning an error rather than calling
 `process::exit` from a constructor.
@@ -870,6 +871,33 @@ Semantics (all tested in the `r2e-core/tests/di/` + `tests/plugin/` targets):
   shutdown hooks, in **reverse registration order** among themselves (last
   registered disposes first). This is the `@PreDestroy` foundation; existing
   subsystems (Scheduler/Executor) still cancel via plugin shutdown hooks.
+
+## Construction order
+
+**Guaranteed:** a bean is constructed after every bean it declares as a
+dependency (constructor parameter, `#[inject]` field, `#[producer(after(..))]`),
+whatever the registration order. `#[post_construct]` hooks run in that same
+order, after the whole graph is built.
+
+**Not guaranteed:** the relative order of two beans with no dependency path
+between them. It is whatever `BeanRegistry::topological_sort`
+(`r2e-core/src/beans/graph.rs`) yields. Today that is Kahn's algorithm over a
+`Vec` used as a stack: the ready beans are seeded in registration order and
+popped from the end, so unrelated beans are built in **reverse registration
+order** (last registered, first built), and a bean whose last dependency was
+just built is built immediately, ahead of earlier-registered unrelated beans.
+Registering `[A, B, C→B]` builds `B, C, A`. This is an implementation detail:
+it is not tested as a contract, and module/plugin registration positions feed
+into it. Do not rely on it.
+
+The case that bites: a registry-style bean (`Vec`-backed, filled by other
+beans' constructors) read **inside a constructor** sees 0 or N entries
+depending on that order. Make the order explicit instead:
+
+- have the reader depend on the contributors (`#[producer(after(A, B))]` for a
+  dependency the body never reads), or
+- read the registry later — in `#[post_construct]` (every bean is built) or
+  `#[on_start]` — rather than in the constructor.
 
 ## Key files
 

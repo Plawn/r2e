@@ -1,7 +1,7 @@
 ---
 topic: di-beans
 features: core
-tokens: ~3800
+tokens: ~3900
 requires: core-concepts
 ---
 
@@ -133,8 +133,9 @@ for `Result<T, anyhow::Error>` (or `-> T`) rather than registering the bean
 under the alias itself with `Error = Infallible`.
 
 The first failure aborts the build: `try_build_state()` returns
-`BeanError::BeanBuild { bean, source }` — `"Bean '<type>' failed to build: <e>"`,
-with the original error kept as `source()` — and the beans already constructed in
+`BeanError::BeanBuild { bean, module, source }` — `"Bean '<type>' failed to build:
+<e>"`, with the original error kept as `source()` and `module: Some("M")` when a
+feature module's `providers(...)` registered the bean — and the beans already constructed in
 that cycle are dropped as the stack unwinds. `build_state()` is the panicking
 form of the same thing. So a constructor **returns** its error instead of calling
 `process::exit`/`panic!`: under `TestApp::boot` the failure becomes one failing
@@ -306,3 +307,12 @@ keyed by type, so two beans of the same underlying type need two **newtypes**:
 
 A newtype is typed, compiler-checked, and works at **every** injection site
 (controllers, beans, decorator beans, background services, plugins, guards).
+
+### Construction order
+
+A bean is built after every bean it depends on — that is the only guarantee. The
+order of two beans with no dependency path between them is an implementation
+detail (today: reverse registration order) and must not be relied on. A bean that
+reads a registry other beans fill from their constructors must either depend on
+those beans (`#[producer(after(A, B))]` when the body never reads them) or read
+the registry in `#[post_construct]` / `#[on_start]`, when every bean is built.

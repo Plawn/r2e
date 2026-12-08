@@ -1,7 +1,7 @@
 ---
 topic: modules
 features: core
-tokens: ~2200
+tokens: ~2400
 requires: di-beans, plugins
 ---
 
@@ -64,7 +64,24 @@ b.plugin(Executor)                        // requires_plugins(Executor): install
 An `imports(...)` entry is either a bean type (satisfied by the app's
 `provide`/`load_config`) or `module(OtherModule)`, which pulls in that module's
 `exports` without restating them. Importing a module only *requires* its exports —
-you must still `.register_module::<OtherModule>()` yourself.
+you must still `.register_module::<OtherModule>()` yourself. Forgetting to is a
+compile error on `build_state()` that names the missing **bean**
+(`TNil: Contains<BillingService, _>`), not the module: register the module that
+exports that type.
+
+**Private beans.** A provider left out of `exports(...)` is private: other modules
+and app controllers cannot inject it. Two rules follow:
+
+- Declare it `pub` inside a private `mod` (`mod repo { pub struct UserRepo; }`,
+  no `pub use`). A non-`pub` struct named by a `pub` bean's constructor or a
+  `pub` module's `providers(...)` is rustc error E0446 on the `#[bean]` /
+  `#[controller]` / `#[module]` attribute.
+- The bean graph is keyed by type for the whole app, so two modules cannot each
+  keep a private bean of the **same type**: startup fails with `Bean of type 'T'
+  is registered more than once: by module 'A' and by module 'B'`. Keep one
+  provider (export it, import it in the other module) or use one newtype per
+  module. A failing constructor likewise reads `Bean 'T' (provided by module 'M')
+  failed to build: …`.
 
 `plugins(...)` vs `requires_plugins(...)`:
 
