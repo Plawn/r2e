@@ -252,6 +252,61 @@ frameworks cannot offer.
 - Same-typed **private** beans in different modules collide at runtime
   (`DuplicateBean` at startup, by design — the graph is `TypeId`-keyed). Use
   newtypes.
+- **Module provenance in diagnostics** (#1492). What the registry knows at
+  runtime: `register_module_impl` brackets the provider fold with
+  `BeanRegistry::set_bean_owner(Some(<module short name>))` (the bean peer of
+  `set_plugin_owner`), and every `BeanRegistration` / `LazyBeanRegistration`
+  made meanwhile records it as `owner`. Nothing else is tracked: an import is
+  a compile-time requirement only, and a `.provide()`-d value is always
+  app-level. Two diagnostics carry it, in real fields (`r2e-core` 0.13):
+  - `DuplicateBean { type_name: String, owners: Vec<String> }` — `owners`
+    holds one rendered label per registration of the type, in registration
+    order (`"app"`, `"module 'Billing'"`), the same labels and the same
+    `by a and by b` rendering as `DuplicatePlugin { plugin, owners }`
+    (`owner_label` / `render_owners` in `beans/error.rs` serve both). When
+    at least one owner is a module: `Bean of type 'T' is registered more
+    than once: by module 'A' and by module 'B'. …`, with the remedies that
+    apply (one provider exported/imported, or a newtype per module) instead
+    of the `with_default_bean` / `override_bean` recipe, which is wrong for
+    two modules. An app-only duplicate (`owners == ["app", "app"]`) keeps
+    the old message.
+  - `BeanBuild { bean: &'static str, module: Option<&'static str>, source }`
+    — `module` is the owning module's short name, `None` for an app-level
+    bean: `Bean 'T' (provided by module 'M') failed to build: …`. The
+    factory builds the error with `module: None`; `construct_beans_in_order`
+    fills it from the registration record. The `source()` chain is untouched.
+
+  `type_name` / `bean` are always the bare type name. `BeanError` stays an
+  exhaustive enum (like `ConfigError` and the other error enums of the
+  crate except `HttpError`).
+- **An imported-but-unregistered module is a compile error that cannot name
+  the module** (#1492 R5). `imports(module(Billing))` only appends
+  `Billing::Exports` to `Imports`, which joins `R` as one requirement group;
+  `build_state()` then fails with rustc's E0599 "method `build_state` exists
+  … but its trait bounds were not satisfied: `TNil: Contains<BillingService,
+  _>`" (trybuild: `modules/fail/module_import_forgot_register`). It names the
+  missing **bean**: once `Imports` is a flat list the type system no longer
+  knows which entry came from which `module(..)`, and E0599 ignores
+  `#[diagnostic::on_unimplemented]` anyway. There is no runtime path to
+  improve (the check never reaches the registry). Reading it: the missing
+  type is an export of the module you forgot to `.register_module`. Naming
+  the module needs a dedicated requirement group (`ModuleImports<M>`) plus a
+  per-imported-module list on `FeatureModule` — a new associated type, i.e. a
+  breaking change for hand-written impls — and a re-bless of the trybuild
+  expectations on the pinned nightly.
+- **Private beans need `pub` + a private `mod`** (#1492 R7). `Bean::Deps`,
+  `Registrable::Deps`, `FeatureModule::Providers` / `Controllers` /… are
+  associated types of the user's type, so rustc applies its
+  private-in-public rule to them: a `pub struct Service` whose constructor
+  takes a non-`pub` `Repo`, or a `pub` module listing it in `providers(..)`,
+  is E0446 ("private type `Repo` in public interface") reported on the
+  `#[bean]` / `#[controller]` / `#[module]` attribute. The macro cannot
+  soften it — the associated type *is* the public interface. The pattern is
+  a `pub struct` inside a module that is not reachable from outside
+  (`mod repo { pub struct Repo; }` with no `pub use`): nameable where the
+  module is declared, invisible elsewhere, and "private" in the DI sense by
+  simply not being in `exports(..)`. Test:
+  `di::module::a_pub_module_keeps_a_bean_private_through_a_private_mod`.
 
 ## Path-prefixed modules (`#[module(prefix = "…")]`)
 

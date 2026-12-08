@@ -15,6 +15,35 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Breaking
+
+- `BeanError::DuplicateBean` and `BeanError::BeanBuild` gain a field each, so
+  bean-graph diagnostics name the feature module that owns the bean (#1492):
+  - `DuplicateBean { type_name: String, owners: Vec<String> }` — one rendered
+    label per registration of the type, in registration order (`"app"`,
+    `"module 'Billing'"`), the same labels as `DuplicatePlugin::owners`;
+  - `BeanBuild { bean: &'static str, module: Option<&'static str>, source }`
+    — the short name of the module whose `providers(..)` registered the bean,
+    `None` for an app-level one.
+
+  Migration: a pattern naming every field adds `..` (or binds the new field)
+  — `BeanError::DuplicateBean { type_name, .. }`,
+  `BeanError::BeanBuild { bean, source, .. }`; code constructing the variants
+  adds `owners: vec![]` / `module: None`. `matches!(e,
+  BeanError::DuplicateBean { .. })` is unaffected, and `type_name` / `bean`
+  are still the bare type name.
+
+  `Display` changes with it. A type registered twice with a module involved
+  reads `Bean of type 'T' is registered more than once: by module 'A' and by
+  module 'B'. …` and proposes one exported provider or a newtype per module,
+  instead of the `with_default_bean` / `override_bean` recipe that does not
+  apply to two modules; a failing constructor or producer of a module's bean
+  reads `Bean 'T' (provided by module 'M') failed to build: …`. App-level
+  registrations keep the messages they had, and `BeanBuild`'s `source()` is
+  unchanged. Documented alongside: construction order of unrelated beans is
+  an implementation detail (`docs/claude/beans-di.md` § Construction order),
+  and a bean kept private to a module is a `pub struct` in a private `mod`.
+
 ### Fixed
 
 - An `Opaque` rejection re-wrapped by a non-passthrough envelope keeps the

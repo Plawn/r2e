@@ -1041,7 +1041,13 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
         let mut app = <M::Plugins as ModulePlugins<P, R, Mods>>::install_all(M::plugins(), self);
         app.bean_registry_mut().set_plugin_owner(None);
 
+        // Providers are attributed to the module too: the graph is keyed by
+        // type app-wide, so a private bean colliding with another module's, or
+        // a failing constructor, is reported against the module that owns it.
+        app.bean_registry_mut()
+            .set_bean_owner(Some(crate::plugin::plugin_action_name::<M>()));
         <M::Providers as BeanList>::register_into(app.bean_registry_mut());
+        app.bean_registry_mut().set_bean_owner(None);
         // Exports join P, imports join R, and M is queued on Mods. Provider
         // -internal deps are consumed by the module-local check above — they
         // must NOT join the global R (private providers are absent from P).

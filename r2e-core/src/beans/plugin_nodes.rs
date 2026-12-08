@@ -50,6 +50,7 @@ impl BeanRegistry {
         self.beans.push(BeanRegistration {
             type_id: TypeId::of::<PluginOut<Pl>>(),
             type_name: type_name::<PluginOut<Pl>>(),
+            owner: self.plugin_owner,
             dependencies: <Pl::Deps as PluginDeps>::dependencies(),
             config_keys: vec![],
             build_version: base_version,
@@ -102,6 +103,7 @@ impl BeanRegistry {
             self.beans.push(BeanRegistration {
                 type_id: tid,
                 type_name: tname,
+                owner: self.plugin_owner,
                 dependencies: vec![(TypeId::of::<PluginOut<Pl>>(), type_name::<PluginOut<Pl>>())],
                 config_keys: vec![],
                 build_version: base_version.wrapping_add(1 + i as u64),
