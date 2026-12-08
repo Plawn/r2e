@@ -84,6 +84,33 @@ impl WsShutdownController {
         }
         record("session-ended");
     }
+
+    /// The same echo over `WsStream::split` (#1504): the read half feeds a
+    /// queue, the write half drains it from its own task. Neither half is told
+    /// anything: the read half's `next()` ends on shutdown as the unsplit one
+    /// does, which closes the queue and ends the writer.
+    #[ws("/split")]
+    async fn split(&self, ws: WsStream) {
+        let (mut writer, mut reader) = ws.split();
+        let (tx, mut rx) = r2e_core::rt::sync::mpsc::channel::<String>(8);
+        let pump = r2e_core::rt::spawn(async move {
+            while let Some(text) = rx.recv().await {
+                if writer.send_text(text).await.is_err() {
+                    break;
+                }
+            }
+        });
+        while let Some(Ok(msg)) = reader.next().await {
+            if let r2e_core::http::ws::Message::Text(t) = msg
+                && tx.send(t.to_string()).await.is_err()
+            {
+                break;
+            }
+        }
+        drop(tx);
+        let _ = pump.await;
+        record("session-ended");
+    }
 }
 
 // ── Helpers ─────────────────────────────────────────────────────────────────
@@ -213,6 +240,17 @@ fn assert_warns(captured: &Captured, needle: &str, what: &str) {
 
 #[test]
 fn cooperative_ws_session_is_closed_with_going_away_before_on_stop() {
+    assert_closed_with_going_away_before_on_stop("/polite");
+}
+
+/// A session driven through `WsStream::split` keeps the tracked lane and the
+/// going-away close (#1504) — what `into_inner()` + a raw split loses.
+#[test]
+fn split_ws_session_is_closed_with_going_away_before_on_stop() {
+    assert_closed_with_going_away_before_on_stop("/split");
+}
+
+fn assert_closed_with_going_away_before_on_stop(path: &str) {
     let _serial = ws_serial();
     reset();
     let (captured, subscriber) = capturing();
@@ -220,7 +258,7 @@ fn cooperative_ws_session_is_closed_with_going_away_before_on_stop() {
     tracing::subscriber::with_default(subscriber, || {
         current_thread_rt().block_on(async {
             let (mut client, stop, server, sessions) =
-                serve_and_connect("/polite", Duration::from_secs(30)).await;
+                serve_and_connect(path, Duration::from_secs(30)).await;
             assert!(sessions.is_armed(), "a serving app arms the registry");
 
             // Round-trip once so the session is provably inside its loop.
