@@ -37,6 +37,10 @@
 //! | `validation`  | no      | `r2e-core/validation`     |
 //! | `dev-reload`  | no      | `r2e-devtools` (Subsecond hot-patch, **not** in `full`) |
 //! | `full`        | no      | Bundled framework modules; database/event backends, QUIC, and dev reload stay opt-in |
+#![doc(
+    html_logo_url = "https://raw.githubusercontent.com/Plawn/r2e/master/assets/logo.png",
+    html_favicon_url = "https://raw.githubusercontent.com/Plawn/r2e/master/docs/book/theme/favicon.png"
+)]
 
 // Re-export sub-crates as public modules so they're accessible as
 // `r2e::r2e_core`, `r2e::r2e_events`, etc.

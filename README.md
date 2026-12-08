@@ -1,3 +1,7 @@
+<p align="center">
+  <img src="assets/logo.png" alt="R2E logo" width="160">
+</p>
+
 # R2E — Rust Enterprise Edition
 
 An ergonomic enterprise framework for Rust, inspired by Quarkus. Declarative controllers, compile-time dependency injection, JWT/OIDC security, and zero runtime reflection. Built on [Axum](https://github.com/tokio-rs/axum) via the `r2e-http` abstraction layer.
