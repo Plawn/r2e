@@ -1,7 +1,8 @@
 //! Resolution of `<key> = "method"` attribute values — a string naming a
 //! plain `&self` method of the host impl block. Shared by
-//! `#[scheduled(schedule = "..", skip_if = "..")]` and
-//! `#[ws(max_message_size = "..", max_frame_size = "..")]`.
+//! `#[scheduled(schedule = "..", skip_if = "..")]`. (`#[ws]` size limit
+//! providers may take the route's parameters, so they are resolved in
+//! `routes_parsing::check_ws_limit`.)
 
 /// Resolve a `<key> = "method"` literal against the host impl block's *plain*
 /// methods (no route/transverse marker — each host filters before calling).

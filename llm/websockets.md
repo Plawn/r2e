@@ -1,7 +1,7 @@
 ---
 topic: websockets
 features: ws
-tokens: ~3000
+tokens: ~4400
 requires: core-concepts
 ---
 
@@ -12,8 +12,9 @@ requires: core-concepts
 - Requires feature `ws`: mark the method `#[ws("/path")]` and take `mut ws: WsStream`.
 - `send`/`send_text`/`send_json`/`send_binary` queue **and** flush; `feed`/`feed_text`/`feed_binary` queue only — you must call `flush()`, and you bound the batch size.
 - `WsStream` implements `futures::Sink<Message>`, so `SinkExt` combinators (`send_all`, `forward`) work; `WsBroadcaster` / `WsRooms` give fan-out and rooms.
+- To read and write from two tasks, `let (mut writer, mut reader) = ws.split();` — never `into_inner()` + a raw split, which loses the `1001` on shutdown, the `1009` answer and the closing handshake.
 - Subprotocols: `#[ws("/path", protocols = ["v2", "v1"])]` (most preferred first) echoes the first one the client offered; the handler reads it with `ws.protocol()`.
-- Size limits: `#[ws("/path", max_message_size = 64 * 1024, max_frame_size = ..)]` — each a `usize` expression or `"method"`, a plain sync `&self -> usize` method (config-driven bound); an oversized message closes the connection with a `1009` close frame, without being buffered.
+- Size limits: `#[ws("/path", max_message_size = 64 * 1024, max_frame_size = ..)]` — each a `usize` expression or `"method"`, a sync `&self -> usize` method (config-driven bound) that may also borrow the route's parameters (`fn limit(&self, Path(room): &Path<String>) -> usize`) for a per-request bound; an oversized message closes the connection with a `1009` close frame, without being buffered.
 - Guards, pre-auth guards and identity run **before** the upgrade: a refusal is an ordinary HTTP response in the app's error envelope, and `requested_protocols(ctx.headers)` reads what the client offered (a ticket carried as a subprotocol, say).
 - The handshake itself is judged **first**: a request that is not a WebSocket upgrade (method, `Connection`, `Upgrade`, `Sec-WebSocket-Key`, `Sec-WebSocket-Version`) is refused with 400 before any pre-auth guard, identity extractor or guard runs, so a single-use ticket is never consumed by it.
 - Every `#[ws]` session is a tracked task joined at shutdown under `shutdown_grace_period` (it does not hold the HTTP drain).
@@ -69,6 +70,76 @@ ws.flush().await?;
 combinators (`send_all`, `forward`) work directly.
 
 `WsBroadcaster` / `WsRooms` (prelude) support fan-out and room semantics.
+
+### Reading and writing concurrently: `split()`
+
+`WsStream::split(self) -> (WsWriter, WsReader)` — two `Send` halves for a
+reader task and a writer task:
+
+```rust
+#[controller(path = "/ws")]
+pub struct WsPumpController;
+
+#[routes]
+impl WsPumpController {
+    #[ws("/pump")]
+    async fn pump(&self, ws: WsStream) {
+        let (mut writer, mut reader) = ws.split();
+        let (tx, mut rx) = r2e::rt::sync::mpsc::channel::<String>(64);
+        let pump = r2e::rt::spawn(async move {
+            while let Some(text) = rx.recv().await {
+                if writer.send_text(text).await.is_err() {
+                    break; // WsError::Closed once the session is closed
+                }
+            }
+        });
+        while let Some(Ok(text)) = reader.next_text().await {
+            if tx.send(text).await.is_err() {
+                break;
+            }
+        }
+        drop(tx); // ends the writer loop
+        let _ = pump.await; // the handler is the tracked session: join the task
+    }
+}
+# fn main() {}
+```
+
+- `WsWriter`: `send` / `send_text` / `send_json` / `send_binary`, `feed` /
+  `feed_text` / `feed_binary`, `flush`, `close`, `close_with(code, reason)`.
+  `WsReader`: `next`, `next_text`, `next_json`, `set_too_big_reason`. Both:
+  `protocol()`, `shutdown_token()`, `shutdown_requested()`. No `Sink` impl, no
+  `on_each`, no reunite.
+- **The guard holds across the halves.** On shutdown the session is closed
+  with `1001`, once, by whichever half is used first: `reader.next()` then
+  returns `None`, a `writer` call fails with `WsError::Closed`. An oversized
+  message is answered with `1009` by the read half. `writer.close_with` bounds
+  the reason (123 bytes) and runs the closing handshake; the read half reads
+  the peer's answer (the write half does when the read half was dropped).
+  When the peer closes, the read half yields its close frame, gets the answer
+  written, then returns `None`.
+- **`writer.close*()` is bounded.** One budget for writing the close frame and
+  waiting for the answer: 1 s (`CLOSE_HANDSHAKE_TIMEOUT`), cut to 150 ms once
+  the app is shutting down. `Ok(())` once the frame is written, answered or
+  not; `Err(WsError::Closed)` if the session was already closed or the frame
+  could not be written in time (a peer that stopped reading).
+- **Closed for one is closed for both.** Once the session is closed (shutdown,
+  `1009`, a `close*` call, the read half ending: the peer's close frame, a
+  receive error, the end of the stream),
+  every `WsWriter` call returns `Err(WsError::Closed)` — one parked on a slow
+  peer included — and `WsReader::next()` returns `None`. A write
+  failure met before the read half has ended stays `WsError::Send`.
+- **The reader loop ends the session; the writer task must be told.** A writer
+  waiting on its own queue is not on the socket and nothing above wakes it:
+  drop the queue's sender when the reader loop ends (as in the example), or
+  `select!` the queue against a token the handler cancels. A handler that
+  awaits a writer task it never stops keeps the session alive after the
+  socket is gone, until `shutdown_grace_period` abandons it.
+- **Two tasks, not two `select!` arms.** Reading answers pings and the peer's
+  close frame, and finishes a `writer.close*()`: with both halves in one task,
+  a `close*` awaited outside the `select!` leaves the reader unpolled and
+  waits out the full timeout. In one task, drop the reader before closing — or
+  do not split: `select!` over `ws.next()` and the queue on the whole stream.
 
 ### Subprotocols and refusal before the upgrade
 
@@ -201,6 +272,11 @@ impl RealtimeController {
   client receives a `1009` Message Too Big close frame
   (`r2e::web::ws::CLOSE_MESSAGE_TOO_BIG`); the oversized message is never
   delivered to the handler.
+- **The `1009` reason is yours to word.** It is `"message too big"` unless the
+  session calls `ws.set_too_big_reason(|m| format!("{} bytes over the {} allowed", m.size, m.limit))`
+  (`FnOnce(MessageTooBig) -> String + Send + 'static`; `size` and `limit` in
+  bytes). The result is truncated to 123 bytes on a UTF-8 boundary, like a
+  `close_with` reason.
 - **It is not buffered first.** With `max_message_size` set, the frame limit
   is clamped to it (`min(max_frame_size or 16 MiB, max_message_size)`), so an
   oversized single-frame message is refused on its frame header, before its
@@ -211,6 +287,42 @@ impl RealtimeController {
   handler sends.
 - A string that names no plain method, an `async` method, or a value that is
   not `usize` is a compile error on the attribute.
+
+**A bound that depends on the request.** After `&self`, the method may take
+any of the route's own parameters **by shared reference**; each `&T` borrows
+the `#[ws]` method's parameter of type `T` (a `Path`, a `Query`, a
+parameter-level `#[inject(identity)]`), matched by type exactly as written, in
+any order. A `#[request_helper]` method reads a struct-level identity from
+`self` instead. Still sync, still called once per upgrade — after guards,
+identity and parameter extraction, so a refused request never reaches it.
+
+```rust
+use r2e::prelude::*;
+use r2e::web::ws::WsStream;
+
+#[controller(path = "/rooms")]
+pub struct RoomController;
+
+#[routes]
+impl RoomController {
+    // `&Path<String>` borrows the route's `Path<String>`.
+    fn room_limit(&self, Path(room): &Path<String>) -> usize {
+        if room == "whiteboard" { 1 << 20 } else { 64 * 1024 }
+    }
+
+    #[ws("/{room}", max_message_size = "room_limit")]
+    async fn join(&self, Path(room): Path<String>, mut ws: WsStream) {
+        ws.send_text(format!("joined {room}")).await.ok();
+        ws.on_each(|msg| async move { Some(msg) }).await;
+    }
+}
+# fn main() {}
+```
+
+- Compile errors, on the method's parameter: not a `&T` (the route keeps the
+  values), a `T` the route does not take or takes twice, `&WsStream` (there is
+  no socket before the upgrade).
+- A `#[request_helper]` provider cannot be named by an `#[anonymous]` route.
 
 In tests, `WsTestClient::assert_closed()` waits for the server to end the
 connection:

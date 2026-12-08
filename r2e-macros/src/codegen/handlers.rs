@@ -1805,8 +1805,10 @@ fn generate_ws_handler(def: &RoutesImplDef, wm: &WsMethod) -> TokenStream {
     });
     // `max_message_size = ..` / `max_frame_size = ..`: bound what the session
     // reads. Evaluated here, after the whole pipeline, so a refused request
-    // never pays for it; a `"method"` value reads the controller core.
-    let limit_value = |limit: &Option<crate::extract::route::WsLimit>| match limit {
+    // never pays for it; a `"method"` value reads the controller (core, or
+    // façade for a `#[request_helper]`) and borrows the route parameters it
+    // declares (#1505) — all extracted by now, none moved into the session yet.
+    let limit_value = |name: &str, limit: &Option<crate::extract::route::WsLimit>| match limit {
         None => quote! { ::core::option::Option::None },
         Some(crate::extract::route::WsLimit::Expr(expr)) => {
             quote_spanned! { expr.span() =>
@@ -1820,17 +1822,31 @@ fn generate_ws_handler(def: &RoutesImplDef, wm: &WsMethod) -> TokenStream {
             // Spanned on the attribute literal: a wrong return type is
             // reported there.
             let method = syn::Ident::new(&lit.value(), lit.span());
+            // Validated at parse time (`check_ws_limit`): the provider exists
+            // and each of its parameters names one route parameter.
+            let lent: Vec<syn::Ident> = crate::parsing::routes_parsing::ws_limit_provider(
+                lit,
+                &def.other_methods,
+                &def.request_helper_methods,
+            )
+            .and_then(|(provider, _)| {
+                crate::parsing::routes_parsing::ws_limit_args(name, lit, provider, wm).ok()
+            })
+            .unwrap_or_default()
+            .into_iter()
+            .map(|i| format_ident!("__arg_{}", i))
+            .collect();
             quote_spanned! { lit.span() =>
                 ::core::option::Option::Some({
-                    let __ws_limit: usize = __ctrl.#method();
+                    let __ws_limit: usize = __ctrl.#method(#(&#lent),*);
                     __ws_limit
                 })
             }
         }
     };
     let limits = (wm.max_message_size.is_some() || wm.max_frame_size.is_some()).then(|| {
-        let message = limit_value(&wm.max_message_size);
-        let frame = limit_value(&wm.max_frame_size);
+        let message = limit_value("max_message_size", &wm.max_message_size);
+        let frame = limit_value("max_frame_size", &wm.max_frame_size);
         quote! {
             let __ws_upgrade = #krate::web::ws::__limit_upgrade(__ws_upgrade, #message, #frame);
         }

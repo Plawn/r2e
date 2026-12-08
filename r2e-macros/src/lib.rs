@@ -927,6 +927,13 @@ pub fn sse(_args: TokenStream, input: TokenStream) -> TokenStream {
 /// // `&self -> usize` method of this impl block (a config-driven bound)
 /// #[ws("/voice", max_message_size = 64 * 1024, max_frame_size = "frame_limit")]
 /// async fn voice(&self, mut ws: WsStream) { ... }
+///
+/// // A bound that depends on the request: the method borrows the route's own
+/// // parameters, matched by type
+/// fn room_limit(&self, Path(room): &Path<String>) -> usize { ... }
+///
+/// #[ws("/rooms/{room}", max_message_size = "room_limit")]
+/// async fn room(&self, Path(room): Path<String>, mut ws: WsStream) { ... }
 /// ```
 ///
 /// `protocols = [..]` takes `&'static str` expressions (literals or consts).
@@ -936,7 +943,10 @@ pub fn sse(_args: TokenStream, input: TokenStream) -> TokenStream {
 ///
 /// `max_message_size = ..` and `max_frame_size = ..` bound what the session
 /// reads from the client; each is optional and the defaults (64 MiB / 16 MiB)
-/// apply otherwise. A method-name value is called at each upgrade. With
+/// apply otherwise. A method-name value is called at each upgrade, after
+/// guards, identity and parameter extraction: besides `&self` it may take any
+/// of the route's parameters as `&T` (not the socket), and a
+/// `#[request_helper]` reads the struct-level identity from `self`. With
 /// `max_message_size` set, the frame limit is clamped to it, so an oversized
 /// message closes the connection without being buffered in full.
 ///

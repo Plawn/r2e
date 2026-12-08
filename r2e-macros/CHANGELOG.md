@@ -33,6 +33,21 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Added
 
+- A `#[ws]` size limit provider sees the upgrade request (#1505).
+  `max_message_size = "method"` / `max_frame_size = "method"` named a
+  `&self -> usize` method called without the request, so the bound could not
+  depend on the path or on who connects. The method may now take, after
+  `&self`, any of the route's own parameters by shared reference
+  (`fn room_limit(&self, Path(room): &Path<String>) -> usize`): each `&T` is
+  matched, by type, to the parameter of type `T` of the `#[ws]` method that
+  names it — a `Path`, a `Query`, a param-level `#[inject(identity)]` — all
+  extracted by the time the limit is read. It may also be a
+  `#[request_helper]`, which reads the struct-level identity from `self`.
+  A parameter that is not a `&T`, that matches no route parameter (or
+  several), or that asks for the socket is a compile error on the provider.
+  `&self`-only providers and expression limits are unchanged; no change to
+  the codegen contract with `r2e-core`.
+
 - `#[sse]` accepts `-> Result<S, E>` (#1508): a method can refuse before the
   stream opens. `Err(e)` is answered as `e`'s own response, the way a verb
   route renders its error (`E: IntoResponse` — `HttpError`, a

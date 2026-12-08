@@ -440,3 +440,187 @@ mod limits {
         assert_eq!(ws.next_text().await.unwrap().len(), payload.len());
     }
 }
+
+/// #1505: a size limit provider sees the upgrade request — the route's own
+/// parameters, borrowed by type, and the struct-level identity through a
+/// `#[request_helper]`.
+mod request_limits {
+    use r2e::http::extract::FromRequestParts;
+    use r2e::http::response::{IntoResponse, Response};
+    use r2e::prelude::*;
+    use r2e::web::ws::WsStream;
+    use r2e_test::{TestApp, WsTestClient};
+
+    const SMALL: usize = 64;
+    const LARGE: usize = 4096;
+
+    /// Identity read from `?as=<name>` (a WebSocket test client sets no header).
+    pub struct Member(String);
+
+    impl Identity for Member {
+        fn sub(&self) -> &str {
+            &self.0
+        }
+    }
+
+    impl<S: Send + Sync> FromRequestParts<S> for Member {
+        type Rejection = Response;
+
+        async fn from_request_parts(
+            parts: &mut r2e::http::header::Parts,
+            _state: &S,
+        ) -> Result<Self, Self::Rejection> {
+            parts
+                .uri
+                .query()
+                .and_then(|query| query.strip_prefix("as="))
+                .map(|name| Member(name.to_owned()))
+                .ok_or_else(|| (StatusCode::UNAUTHORIZED, "who are you?").into_response())
+        }
+    }
+
+    fn room_bound(room: &str) -> usize {
+        if room == "big" { LARGE } else { SMALL }
+    }
+
+    #[controller(path = "/rooms")]
+    pub struct RoomController;
+
+    #[routes]
+    impl RoomController {
+        /// Bounded by the room the connection joins.
+        fn room_limit(&self, Path(room): &Path<String>) -> usize {
+            room_bound(room)
+        }
+
+        /// Bounded by the room unless the member is an admin. Declared in the
+        /// other order than the route's parameters: they are matched by type.
+        fn member_limit(&self, Path(room): &Path<String>, member: &Member) -> usize {
+            if member.0 == "admin" { LARGE } else { room_bound(room) }
+        }
+
+        #[ws("/{room}", max_message_size = "room_limit")]
+        async fn join(&self, Path(_room): Path<String>, mut ws: WsStream) {
+            ws.on_each(|msg| async move { Some(msg) }).await;
+        }
+
+        /// The frame bound is read the same way.
+        #[ws("/{room}/frames", max_frame_size = "room_limit")]
+        async fn frames(&self, Path(_room): Path<String>, mut ws: WsStream) {
+            ws.on_each(|msg| async move { Some(msg) }).await;
+        }
+
+        #[ws("/{room}/as-member", max_message_size = "member_limit")]
+        async fn as_member(
+            &self,
+            #[inject(identity)] _member: Member,
+            Path(_room): Path<String>,
+            mut ws: WsStream,
+        ) {
+            ws.on_each(|msg| async move { Some(msg) }).await;
+        }
+    }
+
+    #[controller(path = "/desk")]
+    pub struct DeskController {
+        #[inject(identity)]
+        member: Member,
+    }
+
+    #[routes]
+    impl DeskController {
+        /// Reads the struct-level identity: a `#[request_helper]` lives on the
+        /// request façade.
+        #[request_helper]
+        fn desk_limit(&self) -> usize {
+            if self.member.0 == "admin" { LARGE } else { SMALL }
+        }
+
+        #[ws("/open", max_message_size = "desk_limit")]
+        async fn open(&self, mut ws: WsStream) {
+            ws.on_each(|msg| async move { Some(msg) }).await;
+        }
+    }
+
+    async fn setup() -> TestApp {
+        TestApp::from_builder(
+            AppBuilder::new()
+                .build_state()
+                .await
+                .register_controller::<RoomController>()
+                .register_controller::<DeskController>(),
+        )
+    }
+
+    /// One text message of `len` bytes: echoed when the bound allows it, the
+    /// connection closed otherwise.
+    async fn assert_bound(ws: &mut WsTestClient, len: usize, delivered: bool, what: &str) {
+        let payload = "a".repeat(len);
+        ws.send_text(payload.clone()).await.unwrap();
+        if delivered {
+            assert_eq!(ws.next_text().await.unwrap(), payload, "{what}");
+        } else {
+            ws.assert_closed().await;
+        }
+    }
+
+    #[r2e::test]
+    async fn message_bound_follows_the_path() {
+        let app = setup().await;
+        let server = app.serve().await;
+        for (room, len, delivered) in [
+            ("big", LARGE, true),
+            ("big", LARGE + 1, false),
+            ("small", SMALL, true),
+            ("small", SMALL + 1, false),
+        ] {
+            let mut ws = server.ws(&format!("/rooms/{room}")).await;
+            assert_bound(&mut ws, len, delivered, &format!("room {room}, {len} bytes")).await;
+        }
+    }
+
+    #[r2e::test]
+    async fn frame_bound_follows_the_path() {
+        let app = setup().await;
+        let server = app.serve().await;
+        for (room, len, delivered) in [("big", SMALL + 1, true), ("small", SMALL + 1, false)] {
+            let mut ws = server.ws(&format!("/rooms/{room}/frames")).await;
+            assert_bound(&mut ws, len, delivered, &format!("room {room}, {len} bytes")).await;
+        }
+    }
+
+    #[r2e::test]
+    async fn bound_sees_the_parameter_identity_and_the_path() {
+        let app = setup().await;
+        let server = app.serve().await;
+        for (room, member, len, delivered) in [
+            ("small", "admin", LARGE, true),
+            ("small", "guest", SMALL + 1, false),
+            ("big", "guest", LARGE, true),
+        ] {
+            let mut ws = server.ws(&format!("/rooms/{room}/as-member?as={member}")).await;
+            assert_bound(&mut ws, len, delivered, &format!("{member} in {room}, {len} bytes"))
+                .await;
+        }
+    }
+
+    #[r2e::test]
+    async fn request_helper_bound_sees_the_struct_identity() {
+        let app = setup().await;
+        let server = app.serve().await;
+        for (member, len, delivered) in [("admin", LARGE, true), ("guest", SMALL + 1, false)] {
+            let mut ws = server.ws(&format!("/desk/open?as={member}")).await;
+            assert_bound(&mut ws, len, delivered, &format!("{member}, {len} bytes")).await;
+        }
+    }
+
+    /// The provider runs after the pipeline: a refused upgrade never reaches it.
+    #[r2e::test]
+    async fn refused_identity_never_reads_the_bound() {
+        let app = setup().await;
+        let server = app.serve().await;
+        let url = format!("{}/desk/open", server.ws_url());
+        let error = WsTestClient::connect(&url).await.err().expect("no identity, no upgrade");
+        assert_eq!(error.http_status(), Some(StatusCode::UNAUTHORIZED), "{error}");
+    }
+}

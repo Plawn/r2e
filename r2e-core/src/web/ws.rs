@@ -33,8 +33,8 @@ use std::borrow::Borrow;
 use std::future::Future;
 use std::hash::Hash;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::task::{Context, Poll};
 use std::time::Duration;
 
@@ -42,7 +42,7 @@ use crate::http::ws::{CloseFrame, Message, WebSocket};
 use crate::rt::sync::broadcast;
 use crate::rt::CancelToken;
 use dashmap::DashMap;
-use futures_util::{Sink, SinkExt};
+use futures_util::{Sink, SinkExt, Stream};
 use serde::{de::DeserializeOwned, Serialize};
 
 // ── Subprotocols ─────────────────────────────────────────────────────────
@@ -208,6 +208,11 @@ impl std::error::Error for WsError {}
 /// (`SinkExt::close`), and anything done on the socket after
 /// [`into_inner`](Self::into_inner). Prefer `close_with`.
 ///
+/// # Reading and writing concurrently
+///
+/// [`split`](Self::split) gives a [`WsWriter`] and a [`WsReader`] that keep
+/// the closing handshake, the shutdown behaviour below and the size limits.
+///
 /// # Shutdown
 ///
 /// A stream built by a generated `#[ws(...)]` route watches the app shutdown
@@ -223,6 +228,9 @@ impl std::error::Error for WsError {}
 /// `ws:<Controller>::<method>`. See `docs/features/22-serve-lifecycle.md`.
 pub struct WsStream {
     inner: WebSocket,
+    /// The reason written in the [`CLOSE_MESSAGE_TOO_BIG`] frame, when the
+    /// session chose one ([`set_too_big_reason`](Self::set_too_big_reason)).
+    too_big_reason: Option<TooBigReason>,
     /// The app shutdown token, when this stream belongs to a serving app.
     /// `None` for a hand-built stream ([`new`](Self::new)) and for a session in
     /// an app that is not served through `run()` (`TestApp`), which is exactly
@@ -273,6 +281,21 @@ fn bound_close_reason(mut reason: String) -> String {
     reason
 }
 
+pub use crate::http::ws::MessageTooBig;
+
+/// The session's own wording for the [`CLOSE_MESSAGE_TOO_BIG`] close frame.
+type TooBigReason = Box<dyn FnOnce(MessageTooBig) -> String + Send>;
+
+/// The reason of the [`CLOSE_MESSAGE_TOO_BIG`] frame answering `error`: the
+/// session's wording when it set one and the sizes are known, the fixed
+/// `"message too big"` otherwise. Bounded like any close reason.
+fn too_big_close_reason(hook: Option<TooBigReason>, error: &crate::http::Error) -> String {
+    match (hook, crate::http::ws::message_too_big(error)) {
+        (Some(hook), Some(sizes)) => bound_close_reason(hook(sizes)),
+        _ => "message too big".to_owned(),
+    }
+}
+
 impl crate::http::ws::IsWebSocket for WsStream {}
 
 impl WsStream {
@@ -285,6 +308,7 @@ impl WsStream {
     pub fn new(socket: WebSocket) -> Self {
         Self {
             inner: socket,
+            too_big_reason: None,
             shutdown: None,
             closed: false,
         }
@@ -298,6 +322,7 @@ impl WsStream {
     pub fn with_shutdown(socket: WebSocket, shutdown: Option<CancelToken>) -> Self {
         Self {
             inner: socket,
+            too_big_reason: None,
             shutdown,
             closed: false,
         }
@@ -314,6 +339,27 @@ impl WsStream {
     /// connection on their side when they asked for one and got none).
     pub fn protocol(&self) -> Option<&str> {
         self.inner.protocol().and_then(|value| value.to_str().ok())
+    }
+
+    /// Choose the reason of the [`CLOSE_MESSAGE_TOO_BIG`] (`1009`) close frame
+    /// this stream writes when the peer sends a message or a frame over the
+    /// route's `max_message_size` / `max_frame_size`.
+    ///
+    /// Without it the reason is the fixed `"message too big"`. `reason` is
+    /// called at most once, when the oversized message arrives, with the size
+    /// that broke the bound and the bound itself ([`MessageTooBig`]). What it
+    /// returns is bounded like any close reason: truncated to 123 bytes on a
+    /// UTF-8 character boundary (see [`close_with`](Self::close_with)).
+    /// Calling this again replaces the previous wording.
+    ///
+    /// ```ignore
+    /// ws.set_too_big_reason(|m| format!("message of {} bytes over the {} allowed", m.size, m.limit));
+    /// ```
+    pub fn set_too_big_reason<F>(&mut self, reason: F)
+    where
+        F: FnOnce(MessageTooBig) -> String + Send + 'static,
+    {
+        self.too_big_reason = Some(Box::new(reason));
     }
 
     /// The app shutdown token this session observes, if any.
@@ -493,13 +539,15 @@ impl WsStream {
     /// A message or frame over the route's `max_message_size` /
     /// `max_frame_size` is reported as `Some(Err(WsError::Recv(_)))`, after a
     /// [`CLOSE_MESSAGE_TOO_BIG`] close frame has been sent to the peer; the
-    /// stream is over from then on.
+    /// stream is over from then on. The frame's reason is `"message too big"`
+    /// unless [`set_too_big_reason`](Self::set_too_big_reason) chose another.
     pub async fn next(&mut self) -> Option<Result<Message, WsError>> {
         let received = self.receive().await;
         if let Some(Err(WsError::Recv(error))) = &received
             && crate::http::ws::is_message_too_big(error)
         {
-            self.refuse_too_big().await;
+            let reason = too_big_close_reason(self.too_big_reason.take(), error);
+            self.refuse_too_big(reason).await;
         }
         received
     }
@@ -562,11 +610,11 @@ impl WsStream {
     /// left to drain here: when the oversized frame was refused on its header,
     /// its payload is still inbound and the connection may be reset once the
     /// socket is dropped. The close frame is flushed before that.
-    async fn refuse_too_big(&mut self) {
+    async fn refuse_too_big(&mut self, reason: String) {
         self.closed = true;
         let frame = CloseFrame {
             code: CLOSE_MESSAGE_TOO_BIG,
-            reason: "message too big".into(),
+            reason: reason.into(),
         };
         let _ = crate::rt::timeout(CLOSE_HANDSHAKE_TIMEOUT, async {
             if self.send(Message::Close(Some(frame))).await.is_ok() {
@@ -623,8 +671,637 @@ impl WsStream {
     }
 
     /// Unwrap into the raw Axum WebSocket (escape hatch).
+    ///
+    /// The raw socket observes no shutdown token and answers nothing on its
+    /// own. To read and write concurrently while keeping what the stream
+    /// enforces, use [`split`](Self::split) instead.
     pub fn into_inner(self) -> WebSocket {
         self.inner
+    }
+
+    /// Split the stream into a write half and a read half, to drive them from
+    /// two tasks — a reader feeding a session, a writer draining a queue and
+    /// sending pings.
+    ///
+    /// Unlike [`into_inner`](Self::into_inner) followed by a raw split, the
+    /// halves keep everything the stream does on its own:
+    ///
+    /// - **Shutdown.** Both halves observe the stream's shutdown token. When
+    ///   it fires, the session is closed with [`CLOSE_GOING_AWAY`] by
+    ///   whichever half is used first: [`WsReader::next`] writes the frame,
+    ///   runs the closing handshake and reports end-of-stream, exactly like
+    ///   [`WsStream::next`]; a [`WsWriter`] call writes it and fails with
+    ///   [`WsError::Closed`]. The frame is written once.
+    /// - **Size limits.** An oversized message is answered by the read half
+    ///   with a [`CLOSE_MESSAGE_TOO_BIG`] frame — carrying the reason chosen
+    ///   by [`set_too_big_reason`](Self::set_too_big_reason), on the stream
+    ///   before the split or on the [`WsReader`] after.
+    /// - **Closing.** [`WsWriter::close`] / [`WsWriter::close_with`] bound the
+    ///   reason and run the closing handshake, within one budget for the
+    ///   write and the wait; the read half does the reading (the write half
+    ///   does it itself once the read half is dropped).
+    /// - **The peer closes.** [`WsReader::next`] yields the peer's close
+    ///   frame and gets the answer to it written before reporting the end.
+    ///
+    /// Once the session is closed — any of the four above, or the read half
+    /// ending for any other reason (a receive error, the end of the stream);
+    /// for the peer's close, from the moment the read half has read it — every
+    /// [`WsWriter`] call fails with [`WsError::Closed`], a call that was
+    /// waiting on the socket included, and [`WsReader::next`] reports
+    /// end-of-stream. The socket is released when both halves are dropped.
+    ///
+    /// The reader loop is therefore what ends a session. A writer task
+    /// waiting on its own queue is not on the socket and is woken by none of
+    /// this: stop it when the reader loop ends — drop the queue's sender, as
+    /// below, or cancel a token it selects on — and join it, since the
+    /// handler is the tracked session.
+    ///
+    /// ```ignore
+    /// let (mut writer, mut reader) = ws.split();
+    /// let (tx, mut rx) = r2e::rt::sync::mpsc::channel(64);
+    /// let pump = r2e::rt::spawn(async move {
+    ///     while let Some(frame) = rx.recv().await {
+    ///         if writer.send(frame).await.is_err() { break; }
+    ///     }
+    /// });
+    /// while let Some(Ok(msg)) = reader.next().await {
+    ///     session.apply(msg, &tx).await;
+    /// }
+    /// drop(tx); // ends the writer loop: peer gone, shutdown, session closed
+    /// let _ = pump.await;
+    /// ```
+    ///
+    /// The halves are meant for two tasks. Held by one task (two arms of a
+    /// `select!`), a [`WsWriter::close`] awaited outside the `select!` leaves
+    /// the read half alive but unpolled, so nothing reads the peer's answer
+    /// and the call waits out its whole budget: drop the read half first, or
+    /// do not split.
+    pub fn split(self) -> (WsWriter, WsReader) {
+        let protocol = self.protocol().map(str::to_owned);
+        let shared = Arc::new(SplitShared {
+            socket: Mutex::new(self.inner),
+            protocol,
+            shutdown: self.shutdown,
+            close_claimed: AtomicBool::new(self.closed),
+            close_started: CancelToken::new(),
+            read_state: AtomicU8::new(if self.closed { READ_FINISHED } else { READ_LIVE }),
+            read_over: CancelToken::new(),
+        });
+        if self.closed {
+            shared.close_started.cancel();
+            shared.read_over.cancel();
+        }
+        let writer = WsWriter {
+            shared: shared.clone(),
+        };
+        let reader = WsReader {
+            shared,
+            too_big_reason: self.too_big_reason,
+            done: self.closed,
+        };
+        (writer, reader)
+    }
+}
+
+// ── Split halves ─────────────────────────────────────────────────────────
+
+/// The read half is still reading.
+const READ_LIVE: u8 = 0;
+/// The read half saw the end of the stream (peer close, error, own close).
+const READ_FINISHED: u8 = 1;
+/// The read half was dropped before the end of the stream.
+const READ_ABANDONED: u8 = 2;
+
+/// Resolves when `token` fires; pending forever without one.
+async fn fired(token: &Option<CancelToken>) {
+    match token {
+        Some(token) => token.cancelled().await,
+        None => std::future::pending::<()>().await,
+    }
+}
+
+fn going_away_frame() -> CloseFrame {
+    CloseFrame {
+        code: CLOSE_GOING_AWAY,
+        reason: "server shutting down".into(),
+    }
+}
+
+/// What the two halves of a [`WsStream::split`] share.
+///
+/// The socket sits behind a mutex that is only ever held for the duration of
+/// one `poll_*` call — never across an await — so a read parked on an idle
+/// peer does not hold up a write. The socket keeps one waker per direction:
+/// the read half is the only one that reads while it lives, and a
+/// [`WsWriter`] call that the read half's own close frame could leave without
+/// a wake-up is woken through `close_started` instead.
+struct SplitShared {
+    socket: Mutex<WebSocket>,
+    /// The negotiated subprotocol, read before the split.
+    protocol: Option<String>,
+    shutdown: Option<CancelToken>,
+    /// Taken by the half that writes this session's close frame, so there is
+    /// exactly one: 1001, 1009 or the application's own.
+    close_claimed: AtomicBool,
+    /// Fired with the claim: ends the other half's pending call.
+    close_started: CancelToken,
+    /// `READ_LIVE` / `READ_FINISHED` / `READ_ABANDONED`.
+    read_state: AtomicU8,
+    /// Fired when the read half stops reading, finished or dropped.
+    read_over: CancelToken,
+}
+
+impl SplitShared {
+    fn socket(&self) -> MutexGuard<'_, WebSocket> {
+        // Nothing is left half-done under the lock: a panic in a `poll_*`
+        // leaves the socket as usable as it was.
+        self.socket.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    async fn recv(&self) -> Option<Result<Message, crate::http::Error>> {
+        std::future::poll_fn(|cx| Pin::new(&mut *self.socket()).poll_next(cx)).await
+    }
+
+    /// Queue `msg` without flushing. Readiness and the enqueue happen under
+    /// one lock hold, so the two halves cannot interleave inside a message.
+    async fn feed(&self, msg: Message) -> Result<(), crate::http::Error> {
+        let mut msg = Some(msg);
+        std::future::poll_fn(|cx| {
+            let mut socket = self.socket();
+            match Pin::new(&mut *socket).poll_ready(cx) {
+                Poll::Ready(Ok(())) => {}
+                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
+                Poll::Pending => return Poll::Pending,
+            }
+            match msg.take() {
+                Some(msg) => Poll::Ready(Pin::new(&mut *socket).start_send(msg)),
+                None => Poll::Ready(Ok(())),
+            }
+        })
+        .await
+    }
+
+    async fn flush(&self) -> Result<(), crate::http::Error> {
+        std::future::poll_fn(|cx| Pin::new(&mut *self.socket()).poll_flush(cx)).await
+    }
+
+    async fn send(&self, msg: Message) -> Result<(), crate::http::Error> {
+        self.feed(msg).await?;
+        self.flush().await
+    }
+
+    /// Flush, then send a close frame carrying no status code.
+    async fn close(&self) -> Result<(), crate::http::Error> {
+        std::future::poll_fn(|cx| Pin::new(&mut *self.socket()).poll_close(cx)).await
+    }
+
+    /// Take the right to write this session's close frame. `true` once.
+    fn claim_close(&self) -> bool {
+        let claimed = !self.close_claimed.swap(true, Ordering::AcqRel);
+        if claimed {
+            self.close_started.cancel();
+        }
+        claimed
+    }
+
+    fn close_claimed(&self) -> bool {
+        self.close_claimed.load(Ordering::Acquire)
+    }
+
+    /// Read and discard until the peer's close frame, the end of the stream
+    /// or an error. The caller bounds it.
+    async fn drain(&self) {
+        while let Some(Ok(message)) = self.recv().await {
+            if matches!(message, Message::Close(_)) {
+                break;
+            }
+        }
+    }
+
+    /// The write half's share of the closing handshake: wait for the read
+    /// half to see the peer's answer, and read it here when that half is
+    /// gone. The caller bounds it.
+    async fn await_read_side(&self) {
+        self.read_over.cancelled().await;
+        if self.read_state.load(Ordering::Acquire) == READ_ABANDONED {
+            self.drain().await;
+        }
+    }
+
+    fn end_read(&self, state: u8) {
+        let _ = self.read_state.compare_exchange(
+            READ_LIVE,
+            state,
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        );
+        self.read_over.cancel();
+    }
+}
+
+/// The write half of a [`WsStream::split`].
+///
+/// Same sending surface as [`WsStream`] — `send*` queue and flush, `feed*`
+/// queue only, [`flush`](Self::flush), [`close`](Self::close) /
+/// [`close_with`](Self::close_with) — with one more outcome: every call fails
+/// with [`WsError::Closed`] once the session is closed (the app shutting
+/// down, an oversized message refused by the read half, a `close*` call, or
+/// the read half ending: the peer's close frame, a receive error, the end of
+/// the stream). A call that fails that way has written nothing, or a part of
+/// what was queued. A write failure met before the read half has ended — a
+/// connection that broke under a send — is still [`WsError::Send`]. `Send`,
+/// so it can
+/// move to its own task.
+pub struct WsWriter {
+    shared: Arc<SplitShared>,
+}
+
+impl WsWriter {
+    /// The subprotocol negotiated for this session — see
+    /// [`WsStream::protocol`].
+    pub fn protocol(&self) -> Option<&str> {
+        self.shared.protocol.as_deref()
+    }
+
+    /// The app shutdown token this session observes, if any.
+    pub fn shutdown_token(&self) -> Option<&CancelToken> {
+        self.shared.shutdown.as_ref()
+    }
+
+    /// Resolves when the app starts shutting down — see
+    /// [`WsStream::shutdown_requested`]. For a writer loop that waits on its
+    /// own queue: `rt::select!` this against the queue.
+    pub fn shutdown_requested(
+        &self,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
+        let token = self.shared.shutdown.clone();
+        async move { fired(&token).await }
+    }
+
+    /// Run one write, unless the session is closed or closes meanwhile.
+    ///
+    /// `biased`, shutdown first: once it has fired nothing but the going-away
+    /// frame leaves this half. `close_started` also covers the wake-up the
+    /// read half's own close frame can take from a write parked on the socket.
+    async fn write<T>(
+        &mut self,
+        op: impl Future<Output = Result<T, crate::http::Error>>,
+    ) -> Result<T, WsError> {
+        let shared = &*self.shared;
+        if shared.close_claimed() {
+            return Err(WsError::Closed);
+        }
+        let written = crate::rt::select! {
+            biased;
+            _ = fired(&shared.shutdown) => None,
+            _ = shared.close_started.cancelled() => return Err(WsError::Closed),
+            written = op => Some(written),
+        };
+        match written {
+            Some(written) => written.map_err(WsError::Send),
+            None => {
+                self.go_away().await;
+                Err(WsError::Closed)
+            }
+        }
+    }
+
+    /// The app is shutting down: write the going-away frame unless the read
+    /// half already did, and give the peer the shutdown budget to answer.
+    async fn go_away(&mut self) {
+        let shared = &*self.shared;
+        let _ = crate::rt::timeout(SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT, async {
+            if shared.claim_close()
+                && shared
+                    .send(Message::Close(Some(going_away_frame())))
+                    .await
+                    .is_ok()
+            {
+                shared.await_read_side().await;
+            }
+        })
+        .await;
+    }
+
+    /// Send a raw message: queue it and flush the socket.
+    pub async fn send(&mut self, msg: Message) -> Result<(), WsError> {
+        let shared = self.shared.clone();
+        self.write(shared.send(msg)).await
+    }
+
+    /// Send a text message.
+    pub async fn send_text(&mut self, text: impl Into<String>) -> Result<(), WsError> {
+        self.send(Message::Text(text.into().into())).await
+    }
+
+    /// Send a JSON-serialized message.
+    pub async fn send_json<T: Serialize>(&mut self, data: &T) -> Result<(), WsError> {
+        let json = crate::json::to_string(data).map_err(WsError::Json)?;
+        self.send_text(json).await
+    }
+
+    /// Send a binary message.
+    pub async fn send_binary(&mut self, data: impl Into<bytes::Bytes>) -> Result<(), WsError> {
+        self.send(Message::Binary(data.into())).await
+    }
+
+    /// Queue a raw message **without** flushing — see [`WsStream::feed`].
+    pub async fn feed(&mut self, msg: Message) -> Result<(), WsError> {
+        let shared = self.shared.clone();
+        self.write(shared.feed(msg)).await
+    }
+
+    /// Queue a text message without flushing.
+    pub async fn feed_text(&mut self, text: impl Into<String>) -> Result<(), WsError> {
+        self.feed(Message::Text(text.into().into())).await
+    }
+
+    /// Queue a binary message without flushing.
+    pub async fn feed_binary(&mut self, data: impl Into<bytes::Bytes>) -> Result<(), WsError> {
+        self.feed(Message::Binary(data.into())).await
+    }
+
+    /// Flush every queued frame to the socket.
+    pub async fn flush(&mut self) -> Result<(), WsError> {
+        let shared = self.shared.clone();
+        self.write(shared.flush()).await
+    }
+
+    /// Flush queued frames, send a close frame carrying no status code, and
+    /// run the closing handshake — see [`WsStream::close`].
+    ///
+    /// The peer's answer is read by the [`WsReader`], which discards what
+    /// arrives in the meantime and whose `next` then reports end-of-stream.
+    /// With the read half dropped, the answer is read here.
+    ///
+    /// One budget covers writing the close frame and waiting for the answer:
+    /// [`CLOSE_HANDSHAKE_TIMEOUT`], cut down to
+    /// [`SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT`] from the moment the app starts
+    /// shutting down — unlike [`WsStream::close`], whose write is not
+    /// bounded. `Ok(())` means the frame was written, answered or not.
+    /// Fails with [`WsError::Closed`] when the session was already closed,
+    /// or when the frame could not be written within the budget (a peer that
+    /// stopped reading); the session counts as closed either way.
+    pub async fn close(&mut self) -> Result<(), WsError> {
+        let shared = self.shared.clone();
+        if !shared.claim_close() {
+            return Err(WsError::Closed);
+        }
+        self.close_handshake(shared.close()).await
+    }
+
+    /// Flush queued frames, send a close frame with `code` and `reason`, and
+    /// run the closing handshake — see [`WsStream::close_with`]: the reason
+    /// is truncated to 123 bytes the same way. Otherwise identical to
+    /// [`close`](Self::close).
+    pub async fn close_with(
+        &mut self,
+        code: u16,
+        reason: impl Into<String>,
+    ) -> Result<(), WsError> {
+        let shared = self.shared.clone();
+        if !shared.claim_close() {
+            return Err(WsError::Closed);
+        }
+        let frame = CloseFrame {
+            code,
+            reason: bound_close_reason(reason.into()).into(),
+        };
+        self.close_handshake(shared.send(Message::Close(Some(frame))))
+            .await
+    }
+
+    /// Write this session's close frame through `write` — the close is
+    /// already claimed — then wait for the read side to see the peer's
+    /// answer.
+    ///
+    /// One budget covers the write and the wait: [`CLOSE_HANDSHAKE_TIMEOUT`],
+    /// cut down to [`SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT`] from the moment the
+    /// app starts shutting down. A peer that stopped reading can keep the
+    /// close frame from being written at all; the session must not stay
+    /// parked on it, least of all through `shutdown_grace_period`.
+    async fn close_handshake(
+        &mut self,
+        write: impl Future<Output = Result<(), crate::http::Error>>,
+    ) -> Result<(), WsError> {
+        let shared = &*self.shared;
+        let written = AtomicBool::new(false);
+        let handshake = async {
+            write.await.map_err(WsError::Send)?;
+            written.store(true, Ordering::Release);
+            shared.await_read_side().await;
+            Ok(())
+        };
+        let budget = async {
+            crate::rt::select! {
+                _ = crate::rt::sleep(CLOSE_HANDSHAKE_TIMEOUT) => {}
+                _ = async {
+                    fired(&shared.shutdown).await;
+                    crate::rt::sleep(SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT).await;
+                } => {}
+            }
+        };
+        crate::rt::select! {
+            biased;
+            done = handshake => done,
+            _ = budget => {
+                if written.load(Ordering::Acquire) {
+                    Ok(())
+                } else {
+                    Err(WsError::Closed)
+                }
+            }
+        }
+    }
+}
+
+/// The read half of a [`WsStream::split`].
+///
+/// Same receiving surface as [`WsStream`] — [`next`](Self::next),
+/// [`next_text`](Self::next_text), [`next_json`](Self::next_json) — and the
+/// same guard: end-of-stream with a [`CLOSE_GOING_AWAY`] frame when the app
+/// shuts down, a [`CLOSE_MESSAGE_TOO_BIG`] frame for an oversized message.
+/// It also reports end-of-stream once the [`WsWriter`] has closed the
+/// session. `Send`, so it can move to its own task.
+///
+/// Keep it alive, and polled, for as long as the session lasts: reading is
+/// what answers pings and the peer's close frame, and what finishes a
+/// [`WsWriter::close`]. Dropping it stops all three.
+pub struct WsReader {
+    shared: Arc<SplitShared>,
+    too_big_reason: Option<TooBigReason>,
+    /// The stream is over: every later receive reports end-of-stream.
+    done: bool,
+}
+
+/// What ended a [`WsReader`]'s wait.
+enum ReadEvent {
+    Shutdown,
+    /// The write half is closing the session.
+    Closing,
+    Frame(Option<Result<Message, crate::http::Error>>),
+}
+
+impl WsReader {
+    /// The subprotocol negotiated for this session — see
+    /// [`WsStream::protocol`].
+    pub fn protocol(&self) -> Option<&str> {
+        self.shared.protocol.as_deref()
+    }
+
+    /// The app shutdown token this session observes, if any.
+    pub fn shutdown_token(&self) -> Option<&CancelToken> {
+        self.shared.shutdown.as_ref()
+    }
+
+    /// Resolves when the app starts shutting down — see
+    /// [`WsStream::shutdown_requested`].
+    pub fn shutdown_requested(
+        &self,
+    ) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
+        let token = self.shared.shutdown.clone();
+        async move { fired(&token).await }
+    }
+
+    /// Choose the reason of the [`CLOSE_MESSAGE_TOO_BIG`] close frame — see
+    /// [`WsStream::set_too_big_reason`]. A wording set on the stream before
+    /// the split is already in place.
+    pub fn set_too_big_reason<F>(&mut self, reason: F)
+    where
+        F: FnOnce(MessageTooBig) -> String + Send + 'static,
+    {
+        self.too_big_reason = Some(Box::new(reason));
+    }
+
+    fn finish(&mut self) {
+        self.done = true;
+        // Every way the read half ends closes the session for the write half
+        // too — a receive error and the end of the stream included, which
+        // claim nothing on their own: a writer parked on a peer that no
+        // longer reads is released with `Closed` instead of staying there
+        // until shutdown. A no-op when the close was already claimed.
+        self.shared.claim_close();
+        self.shared.end_read(READ_FINISHED);
+    }
+
+    /// Receive the next message, or `None` when the connection is closed, the
+    /// app is shutting down or the [`WsWriter`] has closed the session.
+    ///
+    /// Behaves like [`WsStream::next`] on shutdown (a [`CLOSE_GOING_AWAY`]
+    /// frame, the closing handshake, then `None`) and on an oversized message
+    /// (`Some(Err(WsError::Recv(_)))` after a [`CLOSE_MESSAGE_TOO_BIG`]
+    /// frame, then `None`). After a [`WsWriter::close`] /
+    /// [`WsWriter::close_with`] it reads, and discards, up to the peer's
+    /// close frame — for at most [`CLOSE_HANDSHAKE_TIMEOUT`] — then reports
+    /// `None`. A close frame from the peer is yielded once its answer has
+    /// been written, and the next call reports `None`.
+    pub async fn next(&mut self) -> Option<Result<Message, WsError>> {
+        if self.done {
+            return None;
+        }
+        let shared = self.shared.clone();
+        // `biased`: shutdown, then a close begun by the write half, win over a
+        // busy socket. Every arm is cancel-safe — a dropped `recv` holds no
+        // frame.
+        let event = crate::rt::select! {
+            biased;
+            _ = fired(&shared.shutdown) => ReadEvent::Shutdown,
+            _ = shared.close_started.cancelled() => ReadEvent::Closing,
+            frame = shared.recv() => ReadEvent::Frame(frame),
+        };
+        match event {
+            ReadEvent::Shutdown => {
+                // One budget for the write and the wait, as on the unsplit
+                // stream. The write half may have written the frame already.
+                let _ = crate::rt::timeout(SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT, async {
+                    if !shared.claim_close()
+                        || shared
+                            .send(Message::Close(Some(going_away_frame())))
+                            .await
+                            .is_ok()
+                    {
+                        shared.drain().await;
+                    }
+                })
+                .await;
+                self.finish();
+                None
+            }
+            ReadEvent::Closing => {
+                let _ = crate::rt::timeout(CLOSE_HANDSHAKE_TIMEOUT, shared.drain()).await;
+                self.finish();
+                None
+            }
+            ReadEvent::Frame(None) => {
+                self.finish();
+                None
+            }
+            ReadEvent::Frame(Some(Ok(message))) => {
+                if matches!(message, Message::Close(_)) {
+                    // The peer closed. Its close frame is answered by the
+                    // socket, but the answer is only queued: it is written
+                    // by the next read, so read once more before the socket
+                    // can be dropped. The claim comes first — the session is
+                    // closed for the write half too, and a write parked on
+                    // the socket is released before this touches it.
+                    shared.claim_close();
+                    let _ = crate::rt::timeout(CLOSE_HANDSHAKE_TIMEOUT, shared.drain()).await;
+                    self.finish();
+                }
+                Some(Ok(message))
+            }
+            ReadEvent::Frame(Some(Err(error))) => {
+                if crate::http::ws::is_message_too_big(&error) {
+                    let frame = CloseFrame {
+                        code: CLOSE_MESSAGE_TOO_BIG,
+                        reason: too_big_close_reason(self.too_big_reason.take(), &error).into(),
+                    };
+                    let _ = crate::rt::timeout(CLOSE_HANDSHAKE_TIMEOUT, async {
+                        if shared.claim_close()
+                            && shared.send(Message::Close(Some(frame))).await.is_ok()
+                        {
+                            shared.drain().await;
+                        }
+                    })
+                    .await;
+                }
+                // The receive side yields nothing after its first error.
+                self.finish();
+                Some(Err(WsError::Recv(error)))
+            }
+        }
+    }
+
+    /// Receive the next text message, skipping non-text messages.
+    pub async fn next_text(&mut self) -> Option<Result<String, WsError>> {
+        loop {
+            match self.next().await? {
+                Ok(Message::Text(text)) => return Some(Ok(text.to_string())),
+                Ok(Message::Close(_)) => return None,
+                Err(e) => return Some(Err(e)),
+                _ => continue,
+            }
+        }
+    }
+
+    /// Receive the next message and deserialize as JSON.
+    pub async fn next_json<T: DeserializeOwned>(&mut self) -> Option<Result<T, WsError>> {
+        loop {
+            match self.next().await? {
+                Ok(Message::Text(bytes)) => {
+                    return Some(crate::json::from_slice(bytes.as_bytes()).map_err(WsError::Json));
+                }
+                Ok(Message::Close(_)) => return None,
+                Err(e) => return Some(Err(e)),
+                _ => continue,
+            }
+        }
+    }
+}
+
+impl Drop for WsReader {
+    fn drop(&mut self) {
+        self.shared.end_read(READ_ABANDONED);
     }
 }
 

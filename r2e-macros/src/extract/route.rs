@@ -411,9 +411,11 @@ pub fn is_deprecated(attrs: &[syn::Attribute]) -> bool {
 pub enum WsLimit {
     /// `max_message_size = 64 * 1024` — any expression of type `usize`.
     Expr(syn::Expr),
-    /// `max_message_size = "method"` — a plain sync `&self -> usize` method of
-    /// the same impl block, called at each upgrade (the value then comes from
-    /// a `#[config]` field or an injected bean).
+    /// `max_message_size = "method"` — a sync `&self -> usize` method of the
+    /// same impl block (plain, or a `#[request_helper]`), called at each
+    /// upgrade: the value comes from a `#[config]` field, an injected bean,
+    /// or the request — the method may borrow the route's own parameters
+    /// (`&Path<..>`, the identity), matched by type.
     Method(syn::LitStr),
 }
 

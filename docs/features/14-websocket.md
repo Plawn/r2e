@@ -183,9 +183,65 @@ ws.on_each(|msg| async move {
 }).await;
 ```
 
+#### Reading and writing concurrently: `split()`
+
+A session that reads and writes at the same time — a reader feeding a session, a writer draining a queue and sending pings — splits the stream into a `WsWriter` and a `WsReader`, each `Send`, to drive from two tasks:
+
+```rust
+#[ws("/doc/{id}")]
+async fn doc(&self, Path(id): Path<String>, ws: WsStream) {
+    let (mut writer, mut reader) = ws.split();
+    let mut outbound = self.sessions.subscribe(&id);
+    let over = CancelToken::new(); // r2e::rt::CancelToken
+    let reader_done = over.clone();
+
+    let pump = r2e::rt::spawn(async move {
+        loop {
+            r2e::rt::select! {
+                // The reader loop ended: peer gone, app shutting down, session closed.
+                _ = reader_done.cancelled() => break,
+                frame = outbound.recv() => {
+                    let Some(frame) = frame else { break };
+                    if writer.send_binary(frame).await.is_err() {
+                        break; // WsError::Closed once the session is closed
+                    }
+                }
+            }
+        }
+    });
+
+    while let Some(Ok(msg)) = reader.next().await {
+        self.sessions.apply(&id, msg).await;
+    }
+    over.cancel();       // the subscription does not end with the socket: tell the writer
+    let _ = pump.await;  // the handler is the session: it returns once both loops have
+}
+```
+
+The reader loop is what ends the session: `reader.next()` stops yielding when the peer closes, when the app shuts down and when the session is closed. The writer task waits on its own queue, which none of those closes, so the handler tells it — here with a token; dropping the sending side of a channel the handler owns works as well. Without that, `pump.await` never returns and the session outlives its socket until `shutdown_grace_period` gives up on it.
+
+| Half | Methods |
+|------|---------|
+| `WsWriter` | `send` / `send_text` / `send_json` / `send_binary`, `feed` / `feed_text` / `feed_binary`, `flush`, `close`, `close_with` |
+| `WsReader` | `next`, `next_text`, `next_json`, `set_too_big_reason` |
+| both | `protocol`, `shutdown_token`, `shutdown_requested` |
+
+The halves keep everything `WsStream` does on its own, which a raw split after `into_inner()` loses:
+
+- **Shutdown.** Both halves observe the app shutdown token. When it fires the session is closed with `1001 Going Away`, once, by whichever half is used first: `reader.next()` writes the frame, runs the closing handshake and returns `None`; a `writer` call writes it and fails with `WsError::Closed`.
+- **Size limits.** `max_message_size` / `max_frame_size` are a property of the socket. The read half answers an oversized message with the `1009` close frame — worded by `set_too_big_reason`, set on the stream before the split or on the reader after — and yields the receive error, then `None`.
+- **Closing.** `writer.close()` / `writer.close_with(code, reason)` bound the reason to 123 bytes and run the closing handshake. The peer's answer is read by the read half, which discards what arrives in the meantime and whose `next()` then returns `None`; if the read half was dropped, the write half reads the answer itself. One budget covers writing the close frame and waiting for the answer: `CLOSE_HANDSHAKE_TIMEOUT` (1 s), cut to `SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT` (150 ms) from the moment the app starts shutting down. The call returns `Ok(())` once the frame is written, answered or not, and `Err(WsError::Closed)` when the session was already closed or when the frame could not be written in that time (a peer that stopped reading).
+- **The peer closes.** The read half yields the peer's close frame, makes sure the answer to it is written, then returns `None`.
+- **One closed session, two ended loops.** Once the session is closed — the app shutting down, an oversized message refused, a `close*` call, or the read half ending (the peer's close frame, a receive error, the end of the stream) — every `WsWriter` call fails with `WsError::Closed`, including one that was parked on a peer that does not read, and `WsReader::next()` returns `None`. A write failure met before the read half has ended (a connection that broke under a send) is still `WsError::Send`.
+- **Tracking.** The session is still the `#[ws]` handler: it stays on the tracked lane for as long as the handler runs, so await the tasks you spawn the halves into.
+
+Keep the read half alive and polled for as long as the session lasts: reading is what answers pings and the peer's close frame, and it is the read half that finishes a `writer.close*()`. That is why the halves belong in two tasks. In a single task — the halves as two arms of one `select!` — a `writer.close*()` awaited outside the `select!` leaves the read half alive but unpolled: nothing reads the peer's answer and the call waits out the whole handshake timeout. Drop the read half first there (the write half then does the reading), or keep the stream whole: one task can `select!` over `ws.next()` and its own queue without splitting, as in the broadcaster example below.
+
+The halves do not implement `Sink`; the socket is released when both are dropped.
+
 #### Raw Access
 
-Call `into_inner()` to retrieve the raw Axum `WebSocket` if full control is needed:
+Call `into_inner()` to retrieve the raw Axum `WebSocket` if full control is needed. The raw socket observes no shutdown token and answers nothing on its own (no `1001`, no `1009`, no closing handshake) — prefer `split()` when the goal is to read and write concurrently:
 
 ```rust
 let raw: WebSocket = ws.into_inner();
@@ -516,7 +572,7 @@ The refusal is an ordinary HTTP response rendered by the application's error env
 
 `max_message_size` and `max_frame_size` bound, in bytes, what a session accepts from the client. Both are optional; a route that sets neither keeps the defaults (64 MiB per message, 16 MiB per frame).
 
-Each takes either a `usize` expression, or a string naming a plain, sync `&self -> usize` method of the same impl block — the way to read the bound from configuration or a bean. The method is called at each upgrade, after guards and identity:
+Each takes either a `usize` expression, or a string naming a sync method of the same impl block returning `usize` — the way to read the bound from configuration, a bean, or the request (below). The method is called at each upgrade, after guards and identity:
 
 ```rust
 #[controller(path = "/rt")]
@@ -539,7 +595,52 @@ impl RealtimeController {
 }
 ```
 
+#### A bound that depends on the request
+
+The method can also see the upgrade request. After `&self` it takes any of the route's own parameters **by shared reference**: each parameter `&T` borrows the parameter of type `T` of the `#[ws]` method that names it — a `Path`, a `Query`, a parameter-level `#[inject(identity)]`. They are matched by type, exactly as written, in any order; the route keeps the values for the session.
+
+```rust
+#[routes]
+impl CollabController {
+    /// Bounded by the room of the document the connection joins.
+    fn room_limit(&self, Path(doc): &Path<DocId>, user: &AuthenticatedUser) -> usize {
+        self.rooms.max_update_size(doc, user.sub())
+    }
+
+    #[ws("/doc/{doc}", max_message_size = "room_limit")]
+    async fn join(
+        &self,
+        #[inject(identity)] user: AuthenticatedUser,
+        Path(doc): Path<DocId>,
+        mut ws: WsStream,
+    ) { /* ... */ }
+}
+```
+
+A controller whose identity is a struct field (`#[inject(identity)] user: ..`) reads it from `self` by marking the method `#[request_helper]`:
+
+```rust
+#[request_helper]
+fn member_limit(&self, Path(doc): &Path<DocId>) -> usize {
+    self.rooms.max_update_size(doc, self.user.sub())
+}
+```
+
+The method is still sync and still runs once per upgrade, after pre-auth guards, identity, guards and parameter extraction — so a refused request never calls it — and before the handshake is answered. It is a compile error for a parameter not to be a `&T`, to name a type the route does not take (or takes twice), or to ask for the socket (`&WsStream`): there is no socket yet. `max_frame_size = "method"` works the same way.
+
 A message over the bound ends the connection: the server answers with a **`1009` Message Too Big** close frame (`CLOSE_MESSAGE_TOO_BIG`), the read fails (`next()` yields the error, then `None`), and the message never reaches the handler. It is not buffered first — with `max_message_size` set, the frame limit is clamped to it (`min(max_frame_size or 16 MiB, max_message_size)`), so an oversized single-frame message is refused on its frame header, and a fragmented one is cut as soon as the accumulated size passes the bound. `max_frame_size` alone bounds each frame and leaves the message default.
+
+The close frame's reason is `"message too big"` unless the session words it itself with `set_too_big_reason`. The closure runs at most once, when the oversized message arrives, with the size that broke the bound and the bound (`MessageTooBig { size, limit }`, in bytes — `size` is the length the refused frame announced, or what a fragmented message had accumulated):
+
+```rust
+#[ws("/collab", max_message_size = "collab_limit")]
+async fn collab(&self, mut ws: WsStream) {
+    ws.set_too_big_reason(|m| format!("update of {} bytes over the {} allowed", m.size, m.limit));
+    while let Some(Ok(msg)) = ws.next().await { /* ... */ }
+}
+```
+
+A close reason holds at most 123 bytes: a longer one is truncated on a UTF-8 character boundary, as with `close_with`.
 
 The limits apply to what the server reads, not to what the handler sends. In tests, `WsTestClient::assert_closed()` waits for the server to end the connection.
 
@@ -549,6 +650,7 @@ The limits apply to what the server reads, not to what the handler sends. In tes
 |------|------|
 | `#[ws("/path")]` | Declare a WebSocket endpoint on a controller method |
 | `WsStream` | Ergonomic send/receive wrapper with text, JSON, and binary helpers |
+| `WsWriter` / `WsReader` | The two halves of `WsStream::split()`, for concurrent read and write |
 | `WsHandler` | Lifecycle trait: `on_connect`, `on_message`, `on_close` |
 | `WsBroadcaster` | Broadcast messages to all subscribed clients |
 | `WsBroadcastReceiver` | Per-client receiver with sender exclusion |

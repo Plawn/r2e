@@ -58,6 +58,33 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   (`server`, `tracing`, …) as is — the caller filters. Nothing changes for
   code that does not call it.
 
+- `WsStream::split()` returns a `WsWriter` and a `WsReader` to read and write
+  a session from two tasks without losing what the stream enforces (#1504).
+  Until now that took `into_inner()` and a raw split, which dropped the `1001`
+  close on shutdown, the closing handshake and the `1009` answer. The halves
+  keep them: on shutdown the session is closed with `1001` once, by whichever
+  half is used first (`WsReader::next` then reports `None`, a `WsWriter` call
+  fails with `WsError::Closed`); the read half answers an oversized message
+  with `1009` (with the `set_too_big_reason` wording); `WsWriter::close` /
+  `close_with` bound the reason and run the closing handshake through the
+  read half, within one budget for the write and the wait (1 s, 150 ms once
+  the app is shutting down — a peer that stopped reading cannot park them);
+  the read half gets the answer to the peer's own close frame written before
+  it reports the end. Once the session is closed — shutdown, `1009`, a
+  `close*` call, or the read half ending (the peer's close frame, a receive
+  error, the end of the stream) — every
+  `WsWriter` call fails with `WsError::Closed`, a call parked on the socket
+  included, and `WsReader::next` reports `None`. The session stays on the
+  tracked lane: the handler still owns it, and has to stop the task it gave
+  the write half to. The halves do not implement `Sink`.
+
+- `WsStream::set_too_big_reason` words the `1009` Message Too Big close
+  frame (#1529). The reason was the fixed `"message too big"`; a session can
+  now give a closure called, when an oversized message arrives, with the size
+  that broke the bound and the bound (`web::ws::MessageTooBig { size, limit }`).
+  Its result is bounded like any close reason (123 bytes, cut on a UTF-8
+  boundary). Without the call the frame is unchanged.
+
 ### Changed
 
 - Documented on `merge_router` that merged routes are absent from the route

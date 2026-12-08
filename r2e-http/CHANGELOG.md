@@ -38,6 +38,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   document root, and for errors from the bare `json::from_slice` /
   `json::from_str`.
 
+- `ws::message_too_big(&Error) -> Option<MessageTooBig>` reads, from a
+  WebSocket receive error, the size the peer sent and the bound it broke
+  (#1529). `r2e-core` hands them to the reason hook of the `1009` close
+  frame (`WsStream::set_too_big_reason`).
+
 ### Changed
 
 - The 422 of a well-formed JSON body of the wrong type names the faulty value
