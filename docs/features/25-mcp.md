@@ -622,7 +622,7 @@ interceptors):
 | Transport | Crate feature | Opens a session by | Identity |
 |---|---|---|---|
 | Streamable HTTP (default) | `mcp` | `POST {mcp.path}` + `initialize` | `mcp.auth` bearer / Basic, struct-level `#[inject(identity)]` per request |
-| In-process loopback | `mcp-loopback` (r2e-mcp `loopback`) | `McpLoopback::connect(id, identity)` / `.session(id)…connect()` | resolved once at connect, carried by every message |
+| In-process loopback | `mcp-loopback` (r2e-mcp `loopback`) | `McpLoopback::connect(id, identity)` / `.session(id)…connect()` / `.session_auto()…connect()` | resolved once at connect, carried by every message |
 
 The loopback transport is for code running *inside* the app that needs to call
 its own tools as an MCP client — an agent loop, one session per agent thread —
@@ -708,6 +708,44 @@ carries, so they read exactly like an HTTP layer's: `ToolCall::extension::<T>()`
 first. Identity is not an extension: an `McpPrincipal` passed to
 `.extension(..)` is dropped, only `.identity(..)` authenticates the session.
 `connect(id, identity)` stays as the short form without extensions.
+
+**A session id you do not choose — `session_auto()`.** An id names exactly
+one live session: opening a held id is `SessionInUse`, including from inside
+a call that session is carrying. So an id that *means* something to the
+handlers (a chat thread, a service key) cannot be the session id as soon as
+two sessions stand for the same thing at once — a tool that calls back into
+the thread carrying it. Do not fabricate unique ids (`thread#1`, `thread#2`)
+to get around it: let the endpoint draw the id, and carry the logical id as
+an extension.
+
+```rust
+#[derive(Clone)]
+pub struct ThreadId(pub String);
+
+let session = loopback
+    .session_auto()                                   // the endpoint draws the id
+    .identity(LoopbackIdentity::Principal(principal))
+    .extension(ThreadId(thread.to_owned()))           // what the handlers read
+    .connect()
+    .await?;
+
+// In a member:
+let thread = call.extension::<ThreadId>();            // the logical id
+let session = call.session_id();                      // the drawn transport id
+```
+
+- `session_auto()` returns the same builder as `session(id)`: `.identity(..)`,
+  `.extension(..)`, `.connect()`.
+- The id is drawn at `connect()` by the generator the HTTP transport names
+  its sessions with (a random v4 UUID): as unguessable as an
+  `Mcp-Session-Id`, and indistinguishable from one. It is claimed like a
+  chosen id, so it is never shared with a live session — HTTP or loopback,
+  drawn or chosen; a drawn id that turns out to be taken is drawn again
+  rather than reported.
+- Read it from `LoopbackSession::id()`; it is what `ToolCall::session_id()`,
+  `McpView::session_id()` and `McpSessions::get(id)` use. Any number of live
+  sessions may carry the same logical id — nothing in R2E keys on an
+  extension.
 
 Custom **headers** are deliberately not settable on a loopback session: a
 header is the network's encoding of context an in-process caller already

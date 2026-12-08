@@ -57,6 +57,19 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   between two pages invalidates the cursor (`-32602`). Lookups by name are
   not concerned (`visible` only).
 
+- `McpLoopback::session_auto()` (feature `loopback`, #1483): open a loopback
+  session without imposing its id. Same builder as `session(id)`
+  (`.identity(..)`, `.extension(..)`, `.connect()`); the id is drawn at
+  connect by the generator HTTP session ids come from (a random v4 UUID),
+  claimed like a chosen id — never shared with a live session, HTTP or
+  loopback — and read back from `LoopbackSession::id()`. For in-process
+  sessions whose meaningful id (a chat thread, a service key) must be carried
+  by several live sessions at once, e.g. a tool calling back into the thread
+  that carries it: the logical id travels as a typed `.extension(..)`
+  (`ToolCall::extension::<T>()`) instead of fabricated unique ids.
+  `connect(id, ..)` and `session(id)` are unchanged, `SessionInUse` on a held
+  id included.
+
 ### Changed
 
 - The `mcp.auth.allowed-algorithms` default (RS256, ES256, PS256) now comes

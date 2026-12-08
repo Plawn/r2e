@@ -377,6 +377,126 @@ async fn the_identity_is_not_an_extension() {
     assert_eq!(call_text(&alice, "whoami").await, "alice");
 }
 
+// ── A drawn session id, the logical id as an extension (#1483) ─────────────
+
+/// The id that means something to the handlers: several live sessions may
+/// stand for the same thread.
+#[derive(Clone, Debug, PartialEq)]
+struct ThreadId(&'static str);
+
+#[controller]
+struct ThreadTools {
+    #[inject]
+    loopback: McpLoopback,
+}
+
+#[routes]
+impl ThreadTools {
+    /// `<logical id>@<transport id>` of the session serving the call.
+    #[tool]
+    async fn whereami(&self, call: ToolCall) -> String {
+        let thread = call.extension::<ThreadId>().map_or("-", |thread| thread.0);
+        let session = call.session_id().map_or("-", |id| id.as_str());
+        format!("{thread}@{session}")
+    }
+
+    /// Calls back into its own thread while this call is still in flight:
+    /// a second session carrying the same logical id.
+    #[tool]
+    async fn reenter(&self, call: ToolCall) -> Result<String, McpError> {
+        let thread = call
+            .extension::<ThreadId>()
+            .ok_or_else(|| McpError::tool("no thread"))?;
+        let inner = self
+            .loopback
+            .session_auto()
+            .extension(thread)
+            .connect()
+            .await
+            .map_err(|err| McpError::tool(err.to_string()))?;
+        let seen = call_text(&inner, "whereami").await;
+        inner.close().await;
+        Ok(seen)
+    }
+}
+
+/// A drawn id looks like the ids the HTTP transport mints: a v4 UUID.
+fn is_uuid(id: &str) -> bool {
+    id.len() == 36
+        && id.bytes().enumerate().all(|(at, byte)| match at {
+            8 | 13 | 18 | 23 => byte == b'-',
+            _ => byte.is_ascii_hexdigit(),
+        })
+}
+
+#[r2e_core::test]
+async fn two_live_sessions_carry_one_logical_id() {
+    let app = boot!(AppBuilder::new().plugin(McpServer::new()), ThreadTools);
+    let open = || {
+        app.loopback
+            .session_auto()
+            .extension(ThreadId("thread-7"))
+            .connect()
+    };
+    let first = open().await.unwrap();
+    let second = open().await.unwrap();
+
+    // The endpoint drew both ids: distinct, shaped like HTTP session ids,
+    // and each one is the id its calls report.
+    assert_ne!(first.id(), second.id());
+    assert!(is_uuid(first.id()) && is_uuid(second.id()));
+    let http = support::initialize(&app.router, "/mcp").await;
+    assert!(is_uuid(&http), "{http}");
+    assert_eq!(
+        call_text(&first, "whereami").await,
+        format!("thread-7@{}", first.id())
+    );
+    assert_eq!(
+        call_text(&second, "whereami").await,
+        format!("thread-7@{}", second.id())
+    );
+
+    // A drawn id is claimed like a chosen one: nobody else opens it.
+    let taken = app.loopback.session(first.id().as_str()).connect().await;
+    assert!(
+        matches!(&taken, Err(LoopbackError::SessionInUse(id)) if id == first.id()),
+        "{taken:?}"
+    );
+
+    // The two sessions are independent: closing one leaves the other live.
+    first.close().await;
+    assert_eq!(
+        call_text(&second, "whereami").await,
+        format!("thread-7@{}", second.id())
+    );
+}
+
+#[r2e_core::test]
+async fn a_call_reopens_its_own_logical_session_while_in_flight() {
+    let app = boot!(AppBuilder::new().plugin(McpServer::new()), ThreadTools);
+    let outer = app
+        .loopback
+        .session_auto()
+        .extension(ThreadId("thread-9"))
+        .connect()
+        .await
+        .unwrap();
+
+    // The tool opens a second session for the same thread from inside the
+    // call the first one carries — what an imposed id refuses (`SessionInUse`).
+    let seen = call_text(&outer, "reenter").await;
+    let (thread, inner) = seen.split_once('@').unwrap();
+    assert_eq!(thread, "thread-9");
+    assert!(is_uuid(inner), "{seen}");
+    assert_ne!(inner, outer.id().as_str());
+
+    // The outer session is untouched by the inner one's life.
+    assert_eq!(
+        call_text(&outer, "whereami").await,
+        format!("thread-9@{}", outer.id())
+    );
+}
+
 #[r2e_core::test]
 async fn http_requests_carry_no_loopback_extension() {
     let app = boot!(AppBuilder::new().plugin(McpServer::new()), ExtensionTools);

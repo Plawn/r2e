@@ -1,7 +1,7 @@
 ---
 topic: mcp-server
 features: mcp (`### In-process (loopback) transport`: mcp-loopback; `app.mcp()` test client: mcp-testing)
-tokens: ~15700
+tokens: ~15900
 requires: guards, security
 ---
 
@@ -577,6 +577,17 @@ async fn run_thread(
   There is no way to add **headers** to a loopback session, by decision:
   extensions are the one carrier of caller context (typed, unreachable from
   the network). `app.mcp()` has the same `.extension(value)` in tests.
+- A session id you do not choose: `loopback.session_auto().identity(..)
+  .extension(ThreadId(id)).connect().await?` — the endpoint draws the id (a
+  random v4 UUID from the generator of HTTP session ids: unguessable, never
+  shared with a live session), read back with `session.id()`. Use it whenever
+  the id that matters to handlers (a chat thread, a service key) may be
+  carried by several live sessions at once, e.g. a tool that calls back into
+  the thread carrying it: an id names ONE live session (`SessionInUse`
+  otherwise). Carry the logical id as an extension
+  (`call.extension::<ThreadId>()`); do not fabricate unique ids
+  (`"{thread}#{n}"`) and do not use `session(id)` with an id that can be
+  reopened while held.
 - The synthesized request is `POST {mcp.path}` with `Mcp-Session-Id` and,
   for `Bearer(token)`, `Authorization: Bearer {token}` (with or without
   `mcp.auth`; a token that is not a valid header value is `Unauthorized`);
