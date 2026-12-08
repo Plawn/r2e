@@ -5,7 +5,8 @@
 //! that must not drift when the codec backend is swapped (`json-sonic`):
 //! 415 without a JSON content type, 400 on malformed JSON, 422 on
 //! well-formed JSON of the wrong shape, `Option<Json<T>>` → `None` when the
-//! body is absent, and `application/json` on the response.
+//! `Content-Type` header is absent and 415 when it is present but not JSON,
+//! and `application/json` on the response.
 
 use r2e_core::http::extract::{FromRequest, OptionalFromRequest};
 use r2e_core::http::routing::post;
@@ -98,6 +99,22 @@ async fn optional_json_is_none_without_content_type() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body, "here");
+}
+
+/// #1509: through a router, a body announced as something else than JSON is
+/// refused like `Json<T>` refuses it, instead of being dropped.
+#[r2e_core::test]
+async fn optional_json_with_another_content_type_is_415() {
+    let (status, body) = send(
+        router(),
+        "POST",
+        "/optional",
+        &[("content-type", "text/plain")],
+        Body::from(r#"{"name":"ignored","count":2}"#),
+    )
+    .await;
+    assert_eq!(status, StatusCode::UNSUPPORTED_MEDIA_TYPE);
+    assert!(body.contains("application/json"), "body: {body}");
 }
 
 #[r2e_core::test]

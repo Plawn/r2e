@@ -5,7 +5,7 @@ use std::ops::Deref;
 
 use serde::de::DeserializeOwned;
 
-use super::de::ValueDeserializer;
+use super::de::{IgnoredLog, ValueDeserializer};
 use super::typed::ConfigProperties;
 use super::value::ConfigValue;
 use super::{ConfigError, R2eConfig};
@@ -65,6 +65,72 @@ impl<T> SerdeConfig<T> {
     }
 }
 
+impl<T: DeserializeOwned> SerdeConfig<T> {
+    /// The keys present under `prefix` that no field of `T` read: the typos
+    /// and leftovers a plain `load_config::<SerdeConfig<T>>()` silently
+    /// accepts.
+    ///
+    /// Deserializes `T` once more from the same tree, through the same
+    /// deserializer as [`from_config`](ConfigProperties::from_config) (so the
+    /// string coercions are identical), and returns every key serde skipped
+    /// as a full r2e key (`memory.retentoin`), sorted. All of them at once: a
+    /// skipped key is not an error for serde, so nothing stops at the first.
+    /// A skipped subtree is reported once, by its root. What to do with the
+    /// list — warn, or refuse to start — is the caller's decision.
+    ///
+    /// ```ignore
+    /// let config = R2eConfig::load()?;
+    /// let unread = SerdeConfig::<MemorySettings>::unread_keys(&config, Some("memory"))?;
+    /// if !unread.is_empty() {
+    ///     return Err(format!("unknown config keys: {}", unread.join(", ")).into());
+    /// }
+    /// ```
+    ///
+    /// # What is reported
+    ///
+    /// Exactly the keys serde hands to `deserialize_ignored_any`, which is
+    /// what a derived `Deserialize` does with a field name it does not know.
+    /// The list never contains a key `T` consumed, but it can miss some:
+    ///
+    /// - a struct with a `#[serde(flatten)]` field buffers every key it does
+    ///   not name itself to offer it to the flattened fields, and drops the
+    ///   leftovers silently: unknown keys **at that level, and inside the
+    ///   flattened values,** are not reported (its named fields still are
+    ///   checked);
+    /// - the content of an internally tagged (`#[serde(tag = "…")]`),
+    ///   adjacently tagged or `untagged` enum is buffered the same way:
+    ///   unknown keys inside a variant are not reported;
+    /// - a `HashMap<String, _>` or `serde_json::Value` field reads every key
+    ///   by design.
+    ///
+    /// # Reading at the root
+    ///
+    /// With `prefix = None` the tree is the whole config, so every top-level
+    /// section `T` does not declare is listed by its name — including the
+    /// ones the framework and its plugins read themselves (`server`,
+    /// `tracing`, `r2e`, `cors`, `mcp`, `datasource`, …). The list is returned
+    /// as is: r2e cannot know which sections belong to plugins installed
+    /// later, so filter out the roots your app does not own.
+    ///
+    /// # Errors
+    ///
+    /// The [`ConfigError::Deserialize`] that `from_config` would return, when
+    /// the section does not deserialize at all.
+    pub fn unread_keys(config: &R2eConfig, prefix: Option<&str>) -> Result<Vec<String>, ConfigError> {
+        let tree = section_tree(config, prefix);
+        let ignored = IgnoredLog::default();
+        deserialize_tree::<T>(ValueDeserializer::tracking(&tree, &ignored), prefix)?;
+        Ok(ignored
+            .paths(&tree)
+            .into_iter()
+            .map(|path| match prefix {
+                Some(prefix) => format!("{prefix}.{path}"),
+                None => path,
+            })
+            .collect())
+    }
+}
+
 impl<T> Deref for SerdeConfig<T> {
     type Target = T;
 
@@ -80,11 +146,8 @@ where
     type Children = TCons<T, TNil>;
 
     fn from_config(config: &R2eConfig, prefix: Option<&str>) -> Result<Self, ConfigError> {
-        let tree = match config.tree(prefix) {
-            None | Some(ConfigValue::Null) => ConfigValue::Map(Default::default()),
-            Some(tree) => tree,
-        };
-        deserialize_tree(&tree, prefix).map(SerdeConfig)
+        let tree = section_tree(config, prefix);
+        deserialize_tree(ValueDeserializer::new(&tree), prefix).map(SerdeConfig)
     }
 
     fn register_children(&self, registry: &mut crate::beans::BeanRegistry) {
@@ -92,13 +155,22 @@ where
     }
 }
 
+/// The tree a section deserializes from: an absent or `null` section reads as
+/// an empty map.
+fn section_tree(config: &R2eConfig, prefix: Option<&str>) -> ConfigValue {
+    match config.tree(prefix) {
+        None | Some(ConfigValue::Null) => ConfigValue::Map(Default::default()),
+        Some(tree) => tree,
+    }
+}
+
 /// Deserialize `T` from a tree rebuilt under `prefix`, naming the offending
 /// r2e key on error.
-fn deserialize_tree<T: DeserializeOwned>(
-    tree: &ConfigValue,
+fn deserialize_tree<'de, T: serde::Deserialize<'de>>(
+    deserializer: ValueDeserializer<'de>,
     prefix: Option<&str>,
 ) -> Result<T, ConfigError> {
-    serde_path_to_error::deserialize(ValueDeserializer(tree)).map_err(|err| {
+    serde_path_to_error::deserialize(deserializer).map_err(|err| {
         ConfigError::Deserialize {
             key: error_key(err.path(), prefix),
             message: err.into_inner().to_string(),

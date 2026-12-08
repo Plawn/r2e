@@ -229,6 +229,43 @@ Behaviour:
   reported (no aggregated report), and there is no `PropertyMeta`, so
   nothing shows up in config docs.
 
+#### Finding the keys nothing read
+
+serde accepts a key no field declares, so a typo (`memory.retentoin`) boots
+fine and the real setting silently keeps its default. Ask for the list:
+
+```rust,ignore
+let unread = SerdeConfig::<MemorySettings>::unread_keys(&config, Some("memory"))?;
+if !unread.is_empty() {
+    // every unknown key at once, as full keys, sorted:
+    // ["memory.legacy", "memory.retentoin", "memory.stores.1.readonyl"]
+    return Err(format!("unknown config keys: {}", unread.join(", ")).into());
+}
+```
+
+`unread_keys(config, prefix) -> Result<Vec<String>, ConfigError>` deserializes
+`T` once more through the same deserializer `load_config` uses (so a `${VAR}`
+string still coerces into an integer or a bool) and returns the keys serde
+skipped. A skipped subtree is listed once, by its root. Whether that is a
+warning or a refusal to start is up to you; call it wherever you hold the
+`R2eConfig` (a fallible `#[bean]` / `#[producer]` constructor that takes
+`config: R2eConfig` aborts the boot when it returns `Err`).
+
+Limits — the list never contains a key that was read, but it can miss some:
+
+| Shape | Reported? |
+|---|---|
+| unknown field of a plain struct, at any depth (`Vec<struct>`, `Option<struct>`, externally tagged enum) | yes |
+| unknown key next to a `#[serde(flatten)]` field, or inside the flattened value | **no** (serde buffers them and drops the leftovers) |
+| unknown key inside an internally tagged (`tag = "…"`), adjacently tagged or `untagged` enum variant | **no** (the variant's content is buffered) |
+| any key of a `HashMap<String, _>` / `serde_json::Value` field | never — every key is legitimate there |
+
+Reading at the root (`prefix = None`): the tree is the whole config, so every
+top-level section `T` does not declare is listed by name — including the ones
+R2E and its plugins read themselves (`server`, `tracing`, `r2e`, `cors`,
+`mcp`, `datasource`, …). The list is returned as is: filter out the roots
+your app does not own, or read your settings under a prefix.
+
 ### Reading a raw subtree: `R2eConfig::tree`
 
 `config.tree(Some("plan.models"))` returns the subtree under a prefix as a

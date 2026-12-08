@@ -468,6 +468,221 @@ mod shutdown {
     }
 }
 
+// ── `#[sse]` returning `Result<S, E>` (#1508) ────────────────────────────
+
+mod fallible {
+    use std::convert::Infallible;
+    use std::time::Duration;
+
+    use futures_core::Stream;
+    use http_body_util::BodyExt;
+    use r2e_core::error::{ErrorSchema, Rejection};
+    use r2e_core::http::extract::{Path, Query};
+    use r2e_core::http::response::{IntoHttpResponse, IntoResponse, Response};
+    use r2e_core::http::{Body, Request, Routes, SseEvent, StatusCode};
+    use r2e_core::prelude::*;
+    use r2e_core::rt::{CancelToken, ShutdownToken};
+    use r2e_core::web::sse::{SseBroadcaster, SseSubscription};
+    use tower::ServiceExt;
+
+    /// An envelope recognisable on the wire: `envelope|<status>|<message>`.
+    #[derive(Debug)]
+    struct Envelope(Rejection);
+
+    impl From<Rejection> for Envelope {
+        fn from(r: Rejection) -> Self {
+            Self(r)
+        }
+    }
+
+    impl IntoHttpResponse for Envelope {
+        fn into_http_response(self) -> Response {
+            let status = self.0.status;
+            (
+                status,
+                format!("envelope|{}|{}", status.as_u16(), self.0.message),
+            )
+                .into_response()
+        }
+    }
+
+    r2e_core::http::impl_into_response!(Envelope);
+
+    impl ErrorSchema for Envelope {
+        fn body_schema() -> Option<(String, serde_json::Value)> {
+            None
+        }
+    }
+
+    #[derive(serde::Deserialize)]
+    struct Since {
+        #[allow(dead_code)]
+        since: u32,
+    }
+
+    #[controller(path = "/runs")]
+    struct RunsController {
+        #[inject]
+        bus: SseBroadcaster,
+    }
+
+    #[routes]
+    impl RunsController {
+        /// Validates before opening the stream: 400 on an unreadable id,
+        /// 404 on an unknown one — the shape the ticket asks for.
+        #[sse("/{id}/events", keep_alive = false)]
+        async fn events(
+            &self,
+            Path(id): Path<String>,
+        ) -> Result<impl Stream<Item = Result<SseEvent, Infallible>>, HttpError> {
+            let id: u32 = id
+                .parse()
+                .map_err(|_| HttpError::bad_request("unreadable run id"))?;
+            if id != 7 {
+                return Err(HttpError::not_found("no such run"));
+            }
+            Ok(self.bus.subscribe())
+        }
+
+        /// An envelope `E`: the handler's refusal and the pipeline's own
+        /// rejections (here the query string) both render through it.
+        #[sse("/enveloped", keep_alive = false)]
+        async fn enveloped(
+            &self,
+            Query(_q): Query<Since>,
+        ) -> Result<impl Stream<Item = Result<SseEvent, Infallible>>, Envelope> {
+            Err::<SseSubscription, _>(Envelope(Rejection::not_found("gone")))
+        }
+
+        /// Not `async`, a nameable stream type, a fully qualified `Result`.
+        #[sse("/sync", keep_alive = false)]
+        fn sync(&self) -> ::core::result::Result<SseSubscription, HttpError> {
+            Ok(self.bus.subscribe())
+        }
+
+        /// A bare stream on the same controller: the application projection.
+        #[sse("/plain", keep_alive = false)]
+        async fn plain(
+            &self,
+            Query(_q): Query<Since>,
+        ) -> impl Stream<Item = Result<SseEvent, Infallible>> {
+            self.bus.subscribe()
+        }
+    }
+
+    async fn app(shutdown: &CancelToken, bus: &SseBroadcaster) -> Routes {
+        AppBuilder::new()
+            .override_bean(ShutdownToken::from_token(shutdown.clone()))
+            .provide(bus.clone())
+            .build_state()
+            .await
+            .register_controller::<RunsController>()
+            .build()
+    }
+
+    async fn get(router: &Routes, uri: &str) -> Response {
+        let req = Request::builder().uri(uri).body(Body::empty()).unwrap();
+        router.clone().oneshot(req).await.unwrap()
+    }
+
+    fn content_type(resp: &Response) -> String {
+        resp.headers()
+            .get("content-type")
+            .map(|v| v.to_str().unwrap().to_owned())
+            .unwrap_or_default()
+    }
+
+    async fn text(resp: Response) -> String {
+        let bytes = resp.into_body().collect().await.unwrap().to_bytes();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    }
+
+    async fn next_chunk(body: &mut Body) -> Option<String> {
+        loop {
+            let frame = tokio::time::timeout(Duration::from_millis(500), body.frame())
+                .await
+                .expect("body stalled")?;
+            let frame = frame.expect("body error");
+            if let Ok(data) = frame.into_data() {
+                return Some(String::from_utf8_lossy(&data).to_string());
+            }
+        }
+    }
+
+    #[r2e_core::test]
+    async fn err_is_answered_instead_of_a_stream() {
+        let (shutdown, bus) = (CancelToken::new(), SseBroadcaster::new(16));
+        let router = app(&shutdown, &bus).await;
+
+        for (uri, status, error) in [
+            (
+                "/runs/abc/events",
+                StatusCode::BAD_REQUEST,
+                "unreadable run id",
+            ),
+            ("/runs/8/events", StatusCode::NOT_FOUND, "no such run"),
+        ] {
+            let resp = get(&router, uri).await;
+            assert_eq!(resp.status(), status, "{uri}");
+            // The error's own response — a complete body, not an event stream.
+            assert_eq!(content_type(&resp), "application/json", "{uri}");
+            let body: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+            assert_eq!(body, serde_json::json!({ "error": error }), "{uri}");
+        }
+        assert_eq!(bus.subscriber_count(), 0, "a refusal opens no stream");
+    }
+
+    #[r2e_core::test]
+    async fn ok_is_a_stream_that_still_ends_at_shutdown() {
+        for uri in ["/runs/7/events", "/runs/sync"] {
+            let (shutdown, bus) = (CancelToken::new(), SseBroadcaster::new(16));
+            let router = app(&shutdown, &bus).await;
+
+            let resp = get(&router, uri).await;
+            assert_eq!(resp.status(), StatusCode::OK, "{uri}");
+            assert_eq!(content_type(&resp), "text/event-stream", "{uri}");
+            let mut body = resp.into_body();
+
+            bus.send("one").unwrap();
+            let chunk = next_chunk(&mut body).await.expect("first event");
+            assert!(chunk.contains("one"), "{uri}: {chunk:?}");
+
+            // The `Ok` stream went through `until_shutdown`: nothing else
+            // ends a broadcaster subscription.
+            shutdown.cancel();
+            assert!(
+                next_chunk(&mut body).await.is_none(),
+                "{uri}: the SSE body must end when the app shuts down"
+            );
+        }
+    }
+
+    #[r2e_core::test]
+    async fn envelope_renders_the_refusal_and_the_pipeline_rejections() {
+        let (shutdown, bus) = (CancelToken::new(), SseBroadcaster::new(16));
+        let router = app(&shutdown, &bus).await;
+
+        // The handler's `Err(Envelope)`.
+        let resp = get(&router, "/runs/enveloped?since=1").await;
+        assert_eq!(resp.status(), StatusCode::NOT_FOUND);
+        assert_eq!(text(resp).await, "envelope|404|gone");
+
+        // A rejection raised before the handler (bad query string) projects
+        // through the same `E`, exactly as on a `#[get]` returning it.
+        let resp = get(&router, "/runs/enveloped?since=soon").await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        let body = text(resp).await;
+        assert!(body.starts_with("envelope|400|"), "{body}");
+
+        // A bare stream keeps the application projection (`HttpError`).
+        let resp = get(&router, "/runs/plain?since=soon").await;
+        assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+        assert_eq!(content_type(&resp), "application/json");
+        let body: serde_json::Value = serde_json::from_str(&text(resp).await).unwrap();
+        assert!(body["error"].is_string(), "{body}");
+    }
+}
+
 #[r2e_core::test]
 async fn sse_broadcaster_len_and_is_empty_track_pending_messages() {
     let broadcaster = SseBroadcaster::new(16);

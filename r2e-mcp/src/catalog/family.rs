@@ -122,6 +122,30 @@ impl<R, W: Clone> Family<R, W> {
         );
     }
 
+    /// Append this caller's visible members to `out` as (descriptor, route)
+    /// pairs instead of cloned descriptors — the candidates a whole-list
+    /// decision ([`McpViewFilter::listed_all`](crate::McpViewFilter::listed_all))
+    /// is taken over; only the ones it keeps are cloned. Same admission and
+    /// order as [`extend_visible`](Self::extend_visible).
+    pub(crate) fn candidates<'a>(
+        &'a self,
+        caller: Option<&Caller<'_>>,
+        admit: &dyn Fn(&R) -> bool,
+        out: &mut Vec<(&'a W, &'a R)>,
+        shadowed: impl Fn(&str) -> bool,
+    ) where
+        W: ListKey,
+    {
+        out.extend(
+            (0..self.list.len())
+                .filter(|&index| {
+                    !shadowed(self.list[index].list_key())
+                        && self.listed(index, caller, Some(admit))
+                })
+                .map(|index| (&self.list[index], &*self.order[index])),
+        );
+    }
+
     pub(crate) fn len(&self) -> usize {
         self.list.len()
     }
@@ -248,6 +272,24 @@ impl TemplateFamily {
                     !shadowed(&self.list[index].uri_template) && self.listed(index, caller, admit)
                 })
                 .map(|index| self.list[index].clone()),
+        );
+    }
+
+    /// See [`Family::candidates`].
+    pub(crate) fn candidates<'a>(
+        &'a self,
+        caller: Option<&Caller<'_>>,
+        admit: &dyn Fn(&ResourceRoute) -> bool,
+        out: &mut Vec<(&'a ResourceTemplate, &'a ResourceRoute)>,
+        shadowed: impl Fn(&str) -> bool,
+    ) {
+        out.extend(
+            (0..self.list.len())
+                .filter(|&index| {
+                    !shadowed(&self.list[index].uri_template)
+                        && self.listed(index, caller, Some(admit))
+                })
+                .map(|index| (&self.list[index], &*self.routes[index].route)),
         );
     }
 

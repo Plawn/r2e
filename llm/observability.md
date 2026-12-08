@@ -1,7 +1,7 @@
 ---
 topic: observability
 features: core, observability
-tokens: ~4500
+tokens: ~4700
 requires: plugins
 ---
 
@@ -324,7 +324,24 @@ An app installing **its own** subscriber sets `tracing.enabled: false` (R2E
 then installs nothing and contributed layers are dropped) and adds the layers
 it wants to its own `Registry` — `Suppress` included. A foreign subscriber
 installed before `build_state()` without `enabled: false` wins too, and the
-contributed layers are dropped with one WARN.
+contributed layers are dropped with one WARN naming who contributed them
+(`app: 1, McpServer: 2`).
+
+R2E cannot add a layer to a subscriber that is already installed, so plugin
+layers never reach an app-owned subscriber on their own. Either let
+`build_state()` install it (call `let _boot = r2e::capture_boot_logs();` first
+in `main` if the early install was only there to see bootstrap logs), or add
+the plugin's layers yourself — each plugin exposes the ones it contributes:
+
+```rust,ignore
+use tracing_subscriber::prelude::*;
+
+tracing_subscriber::registry()
+    .with(r2e::r2e_mcp::rmcp_noise())        // McpServer's rmcp noise rules (Vec<Suppress>)
+    .with(tracing_subscriber::fmt::layer())
+    .init();
+// application.yaml: tracing: { enabled: false }
+```
 
 Boot logs: `r2e::launch` / `app_main!` / `TestApp::boot` buffer the events
 emitted before the install (`App::setup`, config loading, plugin `setup`) and

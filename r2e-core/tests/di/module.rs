@@ -1038,3 +1038,241 @@ async fn register_modules_accepts_a_tuple_of_modules() {
     assert_eq!(status, r2e_core::http::StatusCode::OK);
     assert_eq!(body, "orders for tuple-db");
 }
+
+// ── Diagnostics name the module that owns the bean (#1492) ─────────────────
+//
+// The bean graph is `TypeId`-keyed for the whole app, so a module's private
+// provider still occupies the one slot of its type. The registry records which
+// module registered each provider; a duplicate and a failing constructor both
+// name it.
+
+/// Private to both modules below: neither exports it.
+#[derive(Clone)]
+struct PrivateClock;
+
+#[bean]
+impl PrivateClock {
+    fn new() -> Self {
+        Self
+    }
+}
+
+#[module(providers(PrivateClock))]
+struct MetricsModule;
+
+#[module(providers(PrivateClock))]
+struct AuditModule;
+
+/// R3: two modules each keep a private bean of the same type. The message
+/// names both modules and proposes the remedies that apply (one provider, or
+/// newtypes) — not the override recipe, which is wrong here.
+#[r2e_core::test]
+async fn a_private_bean_duplicated_across_modules_names_both_modules() {
+    use r2e_core::beans::BeanError;
+
+    let err = AppBuilder::new()
+        .register_module::<MetricsModule>()
+        .register_module::<AuditModule>()
+        .try_build_state()
+        .await
+        .err()
+        .expect("two providers of one type must fail");
+
+    match &err {
+        BeanError::DuplicateBean { type_name, owners } => {
+            assert_eq!(type_name, std::any::type_name::<PrivateClock>());
+            assert_eq!(
+                owners,
+                &["module 'MetricsModule'", "module 'AuditModule'"]
+            );
+        }
+        other => panic!("expected DuplicateBean, got {other:?}"),
+    }
+    let rendered = err.to_string();
+    assert!(
+        rendered.starts_with(&format!(
+            "Bean of type '{}' is registered more than once: \
+             by module 'MetricsModule' and by module 'AuditModule'.",
+            std::any::type_name::<PrivateClock>()
+        )),
+        "{rendered}"
+    );
+    assert!(rendered.contains("newtype"), "{rendered}");
+    assert!(
+        !rendered.contains("override_bean") && !rendered.contains("with_default_bean"),
+        "the override remedy does not apply to a cross-module collision: {rendered}"
+    );
+}
+
+/// The app-level half of a collision is named too, in registration order.
+#[r2e_core::test]
+async fn a_module_bean_colliding_with_an_app_bean_names_the_app_and_the_module() {
+    let err = AppBuilder::new()
+        .register::<PrivateClock>()
+        .register_module::<MetricsModule>()
+        .try_build_state()
+        .await
+        .err()
+        .expect("two providers of one type must fail");
+
+    match &err {
+        r2e_core::beans::BeanError::DuplicateBean { owners, .. } => {
+            assert_eq!(owners, &["app", "module 'MetricsModule'"]);
+        }
+        other => panic!("expected DuplicateBean, got {other:?}"),
+    }
+    let rendered = err.to_string();
+    assert!(
+        rendered.contains("registered more than once: by app and by module 'MetricsModule'."),
+        "{rendered}"
+    );
+}
+
+/// No module involved: every owner is `app` and the message keeps the
+/// override recipe.
+#[r2e_core::test]
+async fn an_app_level_duplicate_keeps_the_bare_type_name() {
+    use r2e_core::beans::BeanError;
+
+    let mut registry = BeanRegistry::new();
+    registry.register::<PrivateClock>();
+    registry.register::<PrivateClock>();
+    let err = registry.resolve().await.err().expect("duplicate");
+
+    match &err {
+        BeanError::DuplicateBean { type_name, owners } => {
+            assert_eq!(type_name, std::any::type_name::<PrivateClock>());
+            assert_eq!(owners, &["app", "app"]);
+        }
+        other => panic!("expected DuplicateBean, got {other:?}"),
+    }
+    assert!(err.to_string().contains(".override_bean()"), "{err}");
+}
+
+// ── The private-bean pattern: `pub struct` in a private `mod` (#1492 R7) ───
+//
+// `#[bean]` / `#[module]` name their dependencies and providers in associated
+// types (`Bean::Deps`, `FeatureModule::Providers`), and rustc refuses a type
+// that is less visible than the item whose interface names it (E0446). A bean
+// that must stay private to its module is therefore declared `pub` inside a
+// module that is not itself reachable.
+
+mod hidden {
+    use r2e_core::prelude::*;
+
+    /// `pub`, but unnameable outside this file: the parent `mod` is private.
+    #[derive(Clone)]
+    pub struct SealedRepo;
+
+    #[bean]
+    impl SealedRepo {
+        fn new() -> Self {
+            Self
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct SealedService {
+    _repo: hidden::SealedRepo,
+}
+
+#[bean]
+impl SealedService {
+    fn new(repo: hidden::SealedRepo) -> Self {
+        Self { _repo: repo }
+    }
+}
+
+#[module(providers(hidden::SealedRepo, SealedService), exports(SealedService))]
+pub struct SealedModule;
+
+/// A `pub` module and a `pub` exported bean over a bean that is `pub` only
+/// inside a private `mod`: compiles (that is the point) and the private bean
+/// stays out of the application state.
+#[r2e_core::test]
+async fn a_pub_module_keeps_a_bean_private_through_a_private_mod() {
+    use r2e_core::type_list::BeanAccess;
+
+    let app = AppBuilder::new()
+        .register_module::<SealedModule>()
+        .build_state()
+        .await;
+    let _exported: SealedService = app.state().get::<SealedService>();
+}
+
+#[derive(Debug)]
+struct LedgerUnavailable;
+
+impl std::fmt::Display for LedgerUnavailable {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ledger file is locked")
+    }
+}
+
+impl std::error::Error for LedgerUnavailable {}
+
+#[derive(Clone)]
+struct Ledger;
+
+#[producer]
+async fn open_ledger() -> Result<Ledger, LedgerUnavailable> {
+    Err(LedgerUnavailable)
+}
+
+#[module(providers(OpenLedger))]
+struct LedgerModule;
+
+/// R4: a failing producer registered by a module carries the module in its
+/// own field (`bean` stays the bare type name), and the original error stays
+/// the direct `source()`.
+#[r2e_core::test]
+async fn a_failing_module_producer_names_the_module() {
+    let err = AppBuilder::new()
+        .register_module::<LedgerModule>()
+        .try_build_state()
+        .await
+        .err()
+        .expect("the ledger refuses to open");
+
+    match &err {
+        r2e_core::beans::BeanError::BeanBuild { bean, module, .. } => {
+            assert_eq!(*bean, std::any::type_name::<Ledger>());
+            assert_eq!(*module, Some("LedgerModule"));
+        }
+        other => panic!("expected BeanBuild, got {other:?}"),
+    }
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "Bean '{}' (provided by module 'LedgerModule') failed to build: \
+             ledger file is locked",
+            std::any::type_name::<Ledger>()
+        )
+    );
+    let source = std::error::Error::source(&err).expect("source preserved");
+    assert!(source.downcast_ref::<LedgerUnavailable>().is_some());
+}
+
+/// The same producer registered by the app keeps the message it always had.
+#[r2e_core::test]
+async fn a_failing_app_producer_names_no_module() {
+    let err = AppBuilder::new()
+        .register::<OpenLedger>()
+        .try_build_state()
+        .await
+        .err()
+        .expect("the ledger refuses to open");
+
+    assert!(matches!(
+        err,
+        r2e_core::beans::BeanError::BeanBuild { module: None, .. }
+    ));
+    assert_eq!(
+        err.to_string(),
+        format!(
+            "Bean '{}' failed to build: ledger file is locked",
+            std::any::type_name::<Ledger>()
+        )
+    );
+}

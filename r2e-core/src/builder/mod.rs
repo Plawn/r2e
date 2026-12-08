@@ -853,6 +853,10 @@ struct BuilderConfig {
     /// [`PluginSetupContext::tracing_layer`](crate::plugin::PluginSetupContext::tracing_layer);
     /// handed to the subscriber `build_state()` installs.
     tracing_layers: Vec<r2e_tracing::BoxedLayer>,
+    /// Who contributed each entry of `tracing_layers`, index for index: a
+    /// plugin's short name, or `app` for [`AppBuilder::tracing_layer`]. Only
+    /// read to name the contributors when the layers have to be dropped.
+    tracing_layer_sources: Vec<&'static str>,
     /// The per-type endpoint core store: one runtime core per endpoint type
     /// per builder, shared by every transport registration of that type.
     endpoint_cores: EndpointCores,

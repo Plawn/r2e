@@ -88,11 +88,11 @@ On validation failure, R2E returns a 400 response with structured errors:
 
 ## JSON deserialization errors
 
-If the body can't be deserialized (e.g., wrong types, missing required fields), R2E returns a 400 before validation runs:
+If the body can't be deserialized, R2E refuses it before validation runs: 400 for malformed JSON, 422 for well-formed JSON of the wrong shape (wrong types, missing required fields). The 422 names the faulty value by its path:
 
 ```json
 {
-    "error": "Failed to deserialize the JSON body ..."
+    "error": "Failed to deserialize the JSON body into the target type: items[1].qty: invalid type: string \"two\", expected u64 at line 1 column 58"
 }
 ```
 

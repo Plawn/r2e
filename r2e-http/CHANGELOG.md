@@ -15,12 +15,48 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Breaking
+
+- `Option<Json<T>>` rejects a `Content-Type` that is present and not JSON with
+  `415 Unsupported Media Type` (#1509), the rejection `Json<T>` answers
+  (`JsonRejection::MissingContentType`) and what axum's own `Option<Json<T>>`
+  does. It used to yield `None` for any request without a JSON content type,
+  so a `POST` with `Content-Type: text/plain` succeeded with its body silently
+  ignored. Unchanged: no `Content-Type` header at all is still `None` (bytes
+  sent without the header are not read), and a JSON content type with an empty
+  or malformed body is still a `400`. No signature changes — this is a
+  client-visible behaviour change. A route that relied on the old behaviour
+  (accept any content type, read JSON only when announced) takes
+  `headers: HeaderMap, body: Bytes` and calls `Json::<T>::from_bytes(&body)`
+  itself when the header says JSON.
+
 ### Added
+
+- `JsonError::path()`: the path to the value a `Data` error is about
+  (`items[1].qty`, `owner.email`), set by `Json::from_bytes` and therefore by
+  the `Json<T>` extractor (#1507). `None` for other kinds, for an error on the
+  document root, and for errors from the bare `json::from_slice` /
+  `json::from_str`.
 
 - `ws::message_too_big(&Error) -> Option<MessageTooBig>` reads, from a
   WebSocket receive error, the size the peer sent and the bound it broke
   (#1529). `r2e-core` hands them to the reason hook of the `1009` close
   frame (`WsStream::set_too_big_reason`).
+
+### Changed
+
+- The 422 of a well-formed JSON body of the wrong type names the faulty value
+  (#1507): `JsonRejection::body_text()` — hence the `message` of the
+  `Rejection` every envelope renders — reads `Failed to deserialize the JSON
+  body into the target type: items[1].qty: invalid type: string "two",
+  expected u64 at line 1 column 58`, the wording `axum::Json` uses. Status,
+  variant and `RejectionKind` are unchanged, and nothing is added to the
+  rejection's `details`. The path is computed on the failure only, by a second
+  pass over the buffered bytes with `serde_path_to_error` (a new direct
+  dependency that axum already brings into every build); a body that
+  deserializes still costs one pass of the compiled-in codec. The second pass
+  uses `serde_json` under `json-sonic` too — the text after the path remains
+  the compiled-in codec's.
 
 ## [0.7.2] - 2026-11-29
 

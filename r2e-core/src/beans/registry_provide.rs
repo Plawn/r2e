@@ -18,6 +18,9 @@ use std::sync::Arc;
 fn build_error<T: 'static, E: Into<crate::beans::BootError>>(err: E) -> super::BeanError {
     super::BeanError::BeanBuild {
         bean: type_name::<T>(),
+        // The factory does not know who registered it: `resolve` fills the
+        // module in from the registration record.
+        module: None,
         source: err.into(),
     }
 }
@@ -62,6 +65,7 @@ impl BeanRegistry {
             ]),
             in_config_derived_scope: false,
             plugin_owner: None,
+            bean_owner: None,
             plugin_owners: HashMap::new(),
             graph_handle: crate::plugin::GraphHandle::new(),
             panic_hook_slot: Default::default(),
@@ -96,6 +100,16 @@ impl BeanRegistry {
     /// owners.
     pub(crate) fn set_plugin_owner(&mut self, owner: Option<&'static str>) {
         self.plugin_owner = owner;
+    }
+
+    /// Set the module whose providers are registered from now on, or `None`
+    /// for app-level registrations.
+    ///
+    /// `register_module` brackets its provider fold with this so a duplicate
+    /// registration or a failing constructor can name the module that owns the
+    /// bean.
+    pub(crate) fn set_bean_owner(&mut self, owner: Option<&'static str>) {
+        self.bean_owner = owner;
     }
 
     /// Run `f` with every `provide` inside it recorded as **config-derived**.
@@ -186,6 +200,7 @@ impl BeanRegistry {
             self.lazy_beans.push(LazyBeanRegistration {
                 type_id: TypeId::of::<T>(),
                 type_name: type_name::<T>(),
+                owner: self.bean_owner,
                 dependencies: T::dependencies(),
                 config_keys: T::config_keys(),
                 build_version: T::BUILD_VERSION,
@@ -200,6 +215,7 @@ impl BeanRegistry {
             self.beans.push(BeanRegistration {
                 type_id: TypeId::of::<T>(),
                 type_name: type_name::<T>(),
+                owner: self.bean_owner,
                 dependencies: T::dependencies(),
                 config_keys: T::config_keys(),
                 build_version: T::BUILD_VERSION,
@@ -240,6 +256,7 @@ impl BeanRegistry {
             self.lazy_beans.push(LazyBeanRegistration {
                 type_id: TypeId::of::<T>(),
                 type_name: type_name::<T>(),
+                owner: self.bean_owner,
                 dependencies: T::dependencies(),
                 config_keys: T::config_keys(),
                 build_version: T::BUILD_VERSION,
@@ -254,6 +271,7 @@ impl BeanRegistry {
             self.beans.push(BeanRegistration {
                 type_id: TypeId::of::<T>(),
                 type_name: type_name::<T>(),
+                owner: self.bean_owner,
                 dependencies: T::dependencies(),
                 config_keys: T::config_keys(),
                 build_version: T::BUILD_VERSION,
@@ -599,6 +617,7 @@ impl BeanRegistry {
         self.beans.push(BeanRegistration {
             type_id: TypeId::of::<T>(),
             type_name: type_name::<T>(),
+            owner: self.bean_owner,
             dependencies: vec![(TypeId::of::<crate::config::R2eConfig>(), "R2eConfig")],
             config_keys: vec![],
             build_version,
@@ -637,6 +656,7 @@ impl BeanRegistry {
         self.beans.push(BeanRegistration {
             type_id: TypeId::of::<P::Output>(),
             type_name: type_name::<P::Output>(),
+            owner: self.bean_owner,
             dependencies: P::dependencies(),
             config_keys: P::config_keys(),
             build_version: P::BUILD_VERSION,
