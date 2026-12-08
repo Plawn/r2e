@@ -423,12 +423,6 @@ impl<'a> Access<'a> {
         self.group_on(route) && self.filtered(route.member())
     }
 
-    /// The registry's request-time gate on a list without a filter: its
-    /// members' groups, when it has any.
-    fn global_gated(&self) -> bool {
-        self.registry.grouped
-    }
-
     // ── Lookups ──────────────────────────────────────────────────────────
 
     /// The tool `name` resolves to for this request.
@@ -494,6 +488,9 @@ impl<'a> Access<'a> {
     // *exists*, listed or not — a call resolves to the private one, so the
     // list must not describe the other.
     //
+    // Without a filter the registry's only request-time gate is its
+    // members' groups, asked only when it has any.
+    //
     // With a filter, the members that exist are gathered first (descriptors
     // by reference) and the filter decides over the whole list in one
     // `listed_all` call; only what it keeps is cloned.
@@ -519,7 +516,7 @@ impl<'a> Access<'a> {
             return view.visible_list(caller, None);
         }
         let global = |route: &ToolRoute| self.group_on(route);
-        let global: Admit<'_, ToolRoute> = self.global_gated().then_some(&global);
+        let global: Admit<'_, ToolRoute> = self.registry.grouped.then_some(&global);
         let mut out = Vec::with_capacity(view.len() + registry.len());
         view.extend_visible(caller, None, &mut out, |_| false);
         registry.extend_visible(caller, global, &mut out, shadowed);
@@ -547,7 +544,7 @@ impl<'a> Access<'a> {
             return view.visible_list(caller, None);
         }
         let global = |route: &ResourceRoute| self.group_on(route);
-        let global: Admit<'_, ResourceRoute> = self.global_gated().then_some(&global);
+        let global: Admit<'_, ResourceRoute> = self.registry.grouped.then_some(&global);
         let mut out = Vec::with_capacity(view.len() + registry.len());
         view.extend_visible(caller, None, &mut out, |_| false);
         registry.extend_visible(caller, global, &mut out, shadowed);
@@ -575,7 +572,7 @@ impl<'a> Access<'a> {
             return view.visible_list(caller, None);
         }
         let global = |route: &ResourceRoute| self.group_on(route);
-        let global: Admit<'_, ResourceRoute> = self.global_gated().then_some(&global);
+        let global: Admit<'_, ResourceRoute> = self.registry.grouped.then_some(&global);
         let mut out = Vec::with_capacity(view.len() + registry.len());
         view.extend_visible(caller, None, &mut out, |_| false);
         registry.extend_visible(caller, global, &mut out, shadowed);
@@ -603,7 +600,7 @@ impl<'a> Access<'a> {
             return view.visible_list(caller, None);
         }
         let global = |route: &PromptRoute| self.group_on(route);
-        let global: Admit<'_, PromptRoute> = self.global_gated().then_some(&global);
+        let global: Admit<'_, PromptRoute> = self.registry.grouped.then_some(&global);
         let mut out = Vec::with_capacity(view.len() + registry.len());
         view.extend_visible(caller, None, &mut out, |_| false);
         registry.extend_visible(caller, global, &mut out, shadowed);

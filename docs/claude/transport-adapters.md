@@ -211,7 +211,8 @@ references.
   `.identity(..)` stays the only way in. A logical session id distinct from
   the transport id (#1483) is the same carrier again:
   `McpLoopback::session_auto()` draws the transport id (rmcp's HTTP session
-  id generator — same namespace, same unguessability, claimed atomically)
+  id generator — same namespace, same unguessability, claimed atomically,
+  one draw per connect: no redraw loop, a taken id is `SessionInUse`)
   and the caller's id travels as an extension; rejected: a first-class
   `ToolCall::logical_session_id()` (a second id concept on every call type
   for one transport, when `extension::<T>()` already types it). Arbitrary headers on a loopback

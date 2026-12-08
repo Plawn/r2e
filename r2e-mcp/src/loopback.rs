@@ -66,11 +66,6 @@ use crate::handler::{Endpoint, R2eMcpHandler};
 use crate::identity::{rejected, run_scopes, IdentityState, McpCaller};
 use crate::session::{SessionBindings, SessionId, SessionState, SESSION_ID_HEADER};
 
-/// How many ids [`McpLoopback::session_auto`] draws before giving up on a
-/// free one. A drawn id is a random v4 UUID: the second draw is already
-/// unreachable in practice, the bound only keeps the loop finite.
-const DRAWN_ID_ATTEMPTS: usize = 4;
-
 /// Largest rejection body kept in [`LoopbackError::Rejected`].
 const REJECTION_BODY_LIMIT: usize = 16 * 1024;
 
@@ -294,9 +289,10 @@ impl McpLoopback {
     /// generator the HTTP transport names its own sessions with (a random
     /// v4 UUID): as unguessable as an `Mcp-Session-Id`, and it cannot be
     /// told apart from one. It is claimed like a chosen id, so it is never
-    /// shared with a live session — HTTP or loopback, drawn or chosen: the
-    /// connect draws again in the (unreachable in practice) case of a taken
-    /// id. Read it from [`LoopbackSession::id`]; it is what
+    /// shared with a live session — HTTP or loopback, drawn or chosen: one
+    /// id is drawn per connect, and a drawn id that is already taken
+    /// (unreachable in practice) is [`LoopbackError::SessionInUse`], like a
+    /// chosen one. Read it from [`LoopbackSession::id`]; it is what
     /// [`ToolCall::session_id`](crate::ToolCall::session_id) and
     /// [`McpSessions::get`](crate::McpSessions::get) report.
     pub fn session_auto(&self) -> LoopbackConnect<'_> {
@@ -491,26 +487,11 @@ impl LoopbackConnect<'_> {
 
     /// Open the session — see [`McpLoopback::connect`] for the refusals.
     pub async fn connect(self) -> Result<LoopbackSession, LoopbackError> {
-        let Some(session_id) = self.session_id else {
-            // A drawn id is claimed like a chosen one: should it be taken,
-            // draw another instead of failing the caller on an id it never
-            // chose.
-            let mut attempts = 1;
-            loop {
-                let connect = self.loopback.connect_with(
-                    http_session_id().to_string(),
-                    self.identity.clone(),
-                    self.extensions.clone(),
-                    (),
-                );
-                match connect.await {
-                    Err(LoopbackError::SessionInUse(_)) if attempts < DRAWN_ID_ATTEMPTS => {
-                        attempts += 1;
-                    }
-                    outcome => return outcome,
-                }
-            }
-        };
+        // A drawn id comes from the generator of HTTP session ids and is
+        // claimed like a chosen one.
+        let session_id = self
+            .session_id
+            .unwrap_or_else(|| http_session_id().to_string());
         self.loopback
             .connect_with(session_id, self.identity, self.extensions, ())
             .await

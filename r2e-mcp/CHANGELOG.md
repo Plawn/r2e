@@ -62,7 +62,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   (`.identity(..)`, `.extension(..)`, `.connect()`); the id is drawn at
   connect by the generator HTTP session ids come from (a random v4 UUID),
   claimed like a chosen id — never shared with a live session, HTTP or
-  loopback — and read back from `LoopbackSession::id()`. For in-process
+  loopback; one draw per connect, a taken id is `SessionInUse` — and read
+  back from `LoopbackSession::id()`. For in-process
   sessions whose meaningful id (a chat thread, a service key) must be carried
   by several live sessions at once, e.g. a tool calling back into the thread
   that carries it: the logical id travels as a typed `.extension(..)`

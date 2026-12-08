@@ -650,6 +650,101 @@ async fn the_filter_reads_loopback_extensions() {
     assert_eq!(names(inside.list_all_tools().await.unwrap()), ["ops", "ping"]);
 }
 
+/// The shadowing rule of the filtered lists, for resources and prompts: a
+/// private member takes the place of its registry namesake and of nothing
+/// else — per-member `listed` and whole-list `listed_all` alike.
+async fn private_members_shadow_only_their_namesakes(router: Routes, registry: McpRegistry, sessions: McpSessions) {
+    let named = |uri: &'static str, name: &'static str| {
+        DynamicResource::new(uri, name).handler(move |_call: ResourceCall| async move { name })
+    };
+    let described = |name: &'static str, owner: &'static str| {
+        DynamicPrompt::new(name)
+            .description(owner)
+            .handler(move |_p: EchoIn, _call: PromptCall| async move { owner })
+    };
+    registry
+        .edit(|edit| {
+            edit.add_resource(named("reg://same", "global"))?;
+            edit.add_resource(named("reg://lone", "global"))?;
+            edit.add_prompt(described("same", "global"))?;
+            edit.add_prompt(described("lone", "global"))
+        })
+        .unwrap();
+    let a = initialize(&router, "/mcp").await;
+    let b = initialize(&router, "/mcp").await;
+    let live = sessions.get(&a).unwrap();
+    live.add_resource(named("reg://same", "private")).unwrap();
+    live.add_prompt(described("same", "private")).unwrap();
+
+    for (session, owner) in [(&a, "private"), (&b, "global")] {
+        let session = Some(session.as_str());
+        // Each key once: the registry's `lone` is not shadowed by a private
+        // member of another name, the registry's `same` is by its namesake.
+        assert_eq!(
+            listed(&router, session, &[], "resources").await,
+            ["reg://lone", "reg://same"]
+        );
+        assert_eq!(listed(&router, session, &[], "prompts").await, ["lone", "same"]);
+
+        let resources = rpc(&router, session, &[], "resources/list", json!({})).await;
+        let same = resources["result"]["resources"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|resource| resource["uri"] == "reg://same")
+            .unwrap();
+        assert_eq!(same["name"], owner, "{resources}");
+        let prompts = rpc(&router, session, &[], "prompts/list", json!({})).await;
+        let same = prompts["result"]["prompts"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|prompt| prompt["name"] == "same")
+            .unwrap();
+        assert_eq!(same["description"], owner, "{prompts}");
+    }
+}
+
+#[r2e_core::test]
+async fn filtered_private_resources_and_prompts_shadow_only_their_namesakes() {
+    // Not staff: the catalog's resources and prompts are hidden, the lists
+    // hold the dynamic members only.
+    let App {
+        router,
+        registry,
+        sessions,
+    } = gated(Gate::default()).await;
+    private_members_shadow_only_their_namesakes(router, registry, sessions).await;
+}
+
+/// Hides the catalog's `staff` group, lists everything else — through the
+/// whole-list hook.
+#[derive(Clone)]
+struct ListAll;
+
+impl McpViewFilter for ListAll {
+    fn visible(&self, member: McpMember<'_>, _view: &McpView<'_>) -> bool {
+        member.group() != Some("staff")
+    }
+
+    fn listed_all(&self, members: &[McpMember<'_>], _view: &McpView<'_>) -> Vec<bool> {
+        vec![true; members.len()]
+    }
+}
+
+#[r2e_core::test]
+async fn whole_list_private_resources_and_prompts_shadow_only_their_namesakes() {
+    let App {
+        router,
+        registry,
+        sessions,
+    } = boot!(
+        AppBuilder::new().provide(ListAll),
+        McpServer::new().view_filter::<ListAll>()
+    );
+    private_members_shadow_only_their_namesakes(router, registry, sessions).await;
+}
+
 // ── Listed vs. reachable by name (#1467) ───────────────────────────────────
 
 #[r2e_core::test]

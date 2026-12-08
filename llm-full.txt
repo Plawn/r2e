@@ -7165,7 +7165,8 @@ async fn run_thread(
 - A session id you do not choose: `loopback.session_auto().identity(..)
   .extension(ThreadId(id)).connect().await?` — the endpoint draws the id (a
   random v4 UUID from the generator of HTTP session ids: unguessable, never
-  shared with a live session), read back with `session.id()`. Use it whenever
+  shared with a live session — one draw per connect, a taken id is
+  `SessionInUse` like a chosen one), read back with `session.id()`. Use it whenever
   the id that matters to handlers (a chat thread, a service key) may be
   carried by several live sessions at once, e.g. a tool that calls back into
   the thread carrying it: an id names ONE live session (`SessionInUse`

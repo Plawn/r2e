@@ -740,8 +740,9 @@ let session = call.session_id();                      // the drawn transport id
   its sessions with (a random v4 UUID): as unguessable as an
   `Mcp-Session-Id`, and indistinguishable from one. It is claimed like a
   chosen id, so it is never shared with a live session — HTTP or loopback,
-  drawn or chosen; a drawn id that turns out to be taken is drawn again
-  rather than reported.
+  drawn or chosen. One id is drawn per connect: a drawn id that is already
+  taken (unreachable in practice) is `LoopbackError::SessionInUse`, like a
+  chosen one.
 - Read it from `LoopbackSession::id()`; it is what `ToolCall::session_id()`,
   `McpView::session_id()` and `McpSessions::get(id)` use. Any number of live
   sessions may carry the same logical id — nothing in R2E keys on an
