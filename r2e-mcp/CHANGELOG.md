@@ -93,6 +93,10 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Fixed
 
+- With a session store, a request on a session id sent right after its
+  restore and `DELETE` on the same instance answers `404` like any ended
+  session, not `500` (#1656). Nothing to change.
+
 - `mcp.auth.scope-claim` accepts a dotted path (`a.b` reads
   `{"a": {"b": "…"}}`), resolved like `roles-claim` (#1647). A claim literally
   named with the dots still wins. `scope-claim: roles` now reads the `roles`

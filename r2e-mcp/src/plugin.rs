@@ -1048,6 +1048,10 @@ impl Plugin for McpServer {
             let request_log = McpRequestLog {
                 limit: transport_config.max_request_body_bytes,
             };
+            let track_session = TrackSessionId {
+                bindings: bindings.clone(),
+                persistence: persistence.clone(),
+            };
             let service = StreamableHttpService::new(
                 move || {
                     #[cfg(feature = "loopback")]
@@ -1083,9 +1087,7 @@ impl Plugin for McpServer {
                 .layer(request_log)
                 .option_layer(auth_layer)
                 .option_layer(identity_layer)
-                .layer(TrackSessionId {
-                    bindings: bindings.clone(),
-                })
+                .layer(track_session)
                 .map_response(r2e_core::http::response::IntoResponse::into_response)
                 .service(service);
             let mounted = Routes::new().route_service(&path, service);

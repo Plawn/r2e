@@ -104,7 +104,7 @@ impl SessionPersistence {
         self.ttl
     }
 
-    fn tombstoned(&self, id: &str) -> bool {
+    pub(crate) fn tombstoned(&self, id: &str) -> bool {
         let now = rt::Instant::now();
         let mut tombstones = self.tombstones.lock().expect("MCP tombstones poisoned");
         tombstones.retain(|_, since| now.duration_since(*since) < self.ttl);
