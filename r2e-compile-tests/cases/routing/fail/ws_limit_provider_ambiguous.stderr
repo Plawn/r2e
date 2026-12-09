@@ -1,0 +1,15 @@
+error: #[ws] method `room` has several parameters of type `Query<Page>`: `max_message_size = "room_limit"` cannot tell which one to borrow
+
+       Provider parameters are matched to the route's by type. Give the two parameters distinct types (a newtype, or one struct for both).
+  --> cases/routing/fail/ws_limit_provider_ambiguous.rs:14:39
+   |
+14 |     fn room_limit(&self, Query(page): &Query<Page>) -> usize {
+   |                                       ^^^^^^^^^^^^
+
+warning: unused import: `r2e::web::ws::WsStream`
+ --> cases/routing/fail/ws_limit_provider_ambiguous.rs:5:5
+  |
+5 | use r2e::web::ws::WsStream;
+  |     ^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

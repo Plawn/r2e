@@ -1,0 +1,18 @@
+error: a #[ws] size limit provider takes the route's parameters by shared reference
+
+       `max_message_size = "room_limit"` is called before the upgrade with `&self` and, for each of its parameters `&T`, a borrow of the parameter of type `T` of the #[ws] method — the route still owns them for the session.
+
+       example:
+         fn room_limit(&self, Path(room): &Path<String>) -> usize { /* ... */ }
+  --> cases/routing/fail/ws_limit_provider_not_ref.rs:12:38
+   |
+12 |     fn room_limit(&self, Path(room): Path<String>) -> usize {
+   |                                      ^^^^^^^^^^^^
+
+warning: unused import: `r2e::web::ws::WsStream`
+ --> cases/routing/fail/ws_limit_provider_not_ref.rs:5:5
+  |
+5 | use r2e::web::ws::WsStream;
+  |     ^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

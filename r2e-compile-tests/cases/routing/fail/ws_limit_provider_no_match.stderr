@@ -1,0 +1,15 @@
+error: #[ws] method `room` has no parameter of type `Path<u64>` to lend to `max_message_size = "room_limit"`
+
+       Each parameter `&T` of a size limit provider borrows the parameter of type `T` of the #[ws] method that names it, matched by type exactly as written; it offers `&Path<String>`. Add the parameter to `room`, or read the value from `&self`.
+  --> cases/routing/fail/ws_limit_provider_no_match.rs:12:38
+   |
+12 |     fn room_limit(&self, Path(room): &Path<u64>) -> usize {
+   |                                      ^^^^^^^^^^
+
+warning: unused import: `r2e::web::ws::WsStream`
+ --> cases/routing/fail/ws_limit_provider_no_match.rs:5:5
+  |
+5 | use r2e::web::ws::WsStream;
+  |     ^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
