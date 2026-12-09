@@ -26,8 +26,9 @@ futures-core = {workspace = true}
 
 [dev-dependencies]
 # `scheduler-testing` unlocks `app.scheduler().run("job")` for
-# tests/scheduling/manual_tick.rs (tests see the union of dep features).
-r2e = {workspace = true, features = ["scheduler-testing"]}
+# tests/scheduling/manual_tick.rs (tests see the union of dep features);
+# `mcp-testing` unlocks `app.mcp()` for tests/http/three_ports.rs.
+r2e = {workspace = true, features = ["scheduler-testing", "mcp-testing"]}
 r2e-test = {workspace = true, features = ["ws"]}
 garde = {workspace = true}
 http = {workspace = true}
