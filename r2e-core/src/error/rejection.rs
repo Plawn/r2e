@@ -306,6 +306,35 @@ impl Rejection {
         r
     }
 
+    /// Read a rendered HTTP error back as a typed rejection — how gRPC and MCP
+    /// project an `IntoHttpResponse` error (a `#[derive(ApiError)]` type).
+    ///
+    /// Unlike [`opaque`](Self::opaque) the kind comes from the status
+    /// ([`RejectionKind::from_status`]) and the response is not kept. The
+    /// message is the `"error"` string of a JSON body (what `HttpError` and
+    /// `ApiError` render), else the status' canonical reason; nothing else of
+    /// the body is read. Only a body complete on its first poll and at most
+    /// 64 KiB is read. Headers except `Content-Type` / `Content-Length` are
+    /// kept ([`headers`](Self::headers)).
+    #[must_use]
+    pub fn from_rendered(response: Response) -> Self {
+        let (parts, body) = response.into_parts();
+        let read = crate::http::body::to_bytes(body, 64 * 1024);
+        let message = futures_util::FutureExt::now_or_never(read)
+            .and_then(Result::ok)
+            .and_then(|bytes| crate::json::from_slice::<serde_json::Value>(&bytes).ok())
+            .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
+            .unwrap_or_else(|| parts.status.canonical_reason().unwrap_or("Error").into());
+        let mut rejection = Self::from_status(parts.status, message);
+        let mut headers = parts.headers;
+        headers.remove(crate::http::CONTENT_TYPE);
+        headers.remove(crate::http::CONTENT_LENGTH);
+        if !headers.is_empty() {
+            *rejection.headers_mut() = headers;
+        }
+        rejection
+    }
+
     /// The cold block, allocated on first use.
     #[inline]
     fn extras_mut(&mut self) -> &mut Extras {

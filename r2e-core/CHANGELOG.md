@@ -46,6 +46,10 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Added
 
+- `Rejection::from_rendered(Response)`: a rendered HTTP error read back as a
+  typed rejection (kind from the status, message from the body's `"error"`
+  string), used by the gRPC and MCP projections of `ApiError` types (#1645).
+
 - `SerdeConfig::<T>::unread_keys(config, prefix)` returns the config keys
   present in a section that no field of `T` read (#1477): a misspelt key
   comes back as its full r2e key (`memory.retentoin`), every unknown key in

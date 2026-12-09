@@ -432,6 +432,11 @@ async fn foreign_delete_leaves_the_record_intact() {
     assert!(store.contains(&session));
     let ok = tools_call_auth(&b, "/mcp", &session, &alice, "ping", json!({})).await;
     assert_eq!(ok["result"]["content"][0]["text"], "pong", "{ok}");
+    // That ping restored the session on B. Until rmcp's spawned cleanup
+    // drops the pending-restore entry, a request on the id reads its stale
+    // "restored" outcome, skips the store, and finds no live session after
+    // the DELETE below: 500 "get session" instead of 404 (seen once in CI).
+    past_rmcp_restore_window().await;
 
     // The owner's DELETE removes the record: no instance restores it any
     // more. A still serves its own live copy — a DELETE on one instance

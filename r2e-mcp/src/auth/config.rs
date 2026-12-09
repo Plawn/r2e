@@ -245,7 +245,10 @@ pub struct McpAuthConfig {
     #[config(key = "required-scopes")]
     pub required_scopes: Option<Vec<String>>,
     /// Claim carrying the token's scopes (default: `scope`, falling back to
-    /// `scp`; Auth0 RBAC uses `permissions`).
+    /// `scp`; Auth0 RBAC uses `permissions`). A claim name or a dotted path
+    /// into nested claims (`app.authz.permissions`), resolved like
+    /// `roles-claim`: a top-level claim literally named with the dots wins
+    /// when present.
     #[config(key = "scope-claim")]
     pub scope_claim: Option<String>,
     /// Custom claim carrying the caller's roles (read as a string array),

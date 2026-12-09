@@ -14,7 +14,6 @@
 
 use r2e_core::http::response::{IntoHttpResponse, Response};
 use r2e_core::http::StatusCode;
-use r2e_core::serde_json::Value;
 use r2e_core::{HttpError, Rejection, RejectionKind};
 use tonic::metadata::MetadataMap;
 use tonic::{Code, Status};
@@ -64,50 +63,15 @@ impl IntoStatus for HttpError {
     }
 }
 
-/// The largest rendered error body [`response_to_status`] reads.
-const ERROR_BODY_LIMIT: usize = 64 * 1024;
-
 /// Project a **rendered** HTTP error response onto a [`Status`] — the path a
-/// `#[derive(ApiError)]` type (or any `IntoHttpResponse` error) takes.
-///
-/// The response is read back as `Rejection::from_status(status, message)` and
-/// projected by [`rejection_to_status`], so the code follows the same table
-/// as every other projection (409 → `Aborted`, 413 → `ResourceExhausted`,
-/// 422 → `InvalidArgument`, …). The message is the `"error"` string of a
-/// JSON body (the shape `ApiError` and `HttpError` render), else the status'
-/// canonical reason; nothing else in the body is disclosed. The response
-/// headers except `content-type` / `content-length` travel as trailing
-/// metadata (a `Retry-After`, a `WWW-Authenticate`). Only a body that is
-/// already complete and at most 64 KiB is read; any other keeps the
-/// canonical reason.
+/// `#[derive(ApiError)]` type (or any `IntoHttpResponse` error) takes:
+/// [`Rejection::from_rendered`] (code by the same kind table as every other
+/// projection, message = the body's `"error"` string), then
+/// [`rejection_to_status`] (headers such as `Retry-After` travel as trailing
+/// metadata).
 #[must_use]
 pub fn response_to_status(response: Response) -> Status {
-    let (parts, body) = response.into_parts();
-    let message = futures_util::FutureExt::now_or_never(r2e_core::http::body::to_bytes(
-        body,
-        ERROR_BODY_LIMIT,
-    ))
-    .and_then(Result::ok)
-    .and_then(|bytes| r2e_core::json::from_slice::<Value>(&bytes).ok())
-    .and_then(|value| match value.get("error") {
-        Some(Value::String(m)) => Some(m.clone()),
-        _ => None,
-    })
-    .unwrap_or_else(|| {
-        parts
-            .status
-            .canonical_reason()
-            .unwrap_or("Error")
-            .to_owned()
-    });
-    let mut rejection = Rejection::from_status(parts.status, message);
-    let mut headers = parts.headers;
-    headers.remove(r2e_core::http::CONTENT_TYPE);
-    headers.remove(r2e_core::http::CONTENT_LENGTH);
-    if !headers.is_empty() {
-        *rejection.headers_mut() = headers;
-    }
-    rejection_to_status(rejection)
+    rejection_to_status(Rejection::from_rendered(response))
 }
 
 /// [`response_to_status`] over any `IntoHttpResponse` error — the projection

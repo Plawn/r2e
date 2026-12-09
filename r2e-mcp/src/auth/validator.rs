@@ -212,6 +212,11 @@ impl std::fmt::Debug for McpTokenValidator {
 pub struct ScopePolicy {
     /// Claim carrying the scopes (`mcp.auth.scope-claim`). `None` = the
     /// default ladder: `scope` (string), then `scp` (string or array).
+    ///
+    /// A claim name or a dotted path into nested claims
+    /// (`app.authz.permissions`), resolved exactly like
+    /// [`roles_claim`](Self::roles_claim): a top-level claim whose name
+    /// literally contains the dots wins when the token carries one.
     pub scope_claim: Option<String>,
     /// Custom roles claim (`mcp.auth.roles-claim`), read as a string array
     /// (or a space-separated string) and REPLACING the default role sources.
@@ -230,15 +235,12 @@ pub struct ScopePolicy {
 impl ScopePolicy {
     /// Extract the caller's scopes from validated claims.
     ///
-    /// A configured `scope-claim` is authoritative; otherwise `scope`
-    /// (space-separated string, RFC 8693), then `scp` (string or array —
-    /// the Entra/Okta shape).
+    /// A configured `scope-claim` is authoritative (a claim name or a dotted
+    /// path, resolved like `roles-claim`); otherwise `scope` (space-separated
+    /// string, RFC 8693), then `scp` (string or array — the Entra/Okta shape).
     pub fn scopes(&self, claims: &StandardClaims) -> Vec<String> {
         if let Some(claim) = &self.scope_claim {
-            return match claim.as_str() {
-                "scope" => claims.scopes().map(String::from).collect(),
-                other => claims.get(other).map(scope_values).unwrap_or_default(),
-            };
+            return claim_strings(claims, claim);
         }
         let from_scope: Vec<String> = claims.scopes().map(String::from).collect();
         if !from_scope.is_empty() {
@@ -290,7 +292,9 @@ fn scope_values(value: &serde_json::Value) -> Vec<String> {
 }
 
 /// The string values of the claim named — or reached by the dotted path —
-/// `name`.
+/// `name`: the one resolution of `mcp.auth.roles-claim` and
+/// `mcp.auth.scope-claim`. A value is read as a space-separated string or a
+/// string array.
 ///
 /// Resolution order:
 /// 1. a custom claim whose name is literally `name` (dots included);

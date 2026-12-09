@@ -28,6 +28,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   such `E` and the generated tonic method projects it (needs the matching
   `r2e-macros`).
 
+### Changed
+
+- `response_to_status` reads the body with `r2e_core::Rejection::from_rendered`
+  (#1645); same result, needs the matching `r2e-core`.
+
 ## [0.13.1] - 2026-11-29
 
 ### Changed

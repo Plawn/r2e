@@ -625,8 +625,9 @@ type StatusResult  = Result<StatusCode, HttpError>;
 - Other ports reuse the HTTP projection: a `#[grpc_routes]` method may return
   `Result<Response<T>, E>` with `E` an `HttpError`, a `Rejection` or a
   `#[derive(ApiError)]` enum, projected onto `tonic::Status` by the same kind
-  table (`r2e_grpc::IntoStatus`, llm/grpc.md); a `#[tool]` takes any
-  `E: Into<McpError>` (`HttpError`, `Rejection`).
+  table (`r2e_grpc::IntoStatus`, llm/grpc.md); an MCP member declared
+  `-> Result<X, E>` takes the same `E` (llm/mcp-server.md). See "One domain
+  error, every port" below.
 - Panics are caught automatically (no plugin): JSON 500, plus one `error` event
   on target `r2e::panic` inside the request span (so `request_id` + `route`).
   Count them with `.on_panic(|report| ...)` — one hook for HTTP handlers,
@@ -672,6 +673,72 @@ pub enum MyError {
     Http(#[from] HttpError),
 }
 ```
+
+### One domain error, every port
+
+The HTTP route, the gRPC method and the MCP tool all return the service's
+`ApiError` as is. gRPC and MCP read the rendered status and `"error"` message
+back (`Rejection::from_rendered`) and map it by kind — never more than the
+HTTP body shows:
+
+```rust
+use r2e::r2e_grpc::tonic::{Request, Response};
+
+#[derive(Debug, ApiError)]
+pub enum ShopError {
+    #[error(status = NOT_FOUND, message = "item {0} not found")]   // gRPC NOT_FOUND, MCP -32002
+    NotFound(String),
+    #[error(status = CONFLICT, message = "item {0} already exists")] // gRPC ABORTED, MCP isError result
+    Duplicate(String),
+}
+
+#[derive(Clone)]
+pub struct Shop;
+impl Shop {
+    pub fn find(&self, sku: &str) -> Result<String, ShopError> {
+        Err(ShopError::NotFound(sku.to_owned()))
+    }
+}
+
+#[controller(path = "/items")]
+pub struct ShopHttp { #[inject] shop: Shop }
+
+#[routes]
+impl ShopHttp {
+    #[get("/{sku}")]
+    async fn get(&self, Path(sku): Path<String>) -> Result<Json<String>, ShopError> {
+        Ok(Json(self.shop.find(&sku)?))
+    }
+}
+
+#[controller]
+pub struct ShopGrpc { #[inject] shop: Shop }
+
+#[grpc_routes(proto::greeter::greeter_server::Greeter)]
+impl ShopGrpc {
+    async fn say_hello(&self, request: Request<HelloRequest>) -> Result<Response<HelloReply>, ShopError> {
+        let message = self.shop.find(&request.into_inner().name)?;
+        Ok(Response::new(HelloReply { message }))
+    }
+}
+
+#[derive(serde::Deserialize, JsonSchema, ObjectParams)]
+pub struct Sku { sku: String }
+
+#[controller]
+pub struct ShopMcp { #[inject] shop: Shop }
+
+#[routes]
+impl ShopMcp {
+    #[tool]
+    async fn find(&self, Params(p): Params<Sku>) -> Result<String, ShopError> {
+        self.shop.find(&p.sku)
+    }
+}
+# fn main() {}
+```
+
+By hand: `r2e_grpc::http_error_to_status`, `r2e_mcp::http_error_to_mcp`.
 
 ### `Rejection` — the typed framework failure
 
@@ -6859,6 +6926,8 @@ See llm/testing.md.
   `McpError::tool(...)` is an agent-readable `isError` result, other variants
   become JSON-RPC errors; `McpError::rpc(code, message, data)` is a JSON-RPC
   error sent as written.
+- A `#[derive(ApiError)]` error works as is: `-> Result<X, AppError>`,
+  mapped by its HTTP status (409/429 → `isError`, else JSON-RPC errors).
 - Guards, interceptors and `#[roles]` are the same HTTP machinery and work on
   all three families (see llm/guards.md); per-member scopes are
   `#[tool(scopes = "…")]` (ALL) or `any_scopes` (at least one).
@@ -6988,6 +7057,13 @@ errors (bad args → -32602, unknown tool → -32601). A guard or identity
 `InvalidParams` (-32602), `Internal`/`Unavailable`/`Timeout` → `Internal`
 (-32603), `Conflict`/`RateLimited` → `McpError::tool(..)` carrying the details.
 Beans/config go on the struct, never as parameters.
+
+**A domain error shared with HTTP** — a member declared `-> Result<X, E>`
+may use a `#[derive(ApiError)]` enum as `E`, no `From` to write (example:
+llm/error-handling.md, "One domain error, every port"). It is mapped by its
+HTTP status through the kind table above: 409/429/405 → `isError` result on a
+tool, everything else a JSON-RPC error; the message is the HTTP body's. By
+hand: `.map_err(r2e::r2e_mcp::http_error_to_mcp)?`.
 
 **A JSON-RPC error of your own** — when the named variants' fixed codes do
 not fit (an application code in your own range, a structured `data` payload,
@@ -7887,7 +7963,8 @@ just-rotated key gets 401 until it elapses — set 0 in key-rotation tests),
 `required-scopes` (server-wide floor → 403), `scopes-supported` (both: one
 RFC 6749 scope token per entry — `[openid, profile]`, never `["openid profile"]`;
 empty entries, spaces, `"`, `\` fail at boot), `scope-claim`
-(default `scope` then `scp`; Auth0 RBAC → `permissions`), `roles-claim`
+(default `scope` then `scp`; Auth0 RBAC → `permissions`; a name or a dotted
+path such as `app.authz.permissions`, resolved like `roles-claim`), `roles-claim`
 (default `roles` + Keycloak `realm_access.roles`; a name or a dotted path such
 as `realm_access.roles` — a claim literally named with the dots wins), `client-roles-for`
 (Keycloak `resource_access.<id>.roles`), `shim`, `registration-path`,

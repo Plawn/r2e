@@ -33,6 +33,10 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Added
 
+- MCP members declared `-> Result<X, E>` accept an `E` that is only
+  `IntoHttpResponse` (a `#[derive(ApiError)]` enum) (#1645). The generated
+  code needs the `r2e-mcp` release that ships with it.
+
 - A `#[ws]` size limit provider sees the upgrade request (#1505).
   `max_message_size = "method"` / `max_frame_size = "method"` named a
   `&self -> usize` method called without the request, so the bound could not

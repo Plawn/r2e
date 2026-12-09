@@ -78,7 +78,7 @@ pub use dynamic::{
     NoParams, WithParams,
 };
 pub use elicitation::{ElicitError, Elicited, McpClient};
-pub use error::McpError;
+pub use error::{http_error_to_mcp, McpError};
 pub use global::{McpRegistry, RegistryEdit};
 pub use identity::McpCaller;
 #[cfg(feature = "loopback")]
@@ -265,7 +265,7 @@ where
 pub mod __macro_support {
     pub use crate::auth::tools::{check_access, ToolRequirements};
     pub use crate::elicitation::McpClient;
-    pub use crate::error::McpError;
+    pub use crate::error::{McpError, McpErrorProbe, ViaHttpResponse, ViaIntoMcpError};
     pub use crate::guard::member_guard_context;
     pub use crate::identity::{
         deposit_request_data, request_data, CallerProbe, CallerViaIdentity, CallerViaNone,
