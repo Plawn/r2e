@@ -203,6 +203,13 @@ impl std::error::Error for WsError {}
 /// own: the [`CLOSE_GOING_AWAY`] of an app shutdown and the
 /// [`CLOSE_MESSAGE_TOO_BIG`] answering an oversized message.
 ///
+/// When the peer closes first, [`next`](Self::next) flushes the answer the
+/// socket queued before yielding the close frame, so a loop may stop on it
+/// and drop the stream, as [`on_each`](Self::on_each),
+/// [`next_text`](Self::next_text), [`next_json`](Self::next_json) and
+/// [`run_ws_handler`] do. The flush does not wait: a peer that closes while
+/// it is not reading (its receive buffer full) may still see a reset.
+///
 /// Not covered: a close frame written by hand
 /// (`send(Message::Close(..))`), the [`Sink`] implementation's `close`
 /// (`SinkExt::close`), and anything done on the socket after
@@ -251,8 +258,10 @@ pub const CLOSE_GOING_AWAY: u16 = 1001;
 /// Big`.
 pub const CLOSE_MESSAGE_TOO_BIG: u16 = 1009;
 
-/// How long [`WsStream::close`] / [`WsStream::close_with`] wait for the peer's
-/// close frame after writing theirs, discarding whatever else it sends.
+/// The closing-handshake budget of [`WsStream::close`] /
+/// [`WsStream::close_with`] (and their [`WsWriter`] counterparts), covering
+/// both the write of the close frame and the wait for the peer's own,
+/// discarding whatever else it sends.
 ///
 /// A bound, not a delay: a peer that answers ends the wait at once. A peer
 /// that never reads — and so never answers — costs the full second.
@@ -462,16 +471,29 @@ impl WsStream {
     /// run the closing handshake.
     ///
     /// Further `send*`/`feed*` calls fail and every later receive reports
-    /// end-of-stream. Resolves once the peer's close frame has arrived or
-    /// [`CLOSE_HANDSHAKE_TIMEOUT`] has elapsed — see the
-    /// [type docs](Self#closing). Use [`close_with`](Self::close_with) to tell
-    /// the peer why.
+    /// end-of-stream. Resolves once the peer's close frame has arrived or the
+    /// budget has run out — see the [type docs](Self#closing). Use
+    /// [`close_with`](Self::close_with) to tell the peer why.
+    ///
+    /// One budget covers writing the close frame and waiting for the answer:
+    /// [`CLOSE_HANDSHAKE_TIMEOUT`], cut down to
+    /// [`SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT`] from the moment the app starts
+    /// shutting down. `Ok(())` means the frame was written, answered or not.
+    /// Fails with [`WsError::Closed`] when the frame could not be written
+    /// within the budget (a peer that stopped reading), and with
+    /// [`WsError::Send`] when the write itself failed; the session counts as
+    /// closed either way.
     pub async fn close(&mut self) -> Result<(), WsError> {
-        let written = SinkExt::close(&mut self.inner).await.map_err(WsError::Send);
         self.closed = true;
-        written?;
-        self.await_peer_close(CLOSE_HANDSHAKE_TIMEOUT).await;
-        Ok(())
+        let inner = &mut self.inner;
+        let written = AtomicBool::new(false);
+        bounded_close_handshake(&self.shutdown, &written, async {
+            SinkExt::close(&mut *inner).await.map_err(WsError::Send)?;
+            written.store(true, Ordering::Release);
+            drain(inner).await;
+            Ok(())
+        })
+        .await
     }
 
     /// Flush queued frames, send a close frame with `code` and `reason`, and
@@ -496,33 +518,18 @@ impl WsStream {
             code,
             reason: bound_close_reason(reason.into()).into(),
         };
-        let written = self.send(Message::Close(Some(frame))).await;
         self.closed = true;
-        written?;
-        self.await_peer_close(CLOSE_HANDSHAKE_TIMEOUT).await;
-        Ok(())
-    }
-
-    /// The second half of the closing handshake: read and discard what the
-    /// peer sends until its close frame, the end of the stream or an error,
-    /// for at most `budget`.
-    ///
-    /// Called only after a close frame of ours is on the wire. Skipping it
-    /// would drop the socket with the peer's in-flight frames unread, which
-    /// the kernel answers with a reset — see the [type docs](Self#closing).
-    /// The receive side stops yielding after its first error, so the loop
-    /// cannot spin.
-    async fn await_peer_close(&mut self, budget: Duration) {
-        use crate::rt::stream::StreamExt;
         let inner = &mut self.inner;
-        let _ = crate::rt::timeout(budget, async {
-            while let Some(Ok(message)) = inner.next().await {
-                if matches!(message, Message::Close(_)) {
-                    break;
-                }
-            }
+        let written = AtomicBool::new(false);
+        bounded_close_handshake(&self.shutdown, &written, async {
+            SinkExt::send(&mut *inner, Message::Close(Some(frame)))
+                .await
+                .map_err(WsError::Send)?;
+            written.store(true, Ordering::Release);
+            drain(inner).await;
+            Ok(())
         })
-        .await;
+        .await
     }
 
     // ── Receive ──
@@ -541,8 +548,19 @@ impl WsStream {
     /// [`CLOSE_MESSAGE_TOO_BIG`] close frame has been sent to the peer; the
     /// stream is over from then on. The frame's reason is `"message too big"`
     /// unless [`set_too_big_reason`](Self::set_too_big_reason) chose another.
+    ///
+    /// On a close frame from the peer, the answer the socket queued is
+    /// flushed — as far as the socket takes it at once — before the frame is
+    /// yielded, and the next call reports `None`. See the
+    /// [type docs](Self#closing).
     pub async fn next(&mut self) -> Option<Result<Message, WsError>> {
         let received = self.receive().await;
+        if matches!(received, Some(Ok(Message::Close(_)))) {
+            // The socket only queues its answer; a read writes it. Poll one,
+            // without waiting: the caller may never read again.
+            self.closed = true;
+            let _ = futures_util::FutureExt::now_or_never(drain(&mut self.inner));
+        }
         if let Some(Err(WsError::Recv(error))) = &received
             && crate::http::ws::is_message_too_big(error)
         {
@@ -595,8 +613,7 @@ impl WsStream {
         };
         let _ = crate::rt::timeout(SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT, async {
             if self.send(Message::Close(Some(frame))).await.is_ok() {
-                self.await_peer_close(SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT)
-                    .await;
+                drain(&mut self.inner).await;
             }
         })
         .await;
@@ -618,7 +635,7 @@ impl WsStream {
         };
         let _ = crate::rt::timeout(CLOSE_HANDSHAKE_TIMEOUT, async {
             if self.send(Message::Close(Some(frame))).await.is_ok() {
-                self.await_peer_close(CLOSE_HANDSHAKE_TIMEOUT).await;
+                drain(&mut self.inner).await;
             }
         })
         .await;
@@ -777,6 +794,65 @@ async fn fired(token: &Option<CancelToken>) {
     match token {
         Some(token) => token.cancelled().await,
         None => std::future::pending::<()>().await,
+    }
+}
+
+/// The second half of a closing handshake on an unsplit socket: read and
+/// discard what the peer sends until its close frame, the end of the stream
+/// or an error. The caller bounds it.
+///
+/// Run once a close frame of ours is on the wire. Skipping it would drop the
+/// socket with the peer's in-flight frames unread, which the kernel answers
+/// with a reset — see the [type docs](WsStream#closing). The receive side
+/// stops yielding after its first error, so the loop cannot spin.
+async fn drain(socket: &mut WebSocket) {
+    use crate::rt::stream::StreamExt;
+    while let Some(Ok(message)) = socket.next().await {
+        if matches!(message, Message::Close(_)) {
+            break;
+        }
+    }
+}
+
+/// Run a closing handshake the application started — the write of its close
+/// frame, then the wait for the peer's answer — within one budget:
+/// [`CLOSE_HANDSHAKE_TIMEOUT`], cut down to
+/// [`SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT`] from the moment `shutdown` fires.
+/// Shared by [`WsStream::close`] / [`WsStream::close_with`] and their
+/// [`WsWriter`] counterparts.
+///
+/// `handshake` sets `written` once the frame is on the wire. When the budget
+/// runs out first: `Ok(())` if it was written (the peer just never
+/// answered), [`WsError::Closed`] if not (a peer that stopped reading kept
+/// the write parked). Such a peer must not hold the session on the write,
+/// least of all through `shutdown_grace_period`.
+async fn bounded_close_handshake(
+    shutdown: &Option<CancelToken>,
+    written: &AtomicBool,
+    handshake: impl Future<Output = Result<(), WsError>>,
+) -> Result<(), WsError> {
+    let budget = async {
+        crate::rt::select! {
+            _ = crate::rt::sleep(CLOSE_HANDSHAKE_TIMEOUT) => {}
+            _ = async {
+                fired(shutdown).await;
+                crate::rt::sleep(SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT).await;
+            } => {}
+        }
+    };
+    // `biased`, budget first: a peer flooding the socket keeps `handshake`
+    // spending the task's coop budget, after which a timer polled second
+    // never fires. A handshake that finished in an earlier poll already won.
+    crate::rt::select! {
+        biased;
+        _ = budget => {
+            if written.load(Ordering::Acquire) {
+                Ok(())
+            } else {
+                Err(WsError::Closed)
+            }
+        }
+        done = handshake => done,
     }
 }
 
@@ -1037,8 +1113,8 @@ impl WsWriter {
     /// One budget covers writing the close frame and waiting for the answer:
     /// [`CLOSE_HANDSHAKE_TIMEOUT`], cut down to
     /// [`SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT`] from the moment the app starts
-    /// shutting down — unlike [`WsStream::close`], whose write is not
-    /// bounded. `Ok(())` means the frame was written, answered or not.
+    /// shutting down, as for [`WsStream::close`].
+    /// `Ok(())` means the frame was written, answered or not.
     /// Fails with [`WsError::Closed`] when the session was already closed,
     /// or when the frame could not be written within the budget (a peer that
     /// stopped reading); the session counts as closed either way.
@@ -1075,43 +1151,21 @@ impl WsWriter {
     /// already claimed — then wait for the read side to see the peer's
     /// answer.
     ///
-    /// One budget covers the write and the wait: [`CLOSE_HANDSHAKE_TIMEOUT`],
-    /// cut down to [`SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT`] from the moment the
-    /// app starts shutting down. A peer that stopped reading can keep the
-    /// close frame from being written at all; the session must not stay
-    /// parked on it, least of all through `shutdown_grace_period`.
+    /// Within the one budget of [`bounded_close_handshake`], shared with the
+    /// unsplit [`WsStream::close`].
     async fn close_handshake(
         &mut self,
         write: impl Future<Output = Result<(), crate::http::Error>>,
     ) -> Result<(), WsError> {
         let shared = &*self.shared;
         let written = AtomicBool::new(false);
-        let handshake = async {
+        bounded_close_handshake(&shared.shutdown, &written, async {
             write.await.map_err(WsError::Send)?;
             written.store(true, Ordering::Release);
             shared.await_read_side().await;
             Ok(())
-        };
-        let budget = async {
-            crate::rt::select! {
-                _ = crate::rt::sleep(CLOSE_HANDSHAKE_TIMEOUT) => {}
-                _ = async {
-                    fired(&shared.shutdown).await;
-                    crate::rt::sleep(SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT).await;
-                } => {}
-            }
-        };
-        crate::rt::select! {
-            biased;
-            done = handshake => done,
-            _ = budget => {
-                if written.load(Ordering::Acquire) {
-                    Ok(())
-                } else {
-                    Err(WsError::Closed)
-                }
-            }
-        }
+        })
+        .await
     }
 }
 
@@ -1245,7 +1299,12 @@ impl WsReader {
                     // closed for the write half too, and a write parked on
                     // the socket is released before this touches it.
                     shared.claim_close();
-                    let _ = crate::rt::timeout(CLOSE_HANDSHAKE_TIMEOUT, shared.drain()).await;
+                    let answer = async {
+                        shared.drain().await;
+                        Ok(())
+                    };
+                    let _ = bounded_close_handshake(&shared.shutdown, &AtomicBool::new(true), answer)
+                        .await;
                     self.finish();
                 }
                 Some(Ok(message))
