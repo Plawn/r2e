@@ -14,11 +14,11 @@ help: the trait `DirectlyAssignable<(team::Ty, Member)>` is not implemented for 
 ...  |
 20 | |     define editor: [user]
 21 | | "#);
-   | |__^
+   | |___^
    = help: for that trait implementation, expected `authz::user::Ty`, found `(team::Ty, Member)`
 note: required by a bound in `assert_assignable`
   --> cases/openfga/fail/fga_wrong_subject_type.rs:23:28
    |
 23 | fn assert_assignable<S, R: DirectlyAssignable<S>>() {}
    |                            ^^^^^^^^^^^^^^^^^^^^^ required by this bound in `assert_assignable`
-   = note: this error originates in the macro `r2e_openfga::model` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the macro `$crate::__private::__r2e_openfga_model_with_crate` which comes from the expansion of the macro `r2e_openfga::model` (in Nightly builds, run with -Z macro-backtrace for more info)
