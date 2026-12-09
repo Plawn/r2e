@@ -134,6 +134,25 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   code) while `close_with` still returned `Ok(())`. The reason is now
   truncated to 123 bytes, cut back to a UTF-8 character boundary.
 
+- `WsStream::next` flushes the answer to the peer's close frame before
+  yielding it (#1651). The answer was only queued, so `on_each`,
+  `run_ws_handler`, `next_text`, `next_json` — and any loop that stopped on
+  `Message::Close` — dropped the socket with it unwritten: the client saw a
+  reset (`1006` in a browser). The flush does not wait, so a peer that closes
+  while it is not reading may still see one. After the peer's close frame,
+  `next` reports `None`, `send*` / `close_with` fail with `WsError::Send`
+  wrapping `AlreadyClosed`, `close()` returns `Ok(())`, and `into_inner()`
+  returns a terminated socket.
+
+- `WsStream::close` / `close_with` are bounded like `WsWriter::close*`
+  (#1651): one budget for writing the close frame and waiting for the answer,
+  `CLOSE_HANDSHAKE_TIMEOUT`, cut to `SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT` once the
+  app starts shutting down. The write used to be unbounded, so a peer that
+  stopped reading could park the session on it until `shutdown_grace_period`.
+  When the budget runs out before the frame is written, the call now fails
+  with `WsError::Closed`; a written frame still gives `Ok(())`, answered or
+  not.
+
 ## [0.12.1] - 2026-11-29
 
 ### Fixed

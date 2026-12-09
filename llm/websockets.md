@@ -1,7 +1,7 @@
 ---
 topic: websockets
 features: ws
-tokens: ~4400
+tokens: ~4600
 requires: core-concepts
 ---
 
@@ -48,14 +48,21 @@ impl WsEchoController {
   queue one frame **and flush** (on the wire when the future resolves).
 - `feed(msg)` / `feed_text` / `feed_binary` — queue **without** flushing (awaits
   sink readiness, honours backpressure); `flush()` writes everything queued
-  (no-op when empty); `close()` flushes, sends a close frame and waits (at most 1 s) for the
+  (no-op when empty); `close()` flushes, sends a close frame and waits for the
   peer's; `close_with(code, reason)` does the same with an application close
   code (`ws.close_with(4001, "ticket expired").await?`). Close through these,
   not by returning from the handler or `send(Message::Close(..))`: without the
   handshake a peer that is still writing gets a TCP reset and may never see
-  the close code.
+  the close code. One budget for the write and the wait: 1 s
+  (`CLOSE_HANDSHAKE_TIMEOUT`), cut to 150 ms once the app is shutting down;
+  `Ok(())` once the frame is written, answered or not; `Err(WsError::Closed)`
+  if it could not be written in time (a peer that stopped reading).
   `send(msg)` == `feed(msg)` + `flush()`. No timer, no writer task, no implicit
   flush; frame order preserved. **The caller bounds the batch** (frames/bytes).
+- When the peer closes, `next()` flushes the answer, yields the close frame,
+  then `None`: a loop may stop on `Message::Close` (or on `None` from
+  `next_text` / `next_json` / `on_each`). The flush does not wait: a peer
+  that closes while it is not reading may still see a reset.
 
 ```rust
 # async fn __doc(mut ws: WsStream, batch: Vec<Message>) -> Result<(), WsError> {

@@ -131,7 +131,11 @@ End a session with `close()` or `close_with(code, reason)` rather than by return
 ws.close_with(4001, "ticket expired").await?;
 ```
 
-Both run the **closing handshake**: after the close frame is written, the server keeps reading — and discarding — what the peer sends until the peer's own close frame arrives, for at most `CLOSE_HANDSHAKE_TIMEOUT` (1 s). This is what makes the close code reach a client that is still writing: a socket dropped with unread inbound frames is reset by the kernel, and a reset can destroy the close frame before the client reads it (it then sees an abnormal `1006` closure instead of your code). After either call, `next()` returns `None`.
+Both run the **closing handshake**: after the close frame is written, the server keeps reading — and discarding — what the peer sends until the peer's own close frame arrives. This is what makes the close code reach a client that is still writing: a socket dropped with unread inbound frames is reset by the kernel, and a reset can destroy the close frame before the client reads it (it then sees an abnormal `1006` closure instead of your code). After either call, `next()` returns `None`.
+
+One budget covers writing the close frame and waiting for the answer: `CLOSE_HANDSHAKE_TIMEOUT` (1 s), cut to `SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT` (150 ms) from the moment the app starts shutting down — the same budget as `WsWriter::close*` after a `split()`. The call returns `Ok(())` once the frame is written, answered or not; `Err(WsError::Closed)` when the frame could not be written in that time (a peer that stopped reading, whose socket is full); `Err(WsError::Send(_))` when the write failed. The session counts as closed either way.
+
+When the **peer** closes first, `next()` flushes the answer the socket queued, then yields the close frame, and returns `None` afterwards. So a loop may stop on `Message::Close` and drop the stream, as `on_each`, `next_text`, `next_json` and `run_ws_handler` do, and the client completes the closing handshake instead of seeing a reset. The flush does not wait: a peer that closes while it is not reading (its receive buffer full) may still see a reset. After the close frame, `send*` / `close_with` fail with `WsError::Send` (the socket is terminated, also for `into_inner()`) and `close()` returns `Ok(())`.
 
 The handshake is not run when a close frame is sent by hand (`send(Message::Close(..))`), through the `Sink` impl, or on the raw socket from `into_inner()` — there the frame is written and the socket dropped as soon as the handler returns.
 
