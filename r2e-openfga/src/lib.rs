@@ -196,7 +196,53 @@ pub use r2e_openfga_model as model_parser;
 
 /// Generate a typed authorization API from a checked-in `.fga` model file —
 /// see [`typed`] and [`FgaCheck::has`].
-pub use r2e_openfga_macros::model;
+///
+/// ```ignore
+/// r2e_openfga::model!(pub mod authz = "fga/model.fga");
+/// // or, through the facade:
+/// r2e::r2e_openfga::model!(pub mod authz = "fga/model.fga");
+/// ```
+///
+/// The path is relative to the crate root (`CARGO_MANIFEST_DIR`). The file is
+/// parsed and semantically validated at compile time; errors point at the
+/// macro invocation with the offending `.fga` line in the message.
+///
+/// For tests and tiny models the DSL can be given inline instead of a path:
+///
+/// ```ignore
+/// r2e_openfga::model!(pub mod authz = inline r#"
+/// model
+///   schema 1.1
+/// type user
+/// "#);
+/// ```
+///
+/// The generated module contains:
+/// - `authz::MODEL` — the schema 1.1 JSON of the model (for boot-time
+///   apply/verify);
+/// - per type: `authz::<type>::Ty` (an [`FgaType`] marker) and
+///   `authz::<type>::id("x")` → [`FgaObject<Ty>`](FgaObject) (formats
+///   `type:x`, rejects `:` in the id);
+/// - per relation: `authz::<type>::<relation>` — an [`FgaRel<Ty, Marker>`](FgaRel)
+///   const usable with [`FgaCheck::has`]; a typo is a compile error;
+/// - [`DirectlyAssignable`] impls encoding `directly_related_user_types`, so
+///   typed writes can check subject types at compile time.
+///
+/// The generated code names this crate through `$crate`, so it compiles
+/// however the caller reaches the macro — a direct `r2e-openfga` dependency
+/// or the `r2e` facade, under `[dependencies]` or `[dev-dependencies]`.
+#[macro_export]
+macro_rules! model {
+    ($($input:tt)*) => {
+        $crate::__private::__r2e_openfga_model_with_crate!(($crate) $($input)*);
+    };
+}
+
+/// Implementation details of the macros — not public API.
+#[doc(hidden)]
+pub mod __private {
+    pub use r2e_openfga_macros::__r2e_openfga_model_with_crate;
+}
 
 // Re-exports
 pub use backend::{GrpcBackend, MockBackend, OpenFgaBackend};

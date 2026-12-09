@@ -1,0 +1,15 @@
+error: a #[ws] size limit provider cannot take the socket
+
+       `max_message_size = "socket_limit"` is called before the upgrade, to bound what the socket will accept: there is no socket yet. Take the route's request parameters (`&Path<..>`, `&Query<..>`, the identity) instead.
+  --> cases/routing/fail/ws_limit_provider_socket.rs:12:33
+   |
+12 |     fn socket_limit(&self, _ws: &WsStream) -> usize {
+   |                                 ^^^^^^^^^
+
+warning: unused import: `r2e::web::ws::WsStream`
+ --> cases/routing/fail/ws_limit_provider_socket.rs:5:5
+  |
+5 | use r2e::web::ws::WsStream;
+  |     ^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default

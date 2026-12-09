@@ -5997,6 +5997,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "r2e-crate-path-openfga-tests"
+version = "0.0.0"
+dependencies = [
+ "r2e",
+ "r2e-openfga",
+]
+
+[[package]]
 name = "r2e-crate-path-tests"
 version = "0.0.0"
 dependencies = [
@@ -6163,7 +6171,6 @@ name = "r2e-grpc"
 version = "0.13.1"
 dependencies = [
  "bytes",
- "futures-util",
  "http",
  "http-body",
  "hyper",

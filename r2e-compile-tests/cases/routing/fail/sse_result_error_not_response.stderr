@@ -1,0 +1,22 @@
+error[E0277]: the trait bound `NotARun: IntoResponse` is not satisfied
+  --> cases/routing/fail/sse_result_error_not_response.rs:18:1
+   |
+18 | #[routes]
+   | ^^^^^^^^^ unsatisfied trait bound
+   |
+help: the trait `IntoResponse` is not implemented for `NotARun`
+  --> cases/routing/fail/sse_result_error_not_response.rs:10:1
+   |
+10 | pub struct NotARun;
+   | ^^^^^^^^^^^^^^^^^^
+   = help: the following other types implement trait `IntoResponse`:
+             ()
+             (R,)
+             (StatusCode, R)
+             (T1, R)
+             (r2e::http::axum_compat::http::Response<()>, R)
+             (r2e::http::axum_compat::http::response::Parts, R)
+             (StatusCode, T1, R)
+             (T1, T2, R)
+           and $N others
+   = note: this error originates in the attribute macro `routes` (in Nightly builds, run with -Z macro-backtrace for more info)

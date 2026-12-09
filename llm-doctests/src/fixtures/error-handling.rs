@@ -23,3 +23,8 @@ impl Db {
         Ok(User::default())
     }
 }
+
+/// The hand-written proto stand-in of `llm/grpc.md`, for the "one domain
+/// error, every port" snippet's `#[grpc_routes]` adapter.
+pub use super::grpc::proto;
+pub use super::grpc::{HelloReply, HelloRequest};

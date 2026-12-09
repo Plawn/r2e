@@ -1,7 +1,7 @@
 ---
 topic: mcp-server
 features: mcp (`### In-process (loopback) transport`: mcp-loopback; `app.mcp()` test client: mcp-testing)
-tokens: ~16100
+tokens: ~16200
 requires: guards, security
 ---
 
@@ -31,6 +31,8 @@ requires: guards, security
   `McpError::tool(...)` is an agent-readable `isError` result, other variants
   become JSON-RPC errors; `McpError::rpc(code, message, data)` is a JSON-RPC
   error sent as written.
+- A `#[derive(ApiError)]` error works as is: `-> Result<X, AppError>`,
+  mapped by its HTTP status (409/429 → `isError`, else JSON-RPC errors).
 - Guards, interceptors and `#[roles]` are the same HTTP machinery and work on
   all three families (see llm/guards.md); per-member scopes are
   `#[tool(scopes = "…")]` (ALL) or `any_scopes` (at least one).
@@ -160,6 +162,13 @@ errors (bad args → -32602, unknown tool → -32601). A guard or identity
 `InvalidParams` (-32602), `Internal`/`Unavailable`/`Timeout` → `Internal`
 (-32603), `Conflict`/`RateLimited` → `McpError::tool(..)` carrying the details.
 Beans/config go on the struct, never as parameters.
+
+**A domain error shared with HTTP** — a member declared `-> Result<X, E>`
+may use a `#[derive(ApiError)]` enum as `E`, no `From` to write (example:
+llm/error-handling.md, "One domain error, every port"). It is mapped by its
+HTTP status through the kind table above: 409/429/405 → `isError` result on a
+tool, everything else a JSON-RPC error; the message is the HTTP body's. By
+hand: `.map_err(r2e::r2e_mcp::http_error_to_mcp)?`.
 
 **A JSON-RPC error of your own** — when the named variants' fixed codes do
 not fit (an application code in your own range, a structured `data` payload,
@@ -1059,7 +1068,8 @@ just-rotated key gets 401 until it elapses — set 0 in key-rotation tests),
 `required-scopes` (server-wide floor → 403), `scopes-supported` (both: one
 RFC 6749 scope token per entry — `[openid, profile]`, never `["openid profile"]`;
 empty entries, spaces, `"`, `\` fail at boot), `scope-claim`
-(default `scope` then `scp`; Auth0 RBAC → `permissions`), `roles-claim`
+(default `scope` then `scp`; Auth0 RBAC → `permissions`; a name or a dotted
+path such as `app.authz.permissions`, resolved like `roles-claim`), `roles-claim`
 (default `roles` + Keycloak `realm_access.roles`; a name or a dotted path such
 as `realm_access.roles` — a claim literally named with the dots wins), `client-roles-for`
 (Keycloak `resource_access.<id>.roles`), `shim`, `registration-path`,

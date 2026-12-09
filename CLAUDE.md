@@ -118,7 +118,7 @@ r2e-static        → Embedded static files / SPA (rust_embed, plugin-based).
 r2e-tenant        → Multi-tenant bean routing: TenantResolver/TenantSource/Tenanted<T>, Tenancy + PerTenant plugins, tenancy.* config.
 r2e-cli           → r2e new/add/dev/test/generate/doctor/routes/docs.
 r2e-compile-tests → trybuild tests for macro error messages.
-r2e-edition2024-tests / r2e-featureless-tests / r2e-crate-path-tests / llm-doctests → unpublished canaries: edition-2024 `#[routes]` capture rules, featureless `r2e`, macro crate paths with `r2e-core` in deps + facade in dev-deps, `llm/` snippets compiled as doctests.
+r2e-edition2024-tests / r2e-featureless-tests / r2e-crate-path-tests / r2e-crate-path-openfga-tests / llm-doctests → unpublished canaries: edition-2024 `#[routes]` capture rules, featureless `r2e`, macro crate paths with `r2e-core` in deps + facade in dev-deps, `model!` with the facade in deps + `r2e-openfga` in dev-deps, `llm/` snippets compiled as doctests.
 example-app       → Demo app (App trait in lib.rs; main.rs + integration tests boot the same type).
 examples/example-* → One app per feature (postgres, multi-tenant[-db], websocket-chat, grpc, mcp, mcp-oauth, microservice, oidc, openfga, executor, sharded-bench, worker-udp).
 ```

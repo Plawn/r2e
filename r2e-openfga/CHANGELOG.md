@@ -15,6 +15,18 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- `model!` compiles in a crate that has the `r2e` facade (feature `openfga`)
+  under `[dependencies]` and `r2e-openfga` only under `[dev-dependencies]`
+  (#1648). The macro looked `r2e-openfga` up in the caller's manifest, found
+  the dev-dependency and wrote `::r2e_openfga::…` into the lib, which cannot
+  see it. `r2e_openfga::model!` is now a `macro_rules!` wrapper that hands
+  `$crate` to the proc macro, so the generated code names the runtime the way
+  the caller reached it, whatever the manifest says. Call syntax, the
+  `r2e_openfga::model` / `r2e_openfga::prelude::model` paths and the facade
+  re-exports are unchanged.
+
 ## [0.12.1] - 2026-11-29
 
 ### Changed

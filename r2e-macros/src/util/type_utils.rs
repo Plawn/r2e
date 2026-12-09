@@ -50,6 +50,40 @@ pub fn result_ok_type(ty: &Type) -> Option<&Type> {
     })
 }
 
+/// The `X` of a function declared `-> Result<X, E>` — last path segment
+/// `Result`, exactly two type arguments — or `None` for any other output
+/// (`Result<X>` aliases, `tonic::Result<X>`, a non-`Result` type). The
+/// error-projection codegen (`#[grpc_routes]`, MCP members) rewrites only
+/// this spelling, where the error type is named and can be probed.
+pub fn two_arg_result_ok_type(output: &syn::ReturnType) -> Option<&Type> {
+    let syn::ReturnType::Type(_, ty) = output else {
+        return None;
+    };
+    let Type::Path(tp) = &**ty else {
+        return None;
+    };
+    if tp.qself.is_some() {
+        return None;
+    }
+    let last = tp.path.segments.last()?;
+    if last.ident != "Result" {
+        return None;
+    }
+    let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
+        return None;
+    };
+    let mut types = args.args.iter().filter_map(|a| match a {
+        syn::GenericArgument::Type(t) => Some(t),
+        _ => None,
+    });
+    let ok = types.next()?;
+    types.next()?;
+    if types.next().is_some() || args.args.len() != 2 {
+        return None;
+    }
+    Some(ok)
+}
+
 /// Unwrap `Result<T, E>` / `ApiResult<T>` / `JsonResult<T>` to `T`, leaving
 /// every other type unchanged.
 pub fn unwrap_result_type(ty: &Type) -> &Type {

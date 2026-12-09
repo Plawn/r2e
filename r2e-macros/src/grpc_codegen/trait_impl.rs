@@ -61,37 +61,6 @@ pub fn generate_tonic_trait_impl(def: &GrpcRoutesImplDef, deco: &GrpcDecoSets) -
     }
 }
 
-/// The `X` of a method declared `-> Result<X, E>` (last path segment
-/// `Result`, exactly two type arguments), or `None` for any other output.
-fn result_ok_type(output: &syn::ReturnType) -> Option<&syn::Type> {
-    let syn::ReturnType::Type(_, ty) = output else {
-        return None;
-    };
-    let syn::Type::Path(tp) = &**ty else {
-        return None;
-    };
-    if tp.qself.is_some() {
-        return None;
-    }
-    let last = tp.path.segments.last()?;
-    if last.ident != "Result" {
-        return None;
-    }
-    let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
-        return None;
-    };
-    let mut types = args.args.iter().filter_map(|a| match a {
-        syn::GenericArgument::Type(t) => Some(t),
-        _ => None,
-    });
-    let ok = types.next()?;
-    types.next()?;
-    if types.next().is_some() || args.args.len() != 2 {
-        return None;
-    }
-    Some(ok)
-}
-
 /// The proto method name of a Rust trait method (`say_hello` → `SayHello`):
 /// the request-URI fallback when the call did not come through the
 /// `CaptureMethodPath` layer (a test driving the trait directly).
@@ -159,7 +128,7 @@ fn generate_method_impl(
     // `IntoStatus` first, then `IntoHttpResponse`). `E = Status` is the
     // identity. Any other spelling (`tonic::Result<X>`, an alias) is kept
     // verbatim, as before.
-    let result_ok_ty = result_ok_type(&sig.output);
+    let result_ok_ty = crate::util::type_utils::two_arg_result_ok_type(&sig.output);
     let return_type = match result_ok_ty {
         Some(ok_ty) => quote! {
             -> ::core::result::Result<#ok_ty, #grpc_krate::tonic::Status>

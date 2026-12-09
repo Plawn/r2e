@@ -14,7 +14,7 @@ note: similarly named constant `viewer` defined here
 16 | |     define viewer: [user]
 17 | | "#);
    | |___^
-   = note: this error originates in the macro `r2e_openfga::model` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the macro `$crate::__private::__r2e_openfga_model_with_crate` which comes from the expansion of the macro `r2e_openfga::model` (in Nightly builds, run with -Z macro-backtrace for more info)
 help: a constant with a similar name exists
    |
 28 |     #[guard(FgaCheck::has(authz::document::viewer).from_path(path::doc_id))]

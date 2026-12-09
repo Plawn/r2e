@@ -24,6 +24,12 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Added
 
+- An MCP member declared `-> Result<X, E>` accepts a `#[derive(ApiError)]`
+  type (any `IntoHttpResponse`) as `E`, mapped by its HTTP status (#1645;
+  table in `docs/features/25-mcp.md`). Errors that were `Into<McpError>` keep
+  their mapping. `http_error_to_mcp` does the same by hand. Needs the
+  matching `r2e-macros` and `r2e-core`.
+
 - `r2e_mcp::rmcp_noise() -> Vec<Suppress>`: the `tracing` layers `McpServer`
   contributes (one rule per known-benign rmcp ERROR event), as a public
   function (#1493). An application that installs its own subscriber —
@@ -86,6 +92,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   (#1538). Same algorithms, no behaviour change.
 
 ### Fixed
+
+- `mcp.auth.scope-claim` accepts a dotted path (`a.b` reads
+  `{"a": {"b": "…"}}`), resolved like `roles-claim` (#1647). A claim literally
+  named with the dots still wins. `scope-claim: roles` now reads the `roles`
+  claim (it read nothing).
 
 - `mcp.auth.roles-claim` (`ScopePolicy::roles_claim`) accepts a dotted path
   (#1484). `roles-claim: realm_access.roles` — the natural Keycloak spelling —

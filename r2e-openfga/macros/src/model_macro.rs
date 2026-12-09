@@ -55,7 +55,29 @@ impl Parse for ModelInput {
     }
 }
 
-/// Path to the `r2e_openfga` runtime types from the calling crate.
+/// `(<crate path>) <model! input>` — what the `r2e_openfga::model!` wrapper
+/// passes to the hidden entry point.
+struct WithCrate {
+    krate: TokenStream,
+    rest: TokenStream,
+}
+
+impl Parse for WithCrate {
+    fn parse(input: ParseStream) -> syn::Result<Self> {
+        let content;
+        syn::parenthesized!(content in input);
+        Ok(WithCrate {
+            krate: content.parse()?,
+            rest: input.parse()?,
+        })
+    }
+}
+
+/// Path to the `r2e_openfga` runtime types from the calling crate, found in
+/// its manifest. Only used when `r2e_openfga_macros::model!` is called
+/// directly; `r2e_openfga::model!` passes `$crate` instead (see
+/// [`expand_with_crate`]), which needs no lookup and cannot pick a
+/// dev-dependency the lib does not see (#1648).
 fn r2e_openfga_path() -> TokenStream {
     static CACHE: OnceLock<String> = OnceLock::new();
     let rendered = CACHE.get_or_init(|| {
@@ -77,7 +99,22 @@ fn r2e_openfga_path() -> TokenStream {
     rendered.parse().expect("crate path must be valid Rust")
 }
 
+/// Direct `r2e_openfga_macros::model!` call: the crate path comes from the
+/// caller's manifest.
 pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
+    expand_model(input, r2e_openfga_path)
+}
+
+/// `r2e_openfga::model!` call: the wrapper passed `($crate)` first.
+pub fn expand_with_crate(input: TokenStream) -> syn::Result<TokenStream> {
+    let WithCrate { krate, rest } = syn::parse2(input)?;
+    expand_model(rest, move || krate)
+}
+
+fn expand_model(
+    input: TokenStream,
+    krate: impl FnOnce() -> TokenStream,
+) -> syn::Result<TokenStream> {
     let ModelInput {
         vis,
         mod_name,
@@ -118,7 +155,7 @@ pub fn expand(input: TokenStream) -> syn::Result<TokenStream> {
         )
     })?;
 
-    let krate = r2e_openfga_path();
+    let krate = krate();
     let json = serde_json::to_string(&model.to_json()).expect("model serializes");
 
     let names = ModuleNames::build(&model, span)?;

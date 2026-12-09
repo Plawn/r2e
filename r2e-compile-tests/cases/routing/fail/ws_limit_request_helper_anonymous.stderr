@@ -1,0 +1,21 @@
+error: max_message_size = "user_limit" names a #[request_helper], which an #[anonymous] route cannot call
+
+       A #[request_helper] lives on the request façade and reads the struct-level identity; an #[anonymous] route skips identity extraction and has no façade. Make `user_limit` a plain method (drop #[request_helper]), or drop #[anonymous].
+  --> cases/routing/fail/ws_limit_request_helper_anonymous.rs:22:39
+   |
+22 |     #[ws("/lobby", max_message_size = "user_limit")]
+   |                                       ^^^^^^^^^^^^
+
+warning: unused import: `r2e::web::ws::WsStream`
+ --> cases/routing/fail/ws_limit_request_helper_anonymous.rs:6:5
+  |
+6 | use r2e::web::ws::WsStream;
+  |     ^^^^^^^^^^^^^^^^^^^^^^
+  |
+  = note: `#[warn(unused_imports)]` (part of `#[warn(unused)]`) on by default
+
+warning: unused import: `r2e::Identity`
+ --> cases/routing/fail/ws_limit_request_helper_anonymous.rs:7:5
+  |
+7 | use r2e::Identity;
+  |     ^^^^^^^^^^^^^

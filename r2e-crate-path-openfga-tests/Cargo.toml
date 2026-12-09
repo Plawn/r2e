@@ -1,0 +1,29 @@
+# Crate-path canary for `r2e_openfga::model!` (#1648).
+#
+# The facade `r2e` (feature `openfga`) under `[dependencies]`, `r2e-openfga`
+# only under `[dev-dependencies]`. The lib reaches the macro through the
+# facade and cannot see `r2e_openfga`; the tests can. `model!` used to look
+# `r2e-openfga` up in this manifest, found the dev-dependency first and wrote
+# `::r2e_openfga::…` into the lib ("cannot find `r2e_openfga`"). It now names
+# the runtime through `$crate`, which needs no lookup.
+#
+# The compile is the assertion: `src/lib.rs` (facade path, no `r2e_openfga`
+# in scope) and `tests/` (the direct path, both in scope) both expand
+# `model!`. Feature unification cannot put a dev-dependency into the lib's
+# scope, so the guarantee holds in a `--workspace` build too.
+[package]
+name = "r2e-crate-path-openfga-tests"
+version = "0.0.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+publish = false
+
+[lib]
+path = "src/lib.rs"
+
+[dependencies]
+r2e = {workspace = true, features = ["openfga"]}
+
+[dev-dependencies]
+r2e-openfga = {workspace = true}

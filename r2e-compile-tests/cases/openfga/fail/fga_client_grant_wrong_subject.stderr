@@ -16,7 +16,7 @@ help: the trait `DirectlyAssignable<(team::Ty, Member)>` is not implemented for 
 ...  |
 21 | |     define editor: [user]
 22 | | "#);
-   | |__^
+   | |___^
    = help: for that trait implementation, expected `authz::user::Ty`, found `(team::Ty, Member)`
 note: required by a bound in `FgaClient::grant`
   --> $WORKSPACE/r2e-openfga/src/client.rs
@@ -26,7 +26,7 @@ note: required by a bound in `FgaClient::grant`
 ...
    |         R: DirectlyAssignable<S::Marker>,
    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `FgaClient::grant`
-   = note: this error originates in the macro `r2e_openfga::model` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the macro `$crate::__private::__r2e_openfga_model_with_crate` which comes from the expansion of the macro `r2e_openfga::model` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0277]: the trait bound `Editor: DirectlyAssignable<(team::Ty, Member)>` is not satisfied
   --> cases/openfga/fail/fga_client_grant_wrong_subject.rs:28:5
@@ -44,7 +44,7 @@ help: the trait `DirectlyAssignable<(team::Ty, Member)>` is not implemented for 
 ...  |
 21 | |     define editor: [user]
 22 | | "#);
-   | |__^
+   | |___^
    = help: for that trait implementation, expected `authz::user::Ty`, found `(team::Ty, Member)`
 note: required by a bound in `FgaClient::grant`
   --> $WORKSPACE/r2e-openfga/src/client.rs
@@ -54,7 +54,7 @@ note: required by a bound in `FgaClient::grant`
 ...
    |         R: DirectlyAssignable<S::Marker>,
    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `FgaClient::grant`
-   = note: this error originates in the macro `r2e_openfga::model` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the macro `$crate::__private::__r2e_openfga_model_with_crate` which comes from the expansion of the macro `r2e_openfga::model` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0277]: the trait bound `Editor: DirectlyAssignable<(team::Ty, Member)>` is not satisfied
   --> cases/openfga/fail/fga_client_grant_wrong_subject.rs:28:60
@@ -72,7 +72,7 @@ help: the trait `DirectlyAssignable<(team::Ty, Member)>` is not implemented for 
 ...  |
 21 | |     define editor: [user]
 22 | | "#);
-   | |__^
+   | |___^
    = help: for that trait implementation, expected `authz::user::Ty`, found `(team::Ty, Member)`
 note: required by a bound in `FgaClient::grant`
   --> $WORKSPACE/r2e-openfga/src/client.rs
@@ -82,4 +82,4 @@ note: required by a bound in `FgaClient::grant`
 ...
    |         R: DirectlyAssignable<S::Marker>,
    |            ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ required by this bound in `FgaClient::grant`
-   = note: this error originates in the macro `r2e_openfga::model` (in Nightly builds, run with -Z macro-backtrace for more info)
+   = note: this error originates in the macro `$crate::__private::__r2e_openfga_model_with_crate` which comes from the expansion of the macro `r2e_openfga::model` (in Nightly builds, run with -Z macro-backtrace for more info)

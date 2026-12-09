@@ -1,0 +1,61 @@
+error[E0277]: the trait bound `Result<SseSubscription, r2e::HttpError>: Stream` is not satisfied
+  --> cases/routing/fail/sse_result_alias.rs:16:1
+   |
+16 | #[routes]
+   | ^^^^^^^^^ the trait `Stream` is not implemented for `Result<SseSubscription, r2e::HttpError>`
+   |
+   = help: the following other types implement trait `Stream`:
+             &mut S
+             AssertUnwindSafe<S>
+             BodyDataStream
+             Box<S>
+             BroadcastStream<T>
+             ChunksTimeout<S>
+             HandoverIncoming
+             IntervalStream
+           and $N others
+note: required by a bound in `r2e::web::sse::until_shutdown`
+  --> $WORKSPACE/r2e-core/src/web/sse.rs
+   |
+   | pub fn until_shutdown<S>(
+   |        -------------- required by a bound in this function
+...
+   |     S: futures_core::Stream,
+   |        ^^^^^^^^^^^^^^^^^^^^ required by this bound in `until_shutdown`
+   = note: this error originates in the attribute macro `routes` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0271]: type mismatch resolving `<impl Stream<Item = <Result<SseSubscription, HttpError> as Stream>::Item> as Stream>::Item == Result<_, _>`
+  --> cases/routing/fail/sse_result_alias.rs:16:1
+   |
+16 | #[routes]
+   | ^^^^^^^^^ expected `Result<_, _>`, found associated type
+   |
+  ::: $WORKSPACE/r2e-core/src/web/sse.rs
+   |
+   | ) -> impl futures_core::Stream<Item = S::Item>
+   |      ----------------------------------------- the found opaque type
+   |
+   = note:         expected enum `Result<_, _>`
+           found associated type `<impl Stream<Item = <Result<SseSubscription, r2e::HttpError> as Stream>::Item> as Stream>::Item`
+   = help: consider constraining the associated type `<impl Stream<Item = <Result<SseSubscription, r2e::HttpError> as Stream>::Item> as Stream>::Item` to `Result<_, _>`
+   = note: for more information, visit https://doc.rust-lang.org/book/ch19-03-advanced-traits.html
+   = note: required for `impl Stream<Item = <Result<SseSubscription, r2e::HttpError> as Stream>::Item>` to implement `futures_core::stream::TryStream`
+note: required by a bound in `Sse::<S>::new`
+  --> $CARGO/axum-$VERSION/src/response/sse.rs
+   |
+   |     pub fn new(stream: S) -> Self
+   |            --- required by a bound in this associated function
+   |     where
+   |         S: TryStream<Ok = Event> + Send + 'static,
+   |            ^^^^^^^^^^^^^^^^^^^^^ required by this bound in `Sse::<S>::new`
+   = note: this error originates in the attribute macro `routes` (in Nightly builds, run with -Z macro-backtrace for more info)
+
+error[E0599]: the method `keep_alive` exists for struct `Sse<impl Stream<Item = <Result<SseSubscription, r2e::HttpError> as Stream>::Item>>`, but its trait bounds were not satisfied
+  --> cases/routing/fail/sse_result_alias.rs:16:1
+   |
+16 | #[routes]
+   | ^^^^^^^^^ method cannot be called due to unsatisfied trait bounds
+   |
+   = note: the following trait bounds were not satisfied:
+           `Result<SseSubscription, r2e::HttpError>: Stream`
+   = note: this error originates in the attribute macro `routes` (in Nightly builds, run with -Z macro-backtrace for more info)
