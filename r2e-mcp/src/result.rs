@@ -18,6 +18,8 @@ use crate::error::McpError;
 /// plus a JSON text content block), `String`/`&str` (plain text), `()`
 /// (empty success), `serde_json::Value`, raw [`CallToolResult`], and
 /// `Result<T, E: Into<McpError>>`.
+/// A member declared `-> Result<T, E>` also takes an `IntoHttpResponse`
+/// `E` (see [`http_error_to_mcp`](crate::http_error_to_mcp)).
 pub trait IntoToolResult {
     fn into_tool_result(self) -> Result<CallToolResult, McpError>;
 }

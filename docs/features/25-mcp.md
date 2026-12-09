@@ -90,6 +90,7 @@ Return types (`IntoToolResult`):
 | `Json<T: Serialize + JsonSchema>` | dual-encoded: `structuredContent` + a JSON text block; the tool advertises an `outputSchema` |
 | `CallToolResult` | passed through as-is |
 | `Result<_, E: Into<McpError>>` | see error mapping below |
+| `Result<_, E>` with `E` a `#[derive(ApiError)]` type (any `IntoHttpResponse` error) | projected by its HTTP status, see [Domain errors shared with HTTP](#domain-errors-shared-with-http) |
 
 ## `#[tool]` metadata
 
@@ -127,6 +128,36 @@ retry with better arguments. Everything else maps to JSON-RPC errors:
 | guard rejection | `-32600` with the HTTP status text (`data: "forbidden"`, message carries the rejection body) |
 | `McpError::Internal` / panics | `-32603 internal_error` |
 | `McpError::Rpc(ErrorData)` / `McpError::rpc(code, message, data)` | that code, message and `data`, unchanged |
+
+### Domain errors shared with HTTP
+
+A member declared `-> Result<X, E>` (spelled `Result` with two arguments) may
+use as `E` any `IntoHttpResponse` type — typically the `#[derive(ApiError)]`
+enum the HTTP routes already return — with no `From` into `McpError`:
+
+```rust
+#[tool]
+async fn find(&self, Params(p): Params<Sku>) -> Result<String, ShopError> {
+    self.shop.find(&p.sku)
+}
+```
+
+An `E` that is `Into<McpError>` (`McpError`, `HttpError`, `Rejection`, your
+own `From`) keeps that conversion. Otherwise the error is rendered as HTTP
+renders it, read back with `Rejection::from_rendered` (message = the body's
+`"error"` string — never a `#[from]` source) and mapped by
+`From<Rejection>`:
+
+| HTTP status (kind) | `#[tool]` | `#[resource]` / `#[prompt]` / `#[method]` |
+|---|---|---|
+| 401 / 403 | `-32600`, `data: "unauthorized"` / `"forbidden"` | same |
+| 404 | `-32002` | same |
+| 409, 429, 405 | result with `isError: true` | `-32603` |
+| 400, 413, 415, 422, other 4xx | `-32602` | same |
+| 5xx | `-32603` | same |
+
+By hand (a dynamic member, a method returning `McpError`):
+`.map_err(r2e_mcp::http_error_to_mcp)?`.
 
 ### A JSON-RPC error of your own
 

@@ -6163,7 +6163,6 @@ name = "r2e-grpc"
 version = "0.13.1"
 dependencies = [
  "bytes",
- "futures-util",
  "http",
  "http-body",
  "hyper",

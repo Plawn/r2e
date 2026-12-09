@@ -408,6 +408,25 @@ fn generate_invoke_method(
     } else {
         method_call
     };
+    // `-> Result<X, E>` (two arguments): `E` is projected onto `McpError`
+    // before the family conversion (`McpErrorProbe`: `Into<McpError>` first —
+    // unchanged for every error that converted before — then
+    // `IntoHttpResponse`, a `#[derive(ApiError)]` type). Any other spelling
+    // (an alias, `anyhow::Result<X>`) keeps the conversion trait's own
+    // `E: Into<McpError>` bound.
+    let body = if crate::util::type_utils::two_arg_result_ok_type(&tool.member.fn_item.sig.output)
+        .is_some()
+    {
+        quote! {
+            ::core::result::Result::map_err({ #body }, |__e| {
+                #[allow(unused_imports)]
+                use #mcp::__macro_support::{ViaHttpResponse as _, ViaIntoMcpError as _};
+                #mcp::__macro_support::McpErrorProbe::new(__e).__r2e_into_mcp_error()
+            })
+        }
+    } else {
+        body
+    };
 
     // --- family-specific call type, return type and result conversion ------
     let call_ty = match kind {

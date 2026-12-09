@@ -18,6 +18,7 @@
 use std::borrow::Cow;
 use std::fmt;
 
+use r2e_core::http::response::IntoHttpResponse;
 use r2e_core::{HttpError, Rejection, RejectionKind};
 use rmcp::model::{CallToolResult, ContentBlock, ErrorCode, ErrorData};
 
@@ -25,7 +26,9 @@ use rmcp::model::{CallToolResult, ContentBlock, ErrorCode, ErrorData};
 ///
 /// Return `Err(McpError::tool(...))` (or any `Result<_, E: Into<McpError>>`)
 /// from a `#[tool]` method; the dispatcher maps it per the table on
-/// [the module docs](self).
+/// [the module docs](self). A member declared `-> Result<X, E>` may also use
+/// an HTTP error type — a `#[derive(ApiError)]` enum, any `IntoHttpResponse`
+/// type — as `E`: it is projected by [`http_error_to_mcp`].
 #[derive(Debug, Clone)]
 pub enum McpError {
     /// A domain-level tool failure, reported **inside** the tool result
@@ -262,5 +265,59 @@ pub(crate) fn from_status(status: u16, message: String) -> McpError {
         400 | 422 => McpError::InvalidParams(message),
         500..=599 => McpError::Internal(message),
         _ => McpError::tool(message),
+    }
+}
+
+/// An HTTP error type (a `#[derive(ApiError)]` enum, any `IntoHttpResponse`)
+/// as an [`McpError`]: rendered, read back with
+/// [`Rejection::from_rendered`] and mapped by `From<Rejection>` — the
+/// projection a member declared `-> Result<X, E>` applies when `E` has no
+/// `Into<McpError>`. For a dynamic member or a method returning `McpError`:
+/// `.map_err(http_error_to_mcp)?`.
+#[must_use]
+pub fn http_error_to_mcp<E: IntoHttpResponse>(error: E) -> McpError {
+    McpError::from(Rejection::from_rendered(error.into_http_response()))
+}
+
+/// Error probe of a member returning `Result<_, E>`: autoref picks
+/// `Into<McpError>` when `E` has it, else [`http_error_to_mcp`] (a blanket
+/// `From<E: IntoHttpResponse>` would overlap the existing impls).
+#[doc(hidden)]
+pub struct McpErrorProbe<E>(core::cell::Cell<Option<E>>);
+
+impl<E> McpErrorProbe<E> {
+    #[doc(hidden)]
+    pub fn new(error: E) -> Self {
+        Self(core::cell::Cell::new(Some(error)))
+    }
+}
+
+/// Probe step 1 — `E: Into<McpError>`.
+#[doc(hidden)]
+pub trait ViaIntoMcpError {
+    fn __r2e_into_mcp_error(self) -> McpError;
+}
+
+impl<E: Into<McpError>> ViaIntoMcpError for McpErrorProbe<E> {
+    fn __r2e_into_mcp_error(self) -> McpError {
+        match self.0.into_inner() {
+            Some(error) => error.into(),
+            None => McpError::Internal("error already projected".to_owned()),
+        }
+    }
+}
+
+/// Probe step 2 — `E: IntoHttpResponse` (a `#[derive(ApiError)]` type).
+#[doc(hidden)]
+pub trait ViaHttpResponse {
+    fn __r2e_into_mcp_error(self) -> McpError;
+}
+
+impl<E: IntoHttpResponse> ViaHttpResponse for &McpErrorProbe<E> {
+    fn __r2e_into_mcp_error(self) -> McpError {
+        match self.0.take() {
+            Some(error) => http_error_to_mcp(error),
+            None => McpError::Internal("error already projected".to_owned()),
+        }
     }
 }

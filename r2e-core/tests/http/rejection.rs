@@ -1021,3 +1021,40 @@ async fn opaque_passthrough_takes_the_hub_status() {
     let (_, body) = parts(resp).await;
     assert_eq!(body, b"<html>tea</html>");
 }
+
+// ── Rejection::from_rendered ────────────────────────────────────────────
+
+#[test]
+fn from_rendered_reads_status_error_message_and_headers() {
+    let mut response = r2e_core::error::error_response(StatusCode::TOO_MANY_REQUESTS, "wait");
+    response.headers_mut().insert(RETRY_AFTER, HeaderValue::from_static("7"));
+    let r = Rejection::from_rendered(response);
+    assert_eq!(r.kind, RejectionKind::RateLimited);
+    assert_eq!((r.status, &*r.message), (StatusCode::TOO_MANY_REQUESTS, "wait"));
+    assert_eq!(r.headers().get(RETRY_AFTER).unwrap(), "7");
+    assert!(r.headers().get("content-type").is_none());
+    assert!(r.details().is_none(), "nothing else of the body is read");
+
+    // Not an error status: the kind table still decides (`Internal`).
+    let ok = Rejection::from_rendered(StatusCode::OK.into_response());
+    assert_eq!(ok.kind, RejectionKind::Internal);
+}
+
+#[test]
+fn from_rendered_falls_back_to_the_canonical_reason() {
+    let with = |status: StatusCode, body: Body| {
+        let mut response = status.into_response();
+        *response.body_mut() = body;
+        Rejection::from_rendered(response).message.into_owned()
+    };
+    // No body, a body without an `"error"` string, a non-JSON body.
+    assert_eq!(with(StatusCode::NOT_FOUND, Body::empty()), "Not Found");
+    assert_eq!(with(StatusCode::CONFLICT, Body::from(r#"{"detail":"row 42"}"#)), "Conflict");
+    assert_eq!(with(StatusCode::CONFLICT, Body::from("plain text")), "Conflict");
+    // Over the 64 KiB cap.
+    let big = format!(r#"{{"error":"{}"}}"#, "x".repeat(64 * 1024));
+    assert_eq!(with(StatusCode::BAD_REQUEST, Body::from(big)), "Bad Request");
+    // A body not complete on its first poll.
+    let pending = futures_util::stream::pending::<Result<Vec<u8>, std::io::Error>>();
+    assert_eq!(with(StatusCode::BAD_GATEWAY, Body::from_stream(pending)), "Bad Gateway");
+}
