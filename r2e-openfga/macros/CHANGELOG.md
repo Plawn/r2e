@@ -15,6 +15,14 @@ in the root [`CHANGELOG.md`](../../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- New hidden entry point `__r2e_openfga_model_with_crate!((<path>) …)`, used
+  by `r2e_openfga::model!` to pass `$crate` instead of resolving the runtime
+  from the caller's manifest, which picked a dev-only `r2e-openfga` over the
+  facade the lib actually sees (#1648). Calling `r2e_openfga_macros::model!`
+  directly still resolves through the manifest, unchanged.
+
 ## [0.6.1] - 2026-11-29
 
 ### Changed

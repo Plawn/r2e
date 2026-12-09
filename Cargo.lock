@@ -5997,6 +5997,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "r2e-crate-path-openfga-tests"
+version = "0.0.0"
+dependencies = [
+ "r2e",
+ "r2e-openfga",
+]
+
+[[package]]
 name = "r2e-crate-path-tests"
 version = "0.0.0"
 dependencies = [
