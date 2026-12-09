@@ -135,7 +135,8 @@ async fn run_events(
 - The return type must be spelled `Result<S, E>` (or `std::result::Result` /
   `core::result::Result`) with both arguments: the macro reads the signature,
   so an alias such as `JsonResult<S>` or a crate-local `Result<S>` is taken for
-  a stream type and does not compile.
+  a stream type and does not compile (the first error says so:
+  `` `#[sse]` cannot stream `Result<..>`: it is not a `Stream` ``).
 
 Once the stream is open the status line is sent: a failure after that point is
 an event (or the end of the stream), not an HTTP error.

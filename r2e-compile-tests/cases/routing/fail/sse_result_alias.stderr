@@ -1,9 +1,11 @@
-error[E0277]: the trait bound `Result<SseSubscription, r2e::HttpError>: Stream` is not satisfied
+error[E0277]: `#[sse]` cannot stream `Result<SseSubscription, r2e::HttpError>`: it is not a `Stream`
   --> cases/routing/fail/sse_result_alias.rs:16:1
    |
 16 | #[routes]
-   | ^^^^^^^^^ the trait `Stream` is not implemented for `Result<SseSubscription, r2e::HttpError>`
+   | ^^^^^^^^^ returned by an `#[sse]` method
    |
+   = help: the trait `Stream` is not implemented for `Result<SseSubscription, r2e::HttpError>`
+   = note: `#[sse]` reads a fallible return from the signature: if `Result<SseSubscription, r2e::HttpError>` is declared through an alias of `Result`, spell it `Result<S, E>` with both arguments
    = help: the following other types implement trait `Stream`:
              &mut S
              AssertUnwindSafe<S>
@@ -14,14 +16,15 @@ error[E0277]: the trait bound `Result<SseSubscription, r2e::HttpError>: Stream` 
              HandoverIncoming
              IntervalStream
            and $N others
+   = note: required for `Result<SseSubscription, r2e::HttpError>` to implement `r2e::web::sse::SseStream`
 note: required by a bound in `r2e::web::sse::until_shutdown`
   --> $WORKSPACE/r2e-core/src/web/sse.rs
    |
    | pub fn until_shutdown<S>(
    |        -------------- required by a bound in this function
 ...
-   |     S: futures_core::Stream,
-   |        ^^^^^^^^^^^^^^^^^^^^ required by this bound in `until_shutdown`
+   |     S: SseStream,
+   |        ^^^^^^^^^ required by this bound in `until_shutdown`
    = note: this error originates in the attribute macro `routes` (in Nightly builds, run with -Z macro-backtrace for more info)
 
 error[E0271]: type mismatch resolving `<impl Stream<Item = <Result<SseSubscription, HttpError> as Stream>::Item> as Stream>::Item == Result<_, _>`
