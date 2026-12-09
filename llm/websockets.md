@@ -62,7 +62,9 @@ impl WsEchoController {
 - When the peer closes, `next()` flushes the answer, yields the close frame,
   then `None`: a loop may stop on `Message::Close` (or on `None` from
   `next_text` / `next_json` / `on_each`). The flush does not wait: a peer
-  that closes while it is not reading may still see a reset.
+  that closes while it is not reading may still see a reset. Same for the
+  `1009` answer and for `reader.next()` after a `split()`: one write attempt,
+  no wait — `next()` is cancel-safe (usable in `select!`) on every path.
 
 ```rust
 # async fn __doc(mut ws: WsStream, batch: Vec<Message>) -> Result<(), WsError> {
@@ -123,8 +125,8 @@ impl WsPumpController {
   message is answered with `1009` by the read half. `writer.close_with` bounds
   the reason (123 bytes) and runs the closing handshake; the read half reads
   the peer's answer (the write half does when the read half was dropped).
-  When the peer closes, the read half yields its close frame, gets the answer
-  written, then returns `None`.
+  When the peer closes, the read half flushes the answer, yields its close
+  frame, then returns `None`.
 - **`writer.close*()` is bounded.** One budget for writing the close frame and
   waiting for the answer: 1 s (`CLOSE_HANDSHAKE_TIMEOUT`), cut to 150 ms once
   the app is shutting down. `Ok(())` once the frame is written, answered or

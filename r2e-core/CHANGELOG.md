@@ -115,6 +115,10 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Fixed
 
+- `WsReader::next` and the `1009` answer of `WsStream::next` no longer lose the
+  peer's close frame / the receive error when the call is cancelled on a full
+  socket: the answer gets one write attempt instead of an awaited one, so a
+  peer that is not reading may miss it (#1655).
 - An `Opaque` rejection re-wrapped by a non-passthrough envelope keeps the
   carried response's headers (#1527). A refusal built as a `Response` — say an
   identity extractor's `401` with a `WWW-Authenticate` challenge — used to

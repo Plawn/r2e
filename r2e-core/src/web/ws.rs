@@ -199,16 +199,17 @@ impl std::error::Error for WsError {}
 /// included: a peer that was still writing would see `connection reset`
 /// instead of the code and the reason.
 ///
-/// The same handshake follows the two close frames the stream writes on its
-/// own: the [`CLOSE_GOING_AWAY`] of an app shutdown and the
-/// [`CLOSE_MESSAGE_TOO_BIG`] answering an oversized message.
+/// The same handshake follows the [`CLOSE_GOING_AWAY`] frame the stream
+/// writes on an app shutdown.
 ///
 /// When the peer closes first, [`next`](Self::next) flushes the answer the
 /// socket queued before yielding the close frame, so a loop may stop on it
 /// and drop the stream, as [`on_each`](Self::on_each),
 /// [`next_text`](Self::next_text), [`next_json`](Self::next_json) and
 /// [`run_ws_handler`] do. The flush does not wait: a peer that closes while
-/// it is not reading (its receive buffer full) may still see a reset.
+/// it is not reading (its receive buffer full) may still see a reset. The
+/// [`CLOSE_MESSAGE_TOO_BIG`] frame answering an oversized message is written
+/// the same way.
 ///
 /// Not covered: a close frame written by hand
 /// (`send(Message::Close(..))`), the [`Sink`] implementation's `close`
@@ -545,9 +546,10 @@ impl WsStream {
     ///
     /// A message or frame over the route's `max_message_size` /
     /// `max_frame_size` is reported as `Some(Err(WsError::Recv(_)))`, after a
-    /// [`CLOSE_MESSAGE_TOO_BIG`] close frame has been sent to the peer; the
-    /// stream is over from then on. The frame's reason is `"message too big"`
-    /// unless [`set_too_big_reason`](Self::set_too_big_reason) chose another.
+    /// [`CLOSE_MESSAGE_TOO_BIG`] close frame has been written — as far as the
+    /// socket takes it at once; the stream is over from then on. The frame's
+    /// reason is `"message too big"` unless
+    /// [`set_too_big_reason`](Self::set_too_big_reason) chose another.
     ///
     /// On a close frame from the peer, the answer the socket queued is
     /// flushed — as far as the socket takes it at once — before the frame is
@@ -564,8 +566,14 @@ impl WsStream {
         if let Some(Err(WsError::Recv(error))) = &received
             && crate::http::ws::is_message_too_big(error)
         {
-            let reason = too_big_close_reason(self.too_big_reason.take(), error);
-            self.refuse_too_big(reason).await;
+            // One poll writes the close frame on a socket that can take it;
+            // no wait, as above.
+            self.closed = true;
+            let frame = CloseFrame {
+                code: CLOSE_MESSAGE_TOO_BIG,
+                reason: too_big_close_reason(self.too_big_reason.take(), error).into(),
+            };
+            let _ = futures_util::FutureExt::now_or_never(self.send(Message::Close(Some(frame))));
         }
         received
     }
@@ -612,28 +620,6 @@ impl WsStream {
             reason: "server shutting down".into(),
         };
         let _ = crate::rt::timeout(SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT, async {
-            if self.send(Message::Close(Some(frame))).await.is_ok() {
-                drain(&mut self.inner).await;
-            }
-        })
-        .await;
-    }
-
-    /// Answer an oversized message with a [`CLOSE_MESSAGE_TOO_BIG`] close
-    /// frame. Best effort, errors swallowed: the receive error is what the
-    /// caller gets either way.
-    ///
-    /// The receive side is finished after a size error, so there is nothing
-    /// left to drain here: when the oversized frame was refused on its header,
-    /// its payload is still inbound and the connection may be reset once the
-    /// socket is dropped. The close frame is flushed before that.
-    async fn refuse_too_big(&mut self, reason: String) {
-        self.closed = true;
-        let frame = CloseFrame {
-            code: CLOSE_MESSAGE_TOO_BIG,
-            reason: reason.into(),
-        };
-        let _ = crate::rt::timeout(CLOSE_HANDSHAKE_TIMEOUT, async {
             if self.send(Message::Close(Some(frame))).await.is_ok() {
                 drain(&mut self.inner).await;
             }
@@ -718,7 +704,7 @@ impl WsStream {
     ///   write and the wait; the read half does the reading (the write half
     ///   does it itself once the read half is dropped).
     /// - **The peer closes.** [`WsReader::next`] yields the peer's close
-    ///   frame and gets the answer to it written before reporting the end.
+    ///   frame, the answer to it flushed without waiting, as on the stream.
     ///
     /// Once the session is closed — any of the four above, or the read half
     /// ending for any other reason (a receive error, the end of the stream);
@@ -1248,7 +1234,8 @@ impl WsReader {
     /// [`WsWriter::close_with`] it reads, and discards, up to the peer's
     /// close frame — for at most [`CLOSE_HANDSHAKE_TIMEOUT`] — then reports
     /// `None`. A close frame from the peer is yielded once its answer has
-    /// been written, and the next call reports `None`.
+    /// been flushed — as far as the socket takes it at once, like the `1009`
+    /// frame — and the next call reports `None`. Cancel-safe.
     pub async fn next(&mut self) -> Option<Result<Message, WsError>> {
         if self.done {
             return None;
@@ -1293,18 +1280,14 @@ impl WsReader {
             ReadEvent::Frame(Some(Ok(message))) => {
                 if matches!(message, Message::Close(_)) {
                     // The peer closed. Its close frame is answered by the
-                    // socket, but the answer is only queued: it is written
-                    // by the next read, so read once more before the socket
-                    // can be dropped. The claim comes first — the session is
-                    // closed for the write half too, and a write parked on
-                    // the socket is released before this touches it.
+                    // socket, but the answer is only queued: a read writes
+                    // it, so poll one, without waiting — this call must not
+                    // be cancelled holding the frame. The claim comes first —
+                    // the session is closed for the write half too, and a
+                    // write parked on the socket is released before this
+                    // touches it.
                     shared.claim_close();
-                    let answer = async {
-                        shared.drain().await;
-                        Ok(())
-                    };
-                    let _ = bounded_close_handshake(&shared.shutdown, &AtomicBool::new(true), answer)
-                        .await;
+                    let _ = futures_util::FutureExt::now_or_never(shared.drain());
                     self.finish();
                 }
                 Some(Ok(message))
@@ -1315,14 +1298,12 @@ impl WsReader {
                         code: CLOSE_MESSAGE_TOO_BIG,
                         reason: too_big_close_reason(self.too_big_reason.take(), &error).into(),
                     };
-                    let _ = crate::rt::timeout(CLOSE_HANDSHAKE_TIMEOUT, async {
-                        if shared.claim_close()
-                            && shared.send(Message::Close(Some(frame))).await.is_ok()
-                        {
-                            shared.drain().await;
-                        }
-                    })
-                    .await;
+                    // One poll, no wait, as for the peer's close.
+                    if shared.claim_close() {
+                        let _ = futures_util::FutureExt::now_or_never(
+                            shared.send(Message::Close(Some(frame))),
+                        );
+                    }
                 }
                 // The receive side yields nothing after its first error.
                 self.finish();

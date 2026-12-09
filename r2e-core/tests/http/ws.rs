@@ -1553,17 +1553,6 @@ mod closing {
 
     // ── the peer's close, cancellation, flooding (#1651) ──
 
-    async fn send_peer_close(client: &mut ClientStream) {
-        use tokio_tungstenite::tungstenite::protocol::CloseFrame as ClientCloseFrame;
-        client
-            .send(ClientMessage::Close(Some(ClientCloseFrame {
-                code: 1000.into(),
-                reason: "bye".into(),
-            })))
-            .await
-            .unwrap();
-    }
-
     /// `next()` stays cancel-safe: a call dropped in a `select!` loses
     /// nothing, the following one yields the peer's close frame — once.
     #[r2e_core::test]
@@ -1589,38 +1578,80 @@ mod closing {
         assert!(finished(done).await.is_ok());
     }
 
-    /// Shutdown fires while the read half waits to write the answer to the
-    /// peer's close on a full socket: the wait is cut to the shutdown budget.
-    #[r2e_core::test]
-    async fn split_peer_close_answer_is_cut_by_shutdown() {
-        let token = CancelToken::new();
-        let fired = token.clone();
-        let (mut client, done) = connect(
-            None,
-            move |socket| WsStream::with_shutdown(socket, Some(token.clone())),
-            move |ws| {
-                let fired = fired.clone();
-                async move {
-                    let (mut writer, mut reader) = ws.split();
-                    fill_the_socket(&mut writer).await?;
-                    let started = Instant::now();
-                    r2e_core::rt::spawn(async move {
-                        tokio::time::sleep(Duration::from_millis(100)).await;
-                        fired.cancel();
-                    });
-                    let got = reader.next().await;
-                    let waited = started.elapsed();
-                    assert!(matches!(got, Some(Ok(Message::Close(_)))), "got {got:?}");
-                    assert!(
-                        waited < Duration::from_millis(100) + SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT * 2,
-                        "held {waited:?} after shutdown fired"
-                    );
-                    Ok(())
-                }
-            },
-        )
+    type Received = Option<Result<Message, WsError>>;
+
+    /// #1655: on a socket too full to take a close frame, `frame` is already
+    /// inbound when `WsReader::next` is raced against a timer. Whether the
+    /// call returns or is cancelled, what it read is yielded once, then `None`.
+    async fn split_next_cancelled_on_a_full_socket(
+        limit: Option<usize>,
+        frame: ClientMessage,
+        expected: fn(&Received) -> bool,
+    ) {
+        let filled = std::sync::Arc::new(tokio::sync::Notify::new());
+        let go = filled.clone();
+        let (mut client, done) = connect(limit, WsStream::new, move |ws| {
+            let filled = filled.clone();
+            async move {
+                let (mut writer, mut reader) = ws.split();
+                fill_the_socket(&mut writer).await?;
+                filled.notify_one();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let got = tokio::select! {
+                    got = reader.next() => got,
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => reader.next().await,
+                };
+                assert!(expected(&got), "got {got:?}");
+                assert!(reader.next().await.is_none());
+                Ok(())
+            }
+        })
         .await;
-        send_peer_close(&mut client).await;
+        go.notified().await;
+        client.send(frame).await.unwrap();
+        assert!(finished(done).await.is_ok());
+    }
+
+    #[r2e_core::test]
+    async fn split_cancelled_next_keeps_the_peer_close_frame() {
+        split_next_cancelled_on_a_full_socket(None, ClientMessage::Close(None), |got| {
+            matches!(got, Some(Ok(Message::Close(_))))
+        })
+        .await;
+    }
+
+    #[r2e_core::test]
+    async fn split_cancelled_next_keeps_the_too_big_error() {
+        let oversized = ClientMessage::binary(vec![7u8; 4096]);
+        split_next_cancelled_on_a_full_socket(Some(1024), oversized, |got| {
+            matches!(got, Some(Err(WsError::Recv(_))))
+        })
+        .await;
+    }
+
+    /// The same on the unsplit stream, for the receive error of a `1009`.
+    #[r2e_core::test]
+    async fn cancelled_next_keeps_the_too_big_error() {
+        let filled = std::sync::Arc::new(tokio::sync::Notify::new());
+        let go = filled.clone();
+        let (mut client, done) = connect(Some(1024), WsStream::new, move |mut ws| {
+            let filled = filled.clone();
+            async move {
+                fill_the_unsplit_socket(&mut ws).await?;
+                filled.notify_one();
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                let got = tokio::select! {
+                    got = ws.next() => got,
+                    _ = tokio::time::sleep(Duration::from_millis(300)) => ws.next().await,
+                };
+                assert!(matches!(got, Some(Err(WsError::Recv(_)))), "got {got:?}");
+                assert!(ws.next().await.is_none());
+                Ok(())
+            }
+        })
+        .await;
+        go.notified().await;
+        client.send(ClientMessage::binary(vec![7u8; 4096])).await.unwrap();
         assert!(finished(done).await.is_ok());
     }
 
