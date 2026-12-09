@@ -56,11 +56,6 @@ error[E0599]: the method `keep_alive` exists for struct `Sse<impl Stream<Item = 
 16 | #[routes]
    | ^^^^^^^^^ method cannot be called due to unsatisfied trait bounds
    |
-  ::: $RUST/core/src/result.rs
-   |
-   | pub enum Result<T, E> {
-   | --------------------- doesn't satisfy `Result<SseSubscription, r2e::HttpError>: Stream`
-   |
    = note: the following trait bounds were not satisfied:
            `Result<SseSubscription, r2e::HttpError>: Stream`
    = note: this error originates in the attribute macro `routes` (in Nightly builds, run with -Z macro-backtrace for more info)
