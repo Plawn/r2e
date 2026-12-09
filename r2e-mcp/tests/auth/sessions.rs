@@ -432,11 +432,6 @@ async fn foreign_delete_leaves_the_record_intact() {
     assert!(store.contains(&session));
     let ok = tools_call_auth(&b, "/mcp", &session, &alice, "ping", json!({})).await;
     assert_eq!(ok["result"]["content"][0]["text"], "pong", "{ok}");
-    // That ping restored the session on B. Until rmcp's spawned cleanup
-    // drops the pending-restore entry, a request on the id reads its stale
-    // "restored" outcome, skips the store, and finds no live session after
-    // the DELETE below: 500 "get session" instead of 404 (seen once in CI).
-    past_rmcp_restore_window().await;
 
     // The owner's DELETE removes the record: no instance restores it any
     // more. A still serves its own live copy — a DELETE on one instance
@@ -451,6 +446,40 @@ async fn foreign_delete_leaves_the_record_intact() {
     assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.raw_body);
     let local = post_auth(&a, "/mcp", Some(&session), &alice, &list).await;
     assert_eq!(local.status, StatusCode::OK, "{}", local.raw_body);
+}
+
+/// The window `past_rmcp_restore_window` waits out, held open: every poll
+/// of the restoring request made once the session is bound on B (so after
+/// rmcp spawned its worker, before the restore returns) runs inside a
+/// runtime nobody drives, where rmcp's cleanup task stays parked.
+#[r2e_core::test]
+async fn a_session_deleted_right_after_its_restore_is_not_found() {
+    let store = InMemoryMcpSessionStore::new();
+    let (a, b, sessions_b) = pair(&store).await;
+    let alice = token("alice", &[], &[]);
+    let session = initialize_auth(&a, "/mcp", &alice).await;
+
+    let parked = tokio::runtime::Builder::new_current_thread()
+        .enable_time()
+        .build()
+        .unwrap();
+    let mut restore =
+        std::pin::pin!(tools_call_auth(&b, "/mcp", &session, &alice, "ping", json!({})));
+    let ok = std::future::poll_fn(|cx| {
+        let _parked = sessions_b.get(&session).map(|_| parked.enter());
+        restore.as_mut().poll(cx)
+    })
+    .await;
+    assert_eq!(ok["result"]["content"][0]["text"], "pong", "{ok}");
+
+    let owner = format!("Bearer {alice}");
+    let (status, _, body) =
+        send(&b, "DELETE", "/mcp", &session_headers(&owner, &session), Body::empty()).await;
+    assert_eq!(status, StatusCode::ACCEPTED, "{body}");
+    let list = json!({ "jsonrpc": "2.0", "id": 3, "method": "tools/list" });
+    let gone = post_auth(&b, "/mcp", Some(&session), &alice, &list).await;
+    assert_eq!(gone.status, StatusCode::NOT_FOUND, "{}", gone.raw_body);
+    parked.shutdown_background();
 }
 
 /// alice's restore is in flight on B when bob presents the same id: rmcp

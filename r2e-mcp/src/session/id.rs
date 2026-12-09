@@ -8,6 +8,7 @@ use std::task::{Context, Poll};
 use r2e_core::http::{Request, Response, StatusCode};
 use tower::{Layer, Service};
 
+use super::persist::SessionPersistence;
 use super::state::SessionState;
 use crate::identity::caller_in_extensions;
 use crate::request_log::AuthOutcome;
@@ -160,6 +161,7 @@ r2e_core::rt::task_local! {
 #[derive(Clone)]
 pub(crate) struct TrackSessionId {
     pub(crate) bindings: SessionBindings,
+    pub(crate) persistence: Option<Arc<SessionPersistence>>,
 }
 
 impl<S> Layer<S> for TrackSessionId {
@@ -169,6 +171,7 @@ impl<S> Layer<S> for TrackSessionId {
         TrackSessionIdService {
             inner,
             bindings: self.bindings.clone(),
+            persistence: self.persistence.clone(),
         }
     }
 }
@@ -178,6 +181,7 @@ impl<S> Layer<S> for TrackSessionId {
 pub(crate) struct TrackSessionIdService<S> {
     inner: S,
     bindings: SessionBindings,
+    persistence: Option<Arc<SessionPersistence>>,
 }
 
 impl<S> Service<Request> for TrackSessionIdService<S>
@@ -217,6 +221,7 @@ where
             link: link.clone(),
         };
         let bindings = self.bindings.clone();
+        let persistence = self.persistence.clone();
         let fut = REQ_SCOPE.scope(scope, self.inner.call(req));
         Box::pin(async move {
             let response = fut.await?;
@@ -233,6 +238,16 @@ where
                     .extensions_mut()
                     .insert(AuthOutcome("session_mismatch"));
                 return Ok(response);
+            }
+            // rmcp keeps the outcome of a restore for one more scheduler
+            // tick: a request on an id ended here by `DELETE` in that tick
+            // skips the store, finds no session and answers 500. The id is
+            // gone: answer what rmcp answers once the tick has passed.
+            if response.status() == StatusCode::INTERNAL_SERVER_ERROR
+                && let Some(id) = &presented
+                && persistence.is_some_and(|p| p.tombstoned(id))
+            {
+                return Ok(session_not_found());
             }
             if let Some(link) = link
                 && let Some(id) = response
