@@ -115,10 +115,12 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Fixed
 
-- `WsReader::next` and the `1009` answer of `WsStream::next` no longer lose the
-  peer's close frame / the receive error when the call is cancelled on a full
-  socket: the answer gets one write attempt instead of an awaited one, so a
-  peer that is not reading may miss it (#1655).
+- `WsStream::next` and `WsReader::next` are cancel-safe for the peer's close
+  frame and for the receive error of an oversized message (#1655): it is
+  parked before the bounded wait for the answer (the close reply, the `1009`)
+  to be written, and a call dropped in that wait yields it on the next call —
+  the answer itself may then stay unwritten. A `WsWriter` call that loses the
+  socket to a close claimed meanwhile fails with `Closed`, not `Send`.
 - An `Opaque` rejection re-wrapped by a non-passthrough envelope keeps the
   carried response's headers (#1527). A refusal built as a `Response` — say an
   identity extractor's `401` with a `WWW-Authenticate` challenge — used to
@@ -148,8 +150,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   yielding it (#1651). The answer was only queued, so `on_each`,
   `run_ws_handler`, `next_text`, `next_json` — and any loop that stopped on
   `Message::Close` — dropped the socket with it unwritten: the client saw a
-  reset (`1006` in a browser). The flush does not wait, so a peer that closes
-  while it is not reading may still see one. After the peer's close frame,
+  reset (`1006` in a browser). The flush is bounded by the close budget
+  (#1655). After the peer's close frame,
   `next` reports `None`, `send*` / `close_with` fail with `WsError::Send`
   wrapping `AlreadyClosed`, `close()` returns `Ok(())`, and `into_inner()`
   returns a terminated socket.

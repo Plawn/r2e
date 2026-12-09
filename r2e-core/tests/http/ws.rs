@@ -1551,7 +1551,200 @@ mod closing {
         unsplit_parked_close_is_released_by_shutdown(false).await;
     }
 
+    // ── the answer reaches a socket that is busy, not dead (#1655) ──
+
+    /// Read on the client until the session ends; the client never stops
+    /// reading.
+    async fn read_to_the_end(
+        mut stream: futures_util::stream::SplitStream<ClientStream>,
+    ) -> Ending {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                match stream.next().await {
+                    Some(Ok(ClientMessage::Close(frame))) => {
+                        return Ending::Closed(
+                            frame.map(|f| (u16::from(f.code), f.reason.to_string())),
+                        );
+                    }
+                    Some(Ok(_)) => {
+                        // A client that works on what it receives: slower
+                        // than a server writing flat out, as any real link is.
+                        tokio::time::sleep(Duration::from_millis(1)).await;
+                    }
+                    Some(Err(e)) => return Ending::Lost(e.to_string()),
+                    None => return Ending::Lost("stream ended".into()),
+                }
+            }
+        })
+        .await
+        .expect("the session never ended")
+    }
+
+    /// A split session whose write half streams frames as fast as the socket
+    /// takes them, to a client that reads all along. `frame` is what the
+    /// client sends in the middle of it.
+    ///
+    /// Returns how the client saw the session end, and what the write half
+    /// ended on when that was not `WsError::Closed`.
+    async fn streaming_writer_round(
+        limit: Option<usize>,
+        frame: ClientMessage,
+    ) -> (Ending, Option<String>) {
+        let (client, done) = connect(limit, WsStream::new, |ws| async move {
+            let (mut writer, mut reader) = ws.split();
+            let pump = r2e_core::rt::spawn(async move {
+                loop {
+                    match writer.send_binary(vec![0u8; 64 * 1024]).await {
+                        Ok(()) => {}
+                        Err(error) => return error,
+                    }
+                }
+            });
+            while let Some(Ok(message)) = reader.next().await {
+                if matches!(message, Message::Close(_)) {
+                    break;
+                }
+            }
+            // Every writer call fails with `Closed` once the session is closed.
+            match pump.await.expect("the writer task panicked") {
+                WsError::Closed => Ok(()),
+                other => Err(other),
+            }
+        })
+        .await;
+        let (mut sink, stream) = client.split();
+        let reading = r2e_core::rt::spawn(read_to_the_end(stream));
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        sink.send(frame).await.unwrap();
+        let ending = reading.await.unwrap();
+        (ending, finished(done).await.err().map(|error| error.to_string()))
+    }
+
+    /// The `1009` frame must reach a client that is reading, even while the
+    /// write half is streaming: the socket is busy, not dead.
+    #[r2e_core::test]
+    async fn split_oversized_message_is_refused_with_1009_while_the_writer_streams() {
+        let mut lost = Vec::new();
+        for round in 0..ROUNDS {
+            let (ending, _) =
+                streaming_writer_round(Some(1024), ClientMessage::binary(vec![7u8; 4096])).await;
+            if ending != Ending::Closed(Some((CLOSE_MESSAGE_TOO_BIG, "message too big".into()))) {
+                lost.push((round, ending));
+            }
+        }
+        assert!(lost.is_empty(), "1009 lost in {}/{ROUNDS} rounds: {lost:?}", lost.len());
+    }
+
+    /// Same for the answer to the peer's close frame.
+    #[r2e_core::test]
+    async fn split_peer_close_is_answered_while_the_writer_streams() {
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame as ClientCloseFrame;
+        let mut lost = Vec::new();
+        for round in 0..ROUNDS {
+            let close = ClientMessage::Close(Some(ClientCloseFrame {
+                code: 1000.into(),
+                reason: "bye".into(),
+            }));
+            let (ending, _) = streaming_writer_round(None, close).await;
+            if ending != Ending::Closed(Some((1000, "bye".into()))) {
+                lost.push((round, ending));
+            }
+        }
+        assert!(lost.is_empty(), "answer lost in {}/{ROUNDS} rounds: {lost:?}", lost.len());
+    }
+
+    /// Once the read half has refused an oversized message, the write half
+    /// fails with `Closed` — not with the socket's own "sending after closing".
+    #[r2e_core::test]
+    async fn split_streaming_writer_fails_with_closed_after_a_1009() {
+        let mut wrong = Vec::new();
+        for round in 0..ROUNDS {
+            let (_, writer) =
+                streaming_writer_round(Some(1024), ClientMessage::binary(vec![7u8; 4096])).await;
+            if let Some(error) = writer {
+                wrong.push((round, error));
+            }
+        }
+        assert!(wrong.is_empty(), "not `Closed` in {}/{ROUNDS} rounds: {wrong:?}", wrong.len());
+    }
+
+    /// The unsplit stream, an echo loop, a client that pipelines `n` small
+    /// messages and one oversized message in one write, and reads all along.
+    /// The echoes spend the task's cooperative budget; a write attempted with
+    /// none left is `Pending` on a socket that is neither full nor slow.
+    #[r2e_core::test]
+    async fn pipelined_oversized_message_is_refused_with_1009() {
+        let mut lost = Vec::new();
+        for n in 100..160usize {
+            let (client, done) = connect(Some(1024), WsStream::new, |mut ws| async move {
+                while let Some(Ok(message)) = ws.next().await {
+                    if matches!(message, Message::Close(_)) {
+                        break;
+                    }
+                    ws.send(message).await?;
+                }
+                Ok(())
+            })
+            .await;
+            let (mut sink, stream) = client.split();
+            let reading = r2e_core::rt::spawn(read_to_the_end(stream));
+            for _ in 0..n {
+                sink.feed(ClientMessage::text("x")).await.unwrap();
+            }
+            sink.feed(ClientMessage::binary(vec![7u8; 4096])).await.unwrap();
+            sink.flush().await.unwrap();
+            let ending = reading.await.unwrap();
+            assert!(finished(done).await.is_ok());
+            if ending != Ending::Closed(Some((CLOSE_MESSAGE_TOO_BIG, "message too big".into()))) {
+                lost.push((n, ending));
+            }
+        }
+        assert!(lost.is_empty(), "1009 lost for bursts of: {lost:?}");
+    }
+
+    /// The same burst ending on the client's close frame (the unsplit path of #1651).
+    #[r2e_core::test]
+    async fn pipelined_peer_close_is_answered() {
+        let mut lost = Vec::new();
+        for n in 100..160usize {
+            let (client, done) = connect(None, WsStream::new, |mut ws| async move {
+                while let Some(Ok(message)) = ws.next().await {
+                    if matches!(message, Message::Close(_)) {
+                        break;
+                    }
+                    ws.send(message).await?;
+                }
+                Ok(())
+            })
+            .await;
+            let (mut sink, stream) = client.split();
+            let reading = r2e_core::rt::spawn(read_to_the_end(stream));
+            for _ in 0..n {
+                sink.feed(ClientMessage::text("x")).await.unwrap();
+            }
+            sink.feed(ClientMessage::Close(None)).await.unwrap();
+            sink.flush().await.unwrap();
+            let ending = reading.await.unwrap();
+            assert!(finished(done).await.is_ok());
+            if ending != Ending::Closed(None) {
+                lost.push((n, ending));
+            }
+        }
+        assert!(lost.is_empty(), "answer lost for bursts of: {lost:?}");
+    }
+
     // ── the peer's close, cancellation, flooding (#1651) ──
+
+    async fn send_peer_close(client: &mut ClientStream) {
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame as ClientCloseFrame;
+        client
+            .send(ClientMessage::Close(Some(ClientCloseFrame {
+                code: 1000.into(),
+                reason: "bye".into(),
+            })))
+            .await
+            .unwrap();
+    }
 
     /// `next()` stays cancel-safe: a call dropped in a `select!` loses
     /// nothing, the following one yields the peer's close frame — once.
@@ -1578,11 +1771,46 @@ mod closing {
         assert!(finished(done).await.is_ok());
     }
 
+    /// Shutdown fires while the read half waits to write the answer to the
+    /// peer's close on a full socket: the wait is cut to the shutdown budget.
+    #[r2e_core::test]
+    async fn split_peer_close_answer_is_cut_by_shutdown() {
+        let token = CancelToken::new();
+        let fired = token.clone();
+        let (mut client, done) = connect(
+            None,
+            move |socket| WsStream::with_shutdown(socket, Some(token.clone())),
+            move |ws| {
+                let fired = fired.clone();
+                async move {
+                    let (mut writer, mut reader) = ws.split();
+                    fill_the_socket(&mut writer).await?;
+                    let started = Instant::now();
+                    r2e_core::rt::spawn(async move {
+                        tokio::time::sleep(Duration::from_millis(100)).await;
+                        fired.cancel();
+                    });
+                    let got = reader.next().await;
+                    let waited = started.elapsed();
+                    assert!(matches!(got, Some(Ok(Message::Close(_)))), "got {got:?}");
+                    assert!(
+                        waited < Duration::from_millis(100) + SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT * 2,
+                        "held {waited:?} after shutdown fired"
+                    );
+                    Ok(())
+                }
+            },
+        )
+        .await;
+        send_peer_close(&mut client).await;
+        assert!(finished(done).await.is_ok());
+    }
+
     type Received = Option<Result<Message, WsError>>;
 
     /// #1655: on a socket too full to take a close frame, `frame` is already
-    /// inbound when `WsReader::next` is raced against a timer. Whether the
-    /// call returns or is cancelled, what it read is yielded once, then `None`.
+    /// inbound when `WsReader::next` is raced against a timer: the call is
+    /// cancelled in its wait, and what it read is yielded once, then `None`.
     async fn split_next_cancelled_on_a_full_socket(
         limit: Option<usize>,
         frame: ClientMessage,
