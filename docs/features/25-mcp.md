@@ -1876,7 +1876,7 @@ protected route public. `is_enabled()` tells the two states apart.
 | `audience` | `resource` | `any-of` (+ `extra-audiences`), `client-id`, `skip` |
 | `required-scopes` | — | server-wide scope floor (403 below it) |
 | `scopes-supported` | `required-scopes` | advertised in the PRM and shim metadata |
-| `scope-claim` | `scope`, then `scp` | set `permissions` for Auth0 RBAC |
+| `scope-claim` | `scope`, then `scp` | set `permissions` for Auth0 RBAC; a name or a dotted path, resolved like `roles-claim` |
 | `roles-claim` | `roles` + `realm_access.roles` | custom claim REPLACES defaults; a name or a dotted path (`realm_access.roles`, `resource_access.<id>.roles`, `app.authz.groups`) — a top-level claim literally named with the dots wins when present |
 | `client-roles-for` | — | merge Keycloak `resource_access.<id>.roles` |
 | `public-client-id`, `shim` | — / auto | shim on iff a client is declared; `shim: false` opts out |

@@ -7963,7 +7963,8 @@ just-rotated key gets 401 until it elapses — set 0 in key-rotation tests),
 `required-scopes` (server-wide floor → 403), `scopes-supported` (both: one
 RFC 6749 scope token per entry — `[openid, profile]`, never `["openid profile"]`;
 empty entries, spaces, `"`, `\` fail at boot), `scope-claim`
-(default `scope` then `scp`; Auth0 RBAC → `permissions`), `roles-claim`
+(default `scope` then `scp`; Auth0 RBAC → `permissions`; a name or a dotted
+path such as `app.authz.permissions`, resolved like `roles-claim`), `roles-claim`
 (default `roles` + Keycloak `realm_access.roles`; a name or a dotted path such
 as `realm_access.roles` — a claim literally named with the dots wins), `client-roles-for`
 (Keycloak `resource_access.<id>.roles`), `shim`, `registration-path`,

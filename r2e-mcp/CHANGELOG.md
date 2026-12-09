@@ -93,6 +93,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Fixed
 
+- `mcp.auth.scope-claim` accepts a dotted path (`a.b` reads
+  `{"a": {"b": "…"}}`), resolved like `roles-claim` (#1647). A claim literally
+  named with the dots still wins. `scope-claim: roles` now reads the `roles`
+  claim (it read nothing).
+
 - `mcp.auth.roles-claim` (`ScopePolicy::roles_claim`) accepts a dotted path
   (#1484). `roles-claim: realm_access.roles` — the natural Keycloak spelling —
   used to look up a top-level claim literally named `realm_access.roles` and

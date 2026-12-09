@@ -79,6 +79,81 @@ async fn configured_scope_claim_is_authoritative() {
     assert_eq!(scopes_of(&validator, &token).await, ["read:x", "write:x"]);
 }
 
+fn scope_claim(claim: &str) -> McpTokenValidator {
+    policy_validator(ScopePolicy {
+        scope_claim: Some(claim.into()),
+        ..ScopePolicy::default()
+    })
+}
+
+/// #1647: `scope-claim` resolves like `roles-claim` (#1484).
+#[r2e_core::test]
+async fn scope_claim_walks_a_dotted_path_through_custom_claims() {
+    let token = test_jwt()
+        .token_builder("alice")
+        .scopes(&["should:not:appear"])
+        .claim("a", json!({ "b": "mcp:read mcp:write", "c": ["mcp:admin"] }))
+        .build();
+    // A space-separated string and an array, as for a top-level claim.
+    assert_eq!(
+        scopes_of(&scope_claim("a.b"), &token).await,
+        ["mcp:read", "mcp:write"]
+    );
+    assert_eq!(scopes_of(&scope_claim("a.c"), &token).await, ["mcp:admin"]);
+    // Authoritative: a path leading nowhere reads nothing, never the ladder.
+    assert!(scopes_of(&scope_claim("a.missing"), &token).await.is_empty());
+}
+
+#[r2e_core::test]
+async fn scope_claim_without_a_dot_reads_the_named_claim() {
+    let token = test_jwt()
+        .token_builder("alice")
+        .scopes(&["from:scope"])
+        .claim("scp", json!(["from:scp"]))
+        .claim("permissions", "read:x write:x")
+        .build();
+    assert_eq!(scopes_of(&scope_claim("scope"), &token).await, ["from:scope"]);
+    assert_eq!(scopes_of(&scope_claim("scp"), &token).await, ["from:scp"]);
+    assert_eq!(
+        scopes_of(&scope_claim("permissions"), &token).await,
+        ["read:x", "write:x"]
+    );
+    assert!(scopes_of(&scope_claim("absent"), &token).await.is_empty());
+}
+
+#[r2e_core::test]
+async fn scope_claim_named_roles_reads_the_typed_claim() {
+    // `roles` is a typed field, not a custom claim: the name lookup alone
+    // read nothing; the shared resolution reaches it, as for `roles-claim`.
+    let token = test_jwt()
+        .token_builder("alice")
+        .roles(&["Task.Write"])
+        .build();
+    assert_eq!(scopes_of(&scope_claim("roles"), &token).await, ["Task.Write"]);
+}
+
+#[r2e_core::test]
+async fn scope_claim_literally_named_with_dots_wins_over_the_path() {
+    let token = test_jwt()
+        .token_builder("alice")
+        .claim("a", json!({ "b": ["from-path"] }))
+        .claim("a.b", json!(["from-literal"]))
+        .build();
+    assert_eq!(scopes_of(&scope_claim("a.b"), &token).await, ["from-literal"]);
+}
+
+#[r2e_core::test]
+async fn scope_claim_reads_a_typed_keycloak_path() {
+    let token = test_jwt()
+        .token_builder("alice")
+        .realm_roles(&["mcp:read"])
+        .build();
+    assert_eq!(
+        scopes_of(&scope_claim("realm_access.roles"), &token).await,
+        ["mcp:read"]
+    );
+}
+
 #[tokio::test]
 async fn default_roles_merge_flat_and_keycloak_realm_roles() {
     let token = test_jwt()
