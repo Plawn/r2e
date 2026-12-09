@@ -22,16 +22,23 @@ use http_body_util::BodyExt;
 use r2e_core::http::{Body, Request, Routes, StatusCode};
 use r2e_core::prelude::*;
 use r2e_core::AppBuilder;
-use r2e_mcp::testing::{McpNotification, McpTestExt};
 use r2e_mcp::{
     AppBuilderMcpExt, Completion, DynamicPrompt, DynamicResource, DynamicTool, McpRegistry,
-    McpResourceUpdates, McpServer, McpSessions, MethodCall, PromptCall, PromptRoute, ResourceCall,
-    ResourceRoute, ToolCall, ToolRoute,
+    McpServer, McpSessions, MethodCall, PromptCall, PromptRoute, ResourceCall, ResourceRoute,
+    ToolCall, ToolRoute,
 };
+use rmcp::model::{CallToolResult, ContentBlock};
+// The tests driving the in-process client (`app.mcp()`) need feature
+// `testing`; the HTTP-driven ones run under every feature set.
+#[cfg(feature = "testing")]
+use r2e_mcp::McpResourceUpdates;
+#[cfg(feature = "testing")]
+use r2e_mcp::testing::{McpNotification, McpTestExt};
+#[cfg(feature = "testing")]
 use r2e_test::TestApp;
+#[cfg(feature = "testing")]
 use rmcp::model::{
-    CallToolResult, ContentBlock, ReadResourceDirectoryRequestParams, SubscribeRequestParams,
-    UnsubscribeRequestParams,
+    ReadResourceDirectoryRequestParams, SubscribeRequestParams, UnsubscribeRequestParams,
 };
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -153,6 +160,7 @@ fn server() -> McpServer {
         .with_extension(TASKS, json!({}))
 }
 
+#[cfg(feature = "testing")]
 async fn test_app() -> TestApp {
     let builder = AppBuilder::new()
         .provide(Received::default())
@@ -249,6 +257,7 @@ async fn task_methods_reach_their_routes_with_their_params() {
     assert_eq!(received[1].1["taskId"], "t-2", "{received:?}");
 }
 
+#[cfg(feature = "testing")] // `app.mcp()`
 #[r2e_core::test]
 async fn directory_read_returns_the_routes_result() {
     let app = test_app().await;
@@ -264,6 +273,7 @@ async fn directory_read_returns_the_routes_result() {
 
 // ── Request extensions on every member call ────────────────────────────────
 
+#[cfg(feature = "testing")] // `app.mcp()`
 #[r2e_core::test]
 async fn every_member_call_sees_the_request_extensions() {
     let app = test_app().await;
@@ -310,10 +320,12 @@ async fn every_member_call_sees_the_request_extensions() {
 
 // ── Legacy resource subscriptions ──────────────────────────────────────────
 
+#[cfg(feature = "testing")]
 fn updated(uri: &'static str) -> impl Fn(&McpNotification) -> bool {
     move |n| matches!(n, McpNotification::ResourceUpdated { uri: seen } if seen == uri)
 }
 
+#[cfg(feature = "testing")] // `app.mcp()`
 #[r2e_core::test]
 #[allow(deprecated)] // `resources/subscribe`: still the 2025-06-18 way.
 async fn a_subscription_outlives_its_first_update() {
@@ -333,6 +345,7 @@ async fn a_subscription_outlives_its_first_update() {
     mcp.wait_for(updated("watch://a")).await;
 }
 
+#[cfg(feature = "testing")] // `app.mcp()`
 #[r2e_core::test]
 #[allow(deprecated)] // `resources/(un)subscribe`: still the 2025-06-18 way.
 async fn an_unsubscribed_uri_gets_no_more_updates() {
@@ -543,6 +556,7 @@ async fn a_deleted_session_is_gone_even_while_a_handle_holds_it() {
 
 // ── Wire shapes ────────────────────────────────────────────────────────────
 
+#[cfg(feature = "testing")] // `app.mcp()`
 #[r2e_core::test]
 async fn a_lone_open_world_hint_is_advertised() {
     let app = test_app().await;
@@ -553,6 +567,7 @@ async fn a_lone_open_world_hint_is_advertised() {
     assert_eq!(annotations.open_world_hint, Some(true));
 }
 
+#[cfg(feature = "testing")] // `app.mcp()`
 #[r2e_core::test]
 async fn a_hand_built_tool_result_is_sent_as_is() {
     let app = test_app().await;
@@ -560,6 +575,7 @@ async fn a_hand_built_tool_result_is_sent_as_is() {
     assert_eq!(mcp.call_tool_text("raw", ()).await.unwrap(), "raw");
 }
 
+#[cfg(feature = "testing")] // `app.mcp()`
 #[r2e_core::test]
 async fn no_params_dynamic_members_keep_their_wire_shape() {
     let app = test_app().await;
