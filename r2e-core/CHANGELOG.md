@@ -91,6 +91,12 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Changed
 
+- An `#[sse]` method returning an alias of `Result` gets a diagnostic that
+  names the cause (#1657): `` `#[sse]` cannot stream `Result<..>`: it is not a
+  `Stream` ``, with a note to spell `Result<S, E>` out. The bound sits on
+  `web::sse::until_shutdown` (new `#[doc(hidden)]` marker `SseStream`,
+  implemented for every `Stream`): no codegen change, no behaviour change.
+
 - Documented on `merge_router` that merged routes are absent from the route
   metadata (#1502): `with_meta_consumer::<RouteInfo, _>` and the OpenAPI
   document only see controller routes, and nothing lists the final router

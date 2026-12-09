@@ -560,7 +560,7 @@ pub fn until_shutdown<S>(
     shutdown: Option<crate::rt::ShutdownToken>,
 ) -> impl futures_core::Stream<Item = S::Item>
 where
-    S: futures_core::Stream,
+    S: SseStream,
 {
     use futures_util::StreamExt as _;
 
@@ -570,3 +570,16 @@ where
     };
     stream.take_until(signal)
 }
+
+/// What an `#[sse]` method hands to [`until_shutdown`]: any
+/// [`Stream`](futures_core::Stream). It exists for its diagnostic — `#[sse]`
+/// takes an alias of `Result` for a stream type (#1657).
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(
+    message = "`#[sse]` cannot stream `{Self}`: it is not a `Stream`",
+    label = "returned by an `#[sse]` method",
+    note = "`#[sse]` reads a fallible return from the signature: if `{Self}` is declared through an alias of `Result`, spell it `Result<S, E>` with both arguments"
+)]
+pub trait SseStream: futures_core::Stream {}
+
+impl<S: futures_core::Stream> SseStream for S {}
