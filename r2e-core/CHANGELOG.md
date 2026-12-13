@@ -91,6 +91,10 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Changed
 
+- Faster compile-time dependency checks for large bean graphs. `build_state()`
+  and `try_build_state()` now resolve each slot within its eight-type tuple.
+  The builder API, state layout and runtime bean resolution are unchanged.
+
 - An `#[sse]` method returning an alias of `Result` gets a diagnostic that
   names the cause (#1657): `` `#[sse]` cannot stream `Result<..>`: it is not a
   `Stream` ``, with a note to spell `Result<S, E>` out. The bound sits on

@@ -22,11 +22,20 @@ impl<Slots, Tail, Bean, I> Contains<Bean, Next<I>> for Block<Slots, Tail> where
 {
 }
 
+// Resolve the eight candidates on the tuple alone. Matching each slot on
+// Block directly makes rustc carry the entire remaining index eight times.
+trait HasSlot<Bean, const N: usize> {}
+
+#[diagnostic::do_not_recommend]
+impl<Slots, Tail, Bean, const N: usize> Contains<Bean, Slot<N>> for Block<Slots, Tail> where
+    Slots: HasSlot<Bean, N>
+{
+}
+
 macro_rules! block_slots {
     ($(($bean:ident, $index:literal)),+) => {
-        $(#[diagnostic::do_not_recommend]
-        impl<A, B, C, D, E, F, G, H, Tail> Contains<$bean, Slot<$index>>
-            for Block<(A, B, C, D, E, F, G, H), Tail> {})+
+        $(impl<A, B, C, D, E, F, G, H> HasSlot<$bean, $index>
+            for (A, B, C, D, E, F, G, H) {})+
     };
 }
 
