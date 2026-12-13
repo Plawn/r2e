@@ -3,7 +3,7 @@ use super::BeanRegistry;
 use std::any::{type_name, Any, TypeId};
 use std::collections::HashMap;
 use std::fmt;
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 // ── BeanContext ─────────────────────────────────────────────────────────────
 
@@ -22,7 +22,7 @@ pub struct BeanContext {
     /// Lazy bean slots: initialized on first `get::<T>()`.
     /// Shared via `Arc` so clones (used by lazy factory snapshots) see
     /// already-resolved values from the same `OnceLock` instances.
-    lazy_slots: Arc<RwLock<HashMap<TypeId, Arc<dyn crate::di::lazy::LazyResolve>>>>,
+    lazy_slots: Arc<HashMap<TypeId, Arc<dyn crate::di::lazy::LazyResolve>>>,
     /// Pre-destroy disposal hooks, built during [`resolve`](BeanRegistry::resolve)
     /// from the fully resolved graph. Drained by the builder into the async
     /// shutdown phase. Not carried across [`Clone`] (lazy factory snapshots must
@@ -50,7 +50,7 @@ impl Clone for BeanContext {
 
 impl fmt::Debug for BeanContext {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let lazy_count = self.lazy_slots.read().map(|m| m.len()).unwrap_or(0);
+        let lazy_count = self.lazy_slots.len();
         f.debug_struct("BeanContext")
             .field("base_count", &self.base.len())
             .field("overlay_count", &self.overlay.len())
@@ -74,7 +74,7 @@ impl BeanContext {
         Self {
             base: Arc::new(entries),
             overlay: HashMap::new(),
-            lazy_slots: Arc::new(RwLock::new(HashMap::new())),
+            lazy_slots: Arc::new(HashMap::new()),
             disposers: std::sync::Mutex::new(Vec::new()),
         }
     }
@@ -92,7 +92,7 @@ impl BeanContext {
     /// Attach lazy bean slots to this context.
     pub(super) fn with_lazy_slots(
         mut self,
-        slots: Arc<RwLock<HashMap<TypeId, Arc<dyn crate::di::lazy::LazyResolve>>>>,
+        slots: Arc<HashMap<TypeId, Arc<dyn crate::di::lazy::LazyResolve>>>,
     ) -> Self {
         self.lazy_slots = slots;
         self
@@ -155,10 +155,7 @@ impl BeanContext {
     /// rebuild to carry an unchanged lazy bean's slot (and any
     /// already-resolved value inside it) into the next cycle's context.
     pub(super) fn lazy_slot(&self, tid: TypeId) -> Option<Arc<dyn crate::di::lazy::LazyResolve>> {
-        self.lazy_slots
-            .read()
-            .ok()
-            .and_then(|slots| slots.get(&tid).map(Arc::clone))
+        self.lazy_slots.get(&tid).cloned()
     }
 
     /// Try to retrieve a bean by type, returning `None` if absent.
@@ -174,12 +171,7 @@ impl BeanContext {
             return Some(val.clone());
         }
         // Lazy path: construct on first access
-        let slot = self
-            .lazy_slots
-            .read()
-            .ok()
-            .and_then(|slots| slots.get(&tid).map(Arc::clone))?;
-        let resolved = slot.resolve();
+        let resolved = self.lazy_slots.get(&tid)?.resolve(self);
         resolved.downcast_ref::<T>().cloned()
     }
 }

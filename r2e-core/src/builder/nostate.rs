@@ -1189,6 +1189,7 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
             type Cached<P> = (
                 BeanState<<P as BuildHList>::Output>,
                 Arc<crate::beans::BeanContext>,
+                CancelToken,
             );
 
             // Phase 1: compute graph fingerprint (cheap — no bean construction)
@@ -1200,29 +1201,34 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
             // reuse the whole state when no per-cycle hook needs a freshly
             // resolved context. Decorator fills and pre-destroy disposers must
             // pass through `resolve_reusing` even when every bean is reusable.
-            if cached_fp == Some(new_fp) && !requires_resolution
-                && let Some((cached_state, cached_ctx)) =
+            if cached_fp == Some(new_fp)
+                && !requires_resolution
+                && let Some((cached_state, cached_ctx, root)) =
                     crate::runtime::dev::get_cached_state::<Cached<P>>()
-                {
-                    tracing::debug!(
-                        "dev-reload: graph fingerprint unchanged, reusing cached state"
-                    );
-                    graph_handle.fill(&cached_ctx);
-                    // Bean scheduled tasks and subscriptions are re-collected
-                    // against the cached graph: the task registry and consumer
-                    // registrations are fresh per build (plugins re-install),
-                    // even when the bean instances are reused.
-                    return Mods::register_controllers(
-                        AppBuilder::from_pre(self.shared, cached_state, cached_ctx)
-                            .collect_service_sources(service_sources)
-                            .collect_bean_scheduled_tasks(scheduled_sources)
-                            .collect_bean_subscribers(event_subscribers)
-                            .collect_bean_on_start(on_start_hooks),
-                    );
-                }
-                // Same graph but the provision list changed shape (e.g. a
-                // `.provide()` was added, so `Cached<P>` no longer downcasts):
-                // fall through to a rebuild that reuses every bean instance.
+                && !root.is_cancelled()
+            {
+                // The cached ShutdownToken is a child of this root. An
+                // unstarted graph can be reused with its root. A stopped
+                // graph needs a fresh token and fresh dependents below.
+                self.shared
+                    .plugin_data
+                    .insert(TypeId::of::<ShutdownRoot>(), Box::new(ShutdownRoot(root)));
+                tracing::debug!("dev-reload: graph fingerprint unchanged, reusing cached state");
+                graph_handle.fill(&cached_ctx);
+                // Bean scheduled tasks and subscriptions are re-collected
+                // against the cached graph: the task registry and consumer
+                // registrations are fresh per build (plugins re-install),
+                // even when the bean instances are reused.
+                return Mods::register_controllers(
+                    AppBuilder::from_pre(self.shared, cached_state, cached_ctx)
+                        .collect_service_sources(service_sources)
+                        .collect_bean_scheduled_tasks(scheduled_sources)
+                        .collect_bean_subscribers(event_subscribers)
+                        .collect_bean_on_start(on_start_hooks),
+                );
+            }
+            // A stopped cycle or a change to the shape of the provision
+            // list falls through to the partial rebuild even on a cache hit.
 
             // Phase 2: partial rebuild. Beans whose per-bean fingerprint is
             // unchanged since the previous cycle keep their instance (and
@@ -1272,6 +1278,7 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
             // fail (a module controller's config), and a failed cycle must
             // leave nothing behind. `builder` and the graph it owns drop on
             // the `?`, so the beans just built here are released.
+            let root = shutdown_root(&mut self.shared.plugin_data);
             let builder = Mods::register_controllers(
                 AppBuilder::from_pre(self.shared, state.clone(), Arc::clone(&ctx))
                     .collect_service_sources(service_sources)
@@ -1288,7 +1295,7 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
             // would strand the failed cycle's graph in the caches and let the
             // next patch reuse it with `LIFECYCLE_INITIALIZED` still true.
             crate::runtime::dev::stage_cycle(
-                &(state, Arc::clone(&ctx)),
+                &(state, Arc::clone(&ctx), root),
                 &ctx,
                 new_fp,
                 per_bean_fps,

@@ -726,3 +726,35 @@ async fn a_full_cache_hit_reuses_the_same_state_arc() {
         "the reused state must hold the very same bean instance"
     );
 }
+
+#[derive(Clone, r2e_macros::Bean)]
+struct CycleSignal {
+    #[inject]
+    shutdown: r2e_core::rt::ShutdownToken,
+}
+
+#[r2e_core::test]
+async fn unchanged_graph_after_shutdown_has_a_live_signal_for_the_new_cycle() {
+    let _serial = crate::serial::dev_serial();
+    r2e_core::invalidate_state_cache();
+    r2e_core::runtime::dev::mark_hot_reload_loop();
+    for cycle in 1..=3 {
+        let app = AppBuilder::new()
+            .register::<CycleSignal>()
+            .build_state()
+            .await
+            .commit_cycle();
+        let signal = app.state().get::<CycleSignal>().shutdown;
+        assert!(
+            !signal.is_cancelled(),
+            "cycle {cycle} inherited a stopped signal"
+        );
+        if cycle == 1 {
+            // The next build reuses an unstarted graph and must guard its root.
+            continue;
+        }
+        let running = app.prepare("127.0.0.1:0").start_in_process().await.unwrap();
+        running.shutdown().await;
+        assert!(signal.is_cancelled(), "cycle {cycle} missed shutdown");
+    }
+}

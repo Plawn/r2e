@@ -738,16 +738,12 @@ fn live_config_registry_for_cycle(
     pinned_keys: std::collections::HashSet<String>,
 ) -> crate::config::LiveConfigRegistry {
     #[cfg(feature = "dev-reload")]
-    {
-        if let Some(carried) = crate::runtime::dev::carried_live_config_registry() {
-            carried.reseed(config, pinned_keys);
-            return carried;
-        }
-        let fresh = crate::config::LiveConfigRegistry::from_config(config, pinned_keys);
-        crate::runtime::dev::carry_live_config_registry(&fresh);
-        fresh
+    if crate::runtime::dev::hot_reload_loop_active() {
+        let registry = crate::runtime::dev::carried_live_config_registry().unwrap_or_default();
+        registry.reseed(config, pinned_keys);
+        crate::runtime::dev::carry_live_config_registry(&registry);
+        return registry;
     }
-    #[cfg(not(feature = "dev-reload"))]
     crate::config::LiveConfigRegistry::from_config(config, pinned_keys)
 }
 

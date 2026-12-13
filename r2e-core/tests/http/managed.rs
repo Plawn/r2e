@@ -372,3 +372,136 @@ async fn finalized_guard_is_disarmed() {
     drop(guard);
     assert_eq!(aborted.load(Ordering::SeqCst), 0);
 }
+
+#[derive(Clone)]
+struct Cleanup {
+    mode: CleanupMode,
+    events: Arc<std::sync::Mutex<Vec<&'static str>>>,
+}
+
+#[derive(Clone, Copy)]
+enum CleanupMode {
+    Pause(&'static str),
+    FailBoth,
+}
+
+impl Cleanup {
+    async fn step(&self, name: &'static str) {
+        self.events.lock().unwrap().push(name);
+        if matches!(self.mode, CleanupMode::Pause(stage) if stage == name) {
+            std::future::pending::<()>().await;
+        }
+    }
+}
+
+struct Resource<const N: usize>(Cleanup);
+
+impl<const N: usize> ManagedDeps for Resource<N> {
+    type Deps = r2e_core::TCons<Cleanup, TNil>;
+}
+
+impl<S: r2e_core::BeanLookup + Send + Sync, const N: usize> ManagedResource<S> for Resource<N> {
+    type Error = Rejection;
+
+    async fn acquire(ctx: ManagedContext<'_, S>) -> Result<Self, Rejection> {
+        let cleanup = ctx.state.bean::<Cleanup>().unwrap();
+        cleanup.step(["open-1", "open-2"][N]).await;
+        Ok(Self(cleanup))
+    }
+
+    async fn finalize(&mut self, _: &ManagedOutcome) -> Result<(), Rejection> {
+        use r2e_core::http::header::{HeaderValue, RETRY_AFTER};
+        self.0.step(["finish-1", "finish-2"][N]).await;
+        if matches!(self.0.mode, CleanupMode::FailBoth) {
+            if N == 1 {
+                return Err(
+                    Rejection::from_status(StatusCode::TOO_MANY_REQUESTS, "try later")
+                        .header(RETRY_AFTER, HeaderValue::from_static("7")),
+                );
+            }
+            return Err(Rejection::from_status(
+                StatusCode::CONFLICT,
+                "second failure",
+            ));
+        }
+        Ok(())
+    }
+
+    fn abort(&mut self) {
+        self.0
+            .events
+            .lock()
+            .unwrap()
+            .push(["abort-1", "abort-2"][N]);
+    }
+}
+
+#[controller]
+struct CancelRequest;
+
+#[routes]
+impl CancelRequest {
+    #[get("/cancel")]
+    async fn handle(
+        &self,
+        #[managed] first: &mut Resource<0>,
+        #[managed] _second: &mut Resource<1>,
+    ) {
+        first.0.step("handle").await;
+    }
+}
+
+#[r2e_core::test]
+async fn cancelling_a_generated_route_aborts_only_its_still_armed_resources() {
+    let stages = ["open-1", "open-2", "handle", "finish-2", "finish-1"];
+    for (i, aborts) in [
+        &[][..],
+        &["abort-1"],
+        &["abort-2", "abort-1"],
+        &["abort-2", "abort-1"],
+        &["abort-1"],
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let events = Arc::default();
+        let router = AppBuilder::new()
+            .provide(Cleanup {
+                mode: CleanupMode::Pause(stages[i]),
+                events: Arc::clone(&events),
+            })
+            .build_state()
+            .await
+            .register_controller::<CancelRequest>()
+            .build();
+        let mut call = Box::pin(crate::support::send_get(router, "/cancel"));
+        assert!(futures_util::poll!(&mut call).is_pending());
+        assert_eq!(*events.lock().unwrap(), stages[..=i]);
+        drop(call);
+        assert_eq!(*events.lock().unwrap(), [&stages[..=i], aborts].concat());
+    }
+}
+
+#[r2e_core::test]
+async fn first_finalization_error_survives_cleanup_of_both_failed_resources() {
+    let events = Arc::default();
+    let router = AppBuilder::new()
+        .provide(Cleanup {
+            mode: CleanupMode::FailBoth,
+            events: Arc::clone(&events),
+        })
+        .build_state()
+        .await
+        .register_controller::<CancelRequest>()
+        .build();
+    let response = crate::support::raw_get_with(router, "/cancel", &[]).await;
+    assert_eq!(response.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(response.headers()["retry-after"], "7");
+    let body = crate::support::body_string(response).await;
+    let json: serde_json::Value = r2e_core::json::from_slice(body.as_bytes()).unwrap();
+    assert_eq!(json["error"], "try later");
+    assert_eq!(
+        *events.lock().unwrap(),
+        ["open-1", "open-2", "handle", "finish-2", "finish-1", "abort-2", "abort-1"]
+    );
+}

@@ -134,13 +134,11 @@ enum LifecycleMode {
     InProcess,
 }
 
-/// What [`PreparedApp::start_lifecycle`] hands back to whoever drives the rest
-/// of the lifecycle: the app shutdown token and its cancel-on-drop guard, the
-/// run-once plugin sync-hook cell, the shared tracked-handle collector, and
-/// the after-drain lane with its own root token and guard.
+/// Shared state returned by [`PreparedApp::start_lifecycle`]. The caller
+/// already owns the app shutdown guard. The after-drain services have a
+/// separate root and guard so they can outlive the HTTP drain.
 struct StartedLifecycle {
     cancel: CancelToken,
-    guard: crate::rt::CancelDropGuard,
     plugin_shutdown: PluginShutdownCell,
     handles: ServiceHandles,
     /// Root of the `AfterDrain` service tokens — cancelled last by the
@@ -221,12 +219,20 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
         self.drain_timeout
     }
 
+    // Beans already hold the injectable ShutdownToken. Arm its root before
+    // validation or listener setup can fail, even if start_lifecycle never
+    // runs. Keep the guard across every await (including a dropped run future)
+    // and transfer it to RunningApp on a successful in-process start.
+    fn shutdown_guard(&mut self) -> crate::rt::CancelDropGuard {
+        shutdown_root(&mut self.plugin_data).drop_guard()
+    }
+
     /// Start listening and serving requests.
     ///
-    /// Registers event consumers, runs startup hooks, binds the TCP listener,
-    /// and serves with graceful shutdown. After shutdown, runs plugin and user
-    /// shutdown hooks.
-    pub async fn run(self) -> Result<(), crate::beans::BootError> {
+    /// Validates the worker configuration and selects a serving strategy.
+    /// The single-listener strategy binds before startup hooks run.
+    pub async fn run(mut self) -> Result<(), crate::beans::BootError> {
+        let _guard = self.shutdown_guard();
         // Resolve the `server.workers` config; an invalid value is a hard error.
         let workers = self.workers.clone()?;
         // Per-worker services need worker runtimes to live on; the
@@ -313,9 +319,10 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
     /// This is useful for hot-reload: bind the listener once in setup,
     /// and reuse it across hot-patches so we never fight port conflicts.
     pub async fn run_with_listener(
-        self,
+        mut self,
         listener: crate::rt::TcpListener,
     ) -> Result<(), crate::beans::BootError> {
+        let _guard = self.shutdown_guard();
         // Sharding is unsupported on the explicit-listener path: the caller
         // owns the (single) listener. If `server.workers` was configured, warn
         // and proceed single-listener.
@@ -379,6 +386,7 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
     /// [`RunningApp::has_shutdown_work`] reports `false`, so dropping the
     /// value loses nothing `shutdown()` would have done.
     pub async fn start_in_process(mut self) -> Result<RunningApp, crate::beans::BootError> {
+        let guard = self.shutdown_guard();
         // ── Refuse the same configurations `run()` refuses, BEFORE any
         // startup side effect runs. A test that boots an app production would
         // not start learns it here, not by wondering why a service is silent.
@@ -403,7 +411,6 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
         let graph = Arc::clone(&self.graph);
         let StartedLifecycle {
             cancel,
-            guard,
             plugin_shutdown,
             handles,
             post_drain_cancel,
@@ -452,13 +459,12 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
     /// The startup half of the lifecycle, shared by [`run_inner`](Self::run_inner)
     /// (serving) and [`start_in_process`](Self::start_in_process).
     ///
-    /// Runs, in order: the shutdown root + its cancel-on-any-exit guard, the
-    /// run-once plugin sync-hook cell, the shared tracked-handle collector, the
-    /// WebSocket registry arming (serving only), controller
-    /// `#[post_construct]`, consumer registrations, `#[on_start]` hooks, the
-    /// plugin serve hooks (serving only) and the builder `on_start` closures.
-    /// An `Err` from a hook winds down whatever already started
-    /// ([`abort_started_work`]) before returning.
+    /// The caller already guards the shutdown root. This sets up the plugin
+    /// shutdown hooks, tracked handles and WebSocket registry (serving only).
+    /// It then runs controller `#[post_construct]`, consumer registrations,
+    /// `#[on_start]`, plugin serve hooks (serving only) and builder `on_start`
+    /// closures in that order. If startup fails after tracked work begins,
+    /// [`abort_started_work`] winds it down before returning.
     ///
     /// Takes `&mut self` and moves the hook vectors out one by one: the caller
     /// keeps the rest of `PreparedApp` (router, state, shutdown hooks, budgets)
@@ -486,18 +492,6 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
         // Cancelling here therefore reaches every service task as well.
         let cancel_token = shutdown_root(&mut self.plugin_data);
 
-        // Cancel-on-any-exit, armed BEFORE the serve hooks that spawn tracked
-        // tasks. A tracked task is *supposed* to stop when this token fires
-        // (that is the contract `ServeContext::shutdown_token` states), so any
-        // path that leaves the lifecycle without firing it strands the task
-        // forever — it keeps its port, and it also keeps the graph alive. The
-        // two known aborts (`#[on_start]`/startup-hook `Err`) cancel explicitly
-        // below so they can also DRAIN; this guard is the belt that keeps the
-        // invariant true for any future early return — including a panic
-        // unwinding out of a hook. It is handed to the caller, which holds it
-        // for the rest of the lifecycle.
-        let cancel_guard = cancel_token.clone().drop_guard();
-
         // Plugin sync shutdown hooks cancel the private tokens handed to
         // `spawn_service` tasks, so both the normal shutdown future and the
         // abort paths need them — and neither may run them twice. A run-once
@@ -519,7 +513,7 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
 
         // The after-drain lane: its own root (NOT a child of the app root —
         // step 3 must not reach it) with its own cancel-on-any-exit guard,
-        // armed for the same reason as `cancel_guard`: an `AfterDrain`
+        // armed for the same reason as the app guard. An `AfterDrain`
         // service is stopped by the ordered post-drain sequence on the normal
         // path, and must still be reached by a panic or a dropped `run()`.
         let post_drain_root = post_drain_root(&mut self.plugin_data);
@@ -543,9 +537,10 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
         // they always did.
         #[cfg(feature = "ws")]
         if matches!(mode, LifecycleMode::Serving)
-            && let Some(ws_sessions) = graph.try_get::<super::WsSessions>() {
-                ws_sessions.arm(service_handles.clone(), cancel_token.clone(), graph);
-            }
+            && let Some(ws_sessions) = graph.try_get::<super::WsSessions>()
+        {
+            ws_sessions.arm(service_handles.clone(), cancel_token.clone(), graph);
+        }
 
         if !skip_lifecycle {
             // Controller-core `#[post_construct]` hooks run before consumers
@@ -556,9 +551,13 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
                 // failed" leaves the reader guessing which lifecycle step ran
                 // it. Same wording as `try_build_with_consumers`, so the two
                 // in-process entry points render identically.
-                pc.await.map_err(|e| -> crate::beans::BootError {
-                    format!("Controller #[post_construct] hook failed: {e}").into()
-                })?;
+                if let Err(e) = pc.await {
+                    // Plugin builds can already have installed cancellation
+                    // signals. No serve hook has started tracked work yet.
+                    cancel_token.cancel();
+                    plugin_shutdown_hooks.fire();
+                    return Err(format!("Controller #[post_construct] hook failed: {e}").into());
+                }
             }
 
             // Register event consumers
@@ -654,7 +653,6 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
 
         Ok(StartedLifecycle {
             cancel: cancel_token,
-            guard: cancel_guard,
             plugin_shutdown: plugin_shutdown_hooks,
             handles: service_handles,
             post_drain_cancel: post_drain_root,
@@ -763,13 +761,12 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
         // ── Startup phase ───────────────────────────────────────────────────
         // Shared with the in-process lifecycle
         // ([`start_in_process`](Self::start_in_process), which is what
-        // `TestApp` boots through): shutdown root + cancel-on-any-exit guard,
+        // `TestApp` boots through): shutdown root,
         // the run-once plugin sync-hook cell, the shared tracked-handle
         // collector, `#[post_construct]`, consumer registrations,
         // `#[on_start]`, the plugin serve hooks and the builder startup hooks.
         let StartedLifecycle {
             cancel: cancel_token,
-            guard: _boot_cancel_guard,
             plugin_shutdown: plugin_shutdown_hooks,
             handles: service_handles,
             post_drain_cancel: post_drain_root,

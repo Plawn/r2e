@@ -44,9 +44,13 @@ Everything constructed earlier in that cycle is dropped as `construct_beans_in_o
 unwinds — which is the point of returning an error rather than calling
 `process::exit` from a constructor.
 
-Lazy beans (`#[bean(lazy)]`) have no error channel at their resolution point
-(they are built on first access, behind `Lazy<T>`), so a lazy constructor that
-returns `Err` panics with the same `Bean '<type>' failed to build:` message.
+An eager constructor that declares a lazy dependency triggers its first use
+during boot. The registry includes the entire required chain in the same
+topological sort, so cycles and constructor failures use the usual boot errors.
+Other `#[bean(lazy)]` registrations stay deferred. A lookup through
+`BeanContext::get` has no error channel, so an `Err` on first lookup panics
+with the same `Bean '<type>' failed to build:` message. An unused slot stores
+only its factory and takes a context snapshot on first access.
 
 **`build_state` is async and takes NO type arguments** — it must be `.await`ed because the bean graph may contain async beans or producers. The state type is **inferred**: it is the builder's provision list `P` (everything you `.provide()`/`.register()`) materialized as a type-level HList. You never write a state struct. Call `.build_state().await` directly; `.try_build_state().await` is the non-panicking (`Result`) variant.
 

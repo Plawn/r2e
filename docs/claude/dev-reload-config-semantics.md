@@ -139,8 +139,10 @@ a new `R2eConfig` and a `LiveConfigRegistry`?**
   config by `load_config` (this is B2's fix).
 
 **Does the answer differ between full-reuse and partial rebuild?** No — the
-observable outcome is identical. Full-reuse returns the cached `(state, ctx)`
-tuple wholesale (`nostate.rs:843-848`), so the state holds the registry from
+observable outcome is identical. Full reuse requires a live shutdown root.
+It returns the cached `(state, ctx, root)` and reattaches that root to the
+builder. A stopped root forces partial resolution even on a fingerprint hit,
+so the shutdown token and its dependents refresh. The state holds the registry from
 the cycle that produced that cache — which is the same carried instance
 `load_config` just re-seeded. The two paths differ only in *how* the instance
 is retained, never in *which* instance wins.
@@ -177,8 +179,13 @@ found three. Two are fixed; one is intended behavior and stays.
    hands it over with `registry.provide(typed)`, but that now happens inside
    `registry.config_derived_scope(…)`, so the struct's TypeId joins
    `config_derived` and the pinning loop skips it. Every cycle re-provides a
-   struct built from the fresh config.
-   Locked by `typed_config_bean_tracks_edits_across_cycles`.
+   struct built from the fresh config. A bean injecting the entire typed
+   settings object also inherits the whole config fingerprint because the
+   provided object declares no individual keys. This reaches transitive
+   consumers and can rebuild them on unrelated edits. Key-scoped fields and
+   live handles keep their own rules.
+   Locked by `typed_config_bean_tracks_edits_across_cycles` and
+   `config_edits_reach_transitive_consumers_of_typed_settings`.
 2. ~~**Every `#[live_config]` value.**~~ **FIXED (B1).** The registry now has
    one stable identity per process (Q5) and `load_config` re-seeds it on every
    cycle: it swaps the boot snapshot and pushes changed boot values into
@@ -323,18 +330,18 @@ The re-seed (`LiveConfigRegistry::reseed`, `config/runtime.rs`, gated
 2. Replace the pinned set wholesale with the new cycle's (env-overlay keys +
    drained overrides) — replace, never accumulate, or a key overridden once
    would stay unwritable forever.
-3. For every **already-materialized** slot: skip if the key is pinned; skip if
-   the new boot value equals the old boot value (compared by hashing —
-   `ConfigValue` has no `PartialEq`); otherwise push the new value, or clear
-   the slot if the key disappeared from the config.
-
-Step 3's "skip if unchanged" is what keeps a runtime `ConfigProvider::watch`
-push (B4's single surviving task) from being reverted on every unrelated hot
-patch. When a live key *is* edited in YAML, the edit wins over a prior runtime
-push for that key — deliberate: the file is the boot source of truth.
-
-Unmaterialized slots need no push at all: `slot()` seeds lazily from
-`inner.boot`, which now holds the current cycle's config.
+3. For each materialized key that stays unpinned, compare the two boot
+   values. An unrelated edit preserves a provider update. A changed or
+   removed boot value replaces the current slot.
+4. For keys pinned in either cycle, compare the effective slot value with
+   the new boot value. This accounts for a late override or a new pin that
+   has the same value as the previous boot config.
+5. Keep the prior boot snapshot, pins, provider diagnostic flag and slot
+   values until the dev loop commits. A rollback restores them, including
+   the seeds for slots first accessed in the rejected cycle. Restoration
+   advances the version to invalidate typed caches. Newer runtime writes
+   to unpinned keys survive. Live readers can see a staged value before a
+   rollback, and subscribers can receive both updates.
 
 Holders of a registry handle, after Phase 1 — all the same instance:
 
@@ -498,7 +505,7 @@ things (`builder/typed.rs`):
 2. registers the actual spawn as a builder `on_start` closure.
 
 A hot patch drops the previous cycle's `run()` future. That drop fires
-`start_lifecycle`'s cancel-on-any-exit guard on the shutdown root, which
+the start method's cancel-on-any-exit guard on the shutdown root, which
 cancels every service's child token. So:
 
 - **The old cycle's services stop.** Not because a shutdown hook ran — none
@@ -565,7 +572,7 @@ path (`start_in_process`, which never skips) — which is exactly how
 
 | # | Sev | Behavior (as characterized in Phase 0) | Status |
 |---|---|---|---|
-| **B1** | high | `#[live_config]` values are frozen at cycle-1 boot for the whole dev session: the registry (and its boot snapshot) is pinned, so YAML edits to live keys never reach a slot. | **FIXED (Phase 1)** — the registry is carried in `crate::runtime::dev` with one stable identity and `load_config` re-seeds it per cycle (swap boot snapshot, push changed values into materialized unpinned slots). Test `live_config_registry_keeps_one_identity_and_reseeds_across_cycles`. |
+| **B1** | high | `#[live_config]` values are frozen at cycle-1 boot for the whole dev session: the registry (and its boot snapshot) is pinned, so YAML edits to live keys never reach a slot. | **FIXED (Phase 1)** — the registry is carried in `crate::runtime::dev` with one stable identity and `load_config` re-seeds it per cycle (swap boot snapshot, push changed values into materialized slots). Test `live_config_registry_keeps_one_identity_and_reseeds_across_cycles`. |
 | **B2** | high | Typed `ConfigProperties` / `#[config(section)]` beans are pinned from cycle 1 — a section edit is invisible under `r2e dev` even though the raw `R2eConfig` refreshes. | **FIXED (Phase 1)** — the pinning exemption generalized from "is `R2eConfig`" to "is in `config_derived`", and `LoadableConfig` provides typed sections inside `config_derived_scope`. Test `typed_config_bean_tracks_edits_across_cycles`. |
 | **B3** | medium | On cycles ≥ 2, a **late** `override_config_value` patches and pins the registry that is about to be discarded — silently lost for `#[live_config]` readers (it still reaches `R2eConfig`). | **FIXED (Phase 1)**, for free — `BuilderConfig.live_config` now references the stable instance, so there is no discarded registry to patch. Test `late_override_config_value_reaches_live_readers_and_stays_pinned`. |
 | **B4** | medium | `ConfigProvider::watch` is started exactly once per process; later cycles register a hook that is never drained, and a watch that terminates is never restarted. Its updates *do* stay visible, so this is a restart/robustness gap, not a data-loss one. | **HALF-FIXED (2026-08-13).** The *terminates and is never restarted* half is fixed everywhere, dev or prod: watch tasks run under `supervise_config_watch`, which restarts a **failed** watch with capped exponential backoff, treats `Ok(())` as a deliberate end, and cancels the **in-flight** watch future on shutdown (not just the retry sleep). The *one task per process under `r2e dev`* half is deferred by design — see "B4 — watch supervision" below. Still characterized by `characterize_provider_watch_runs_once_but_its_registry_is_the_live_one`. |
@@ -581,7 +588,7 @@ Non-bugs worth recording, so a later phase does not "fix" them:
   from serving a stale config object, and is why controllers never read stale
   `#[config]` values (`config/mod.rs:443-449`). It stays whole-config even for
   live keys — see Q3.
-- The re-seed pushes **only** keys whose boot value changed. Making it push
+- For keys that stay unpinned, the re-seed pushes only changed boot values. Making it push
   unconditionally would revert every runtime `ConfigProvider`/`set` push on
   each hot patch.
 - `Optional` (`Option<T>` `#[config]`) is a **copied** kind and stays
@@ -616,13 +623,12 @@ and folds in B2.
 | `r2e-core/src/runtime/dev.rs` | `LIVE_CONFIG_REGISTRY` carrier + `carried_/carry_live_config_registry()`; cleared by `invalidate_state_cache()`; `unmark_hot_reload_loop()` (tests only) |
 | `r2e-core/src/builder/mod.rs` | `live_config_registry_for_cycle(config, pinned_keys)` — the get-or-create/re-seed decision, with a non-dev-reload arm that always builds fresh |
 | `r2e-core/src/builder/nostate.rs` | `load_config` uses it and provides config-derived values inside `config_derived_scope` |
-| `r2e-core/src/config/runtime.rs` | `BootSnapshot` behind an `RwLock`; `reseed()` (dev-reload gated), publishing through the shared `publish(key, Option<ConfigValue>)` |
+| `r2e-core/src/config/runtime.rs` | `BootSnapshot` behind an `RwLock`; `reseed()` (dev-reload gated), publishing through `LiveSlot::publish` |
 | `r2e-core/src/beans/` (`registry.rs`, `registry_provide.rs`, `resolve.rs`) | `config_derived: HashSet<TypeId>` + `config_derived_scope()`; pinning loop keyed on membership instead of `TypeId::of::<R2eConfig>()` |
 | `r2e-core/src/config/mod.rs` | `LoadableConfig for T: ConfigProperties` provides the typed struct inside `config_derived_scope` |
 
 `ConfigValue` has no `PartialEq` (it holds an `f64`), so the re-seed's
-equality test goes through its manual `Hash` impl — it compares
-`R2eConfig::config_fingerprint(&[key])` on the old and new snapshot.
+equality test hashes the old and new optional values with its manual `Hash` impl.
 
 ### Phase 2 — live keys leave the per-bean fingerprint
 

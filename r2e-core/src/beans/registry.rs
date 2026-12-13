@@ -100,31 +100,11 @@ pub(super) type ServiceConfigDecl = (
 /// direct calls both see a decorated bean.
 pub(super) type DecoFillHook = Box<dyn FnOnce(&BeanContext) + Send>;
 
-/// Registration for a lazy bean: excluded from the topological sort,
-/// resolved on first `get::<T>()` call.
+/// A lazy bean can still be required during construction of an eager bean.
+/// Keep the same fallible boot factory for that case.
 pub(super) struct LazyBeanRegistration {
-    pub(super) type_id: TypeId,
-    pub(super) type_name: &'static str,
-    /// The feature module whose `Providers` registered this bean (or, for a
-    /// plugin node, the module that brought the plugin); `None` for an
-    /// app-level registration. Diagnostics only.
-    pub(super) owner: Option<&'static str>,
-    /// (TypeId, human-readable name) for each dependency — used for validation only.
-    pub(super) dependencies: Vec<(TypeId, &'static str)>,
-    /// (config_key, expected_type_name, kind) for config validation and
-    /// dev-reload fingerprinting. `Optional` keys are fingerprinted but not
-    /// presence-validated; `Live` keys are neither (they are pushed).
-    pub(super) config_keys: Vec<(&'static str, &'static str, ConfigKeyKind)>,
-    #[cfg_attr(not(feature = "dev-reload"), allow(dead_code))]
-    pub(super) build_version: u64,
-    /// Creates a `LazySlot<T>` (type-erased as `Arc<dyn LazyResolve>`) given a
-    /// `BeanContext` snapshot containing the lazy bean's dependencies.
-    pub(super) slot_factory:
-        Box<dyn FnOnce(BeanContext) -> Arc<dyn crate::di::lazy::LazyResolve> + Send>,
-    /// When `true`, this registration can be replaced by a later registration
-    /// of the same `TypeId`.
-    #[allow(dead_code)]
-    pub(super) overridable: bool,
+    pub(super) eager: BeanRegistration,
+    pub(super) slot_factory: fn() -> Arc<dyn crate::di::lazy::LazyResolve>,
 }
 
 /// Builder that collects bean registrations and provided instances,
@@ -313,16 +293,16 @@ impl RegMeta for BeanRegistration {
 
 impl RegMeta for LazyBeanRegistration {
     fn reg_type_id(&self) -> TypeId {
-        self.type_id
+        self.eager.type_id
     }
     fn reg_type_name(&self) -> &'static str {
-        self.type_name
+        self.eager.type_name
     }
     fn reg_dependencies(&self) -> &[(TypeId, &'static str)] {
-        &self.dependencies
+        &self.eager.dependencies
     }
     fn reg_overridable(&self) -> bool {
-        self.overridable
+        self.eager.overridable
     }
 }
 

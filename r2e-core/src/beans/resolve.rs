@@ -3,9 +3,62 @@ use super::{
 };
 use std::any::{Any, TypeId};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, RwLock};
+use std::sync::Arc;
 
 impl BeanRegistry {
+    /// The first use of a lazy bean can be an eager constructor. Follow
+    /// declared edges transitively so those factories participate in normal
+    /// boot ordering, cycle detection and error reporting. Unreachable lazy
+    /// beans still wait for their first lookup.
+    fn prepare_lazy_dependencies(
+        &mut self,
+        reuse: Option<&ReusePlan>,
+        rebuild: &mut HashSet<TypeId>,
+    ) {
+        let mut pending: HashMap<_, _> = self
+            .lazy_beans
+            .iter()
+            .enumerate()
+            .map(|(i, r)| (r.eager.type_id, i))
+            .collect();
+
+        let mut stack: Vec<_> = self
+            .beans
+            .iter()
+            .flat_map(|reg| reg.dependencies.iter().map(|(id, _)| *id))
+            .collect();
+        while let Some(id) = stack.pop() {
+            if let Some(i) = pending.remove(&id) {
+                stack.extend(
+                    self.lazy_beans[i]
+                        .eager
+                        .dependencies
+                        .iter()
+                        .map(|(dep, _)| *dep),
+                );
+            }
+        }
+        let mut deferred = Vec::new();
+        for lazy in self.lazy_beans.drain(..) {
+            let id = lazy.eager.type_id;
+            let stays_lazy = pending.contains_key(&id);
+            // A new consumer may change the storage of an otherwise unchanged
+            // bean. Its dependents must agree on one instance across a reload.
+            if let Some(plan) = reuse
+                && plan.unchanged.contains(&id)
+                && plan.old_ctx.lazy_slot(id).is_some() != stays_lazy
+            {
+                rebuild.insert(id);
+            }
+            if stays_lazy {
+                deferred.push(lazy);
+            } else {
+                self.beans.push(lazy.eager);
+            }
+        }
+        self.lazy_beans = deferred;
+    }
+
     /// Resolve the dependency graph and build all beans.
     ///
     /// Uses Kahn's algorithm for topological sorting. Returns a
@@ -26,17 +79,25 @@ impl BeanRegistry {
         mut self,
         reuse: Option<ReusePlan>,
     ) -> Result<BeanContext, BeanError> {
+        Self::resolve_alternatives(&mut self.beans);
+        Self::resolve_alternatives(&mut self.lazy_beans);
+        Self::check_for_duplicates(&self.beans, &self.provided, &self.plugin_owners)?;
+        Self::check_for_lazy_duplicates(&self.lazy_beans, &self.provided, &self.beans)?;
+        let mut forced_rebuild = HashSet::new();
+        if !self.lazy_beans.is_empty() {
+            self.prepare_lazy_dependencies(reuse.as_ref(), &mut forced_rebuild);
+        }
+
         // ── Dev-reload partial rebuild: harvest reusable material ───────
         // Beans targeted by a decorator fill are excluded from reuse: their
         // `DecoSlot` is a `OnceLock` already set on the old instance, so a
         // refill against the new graph would silently no-op and leave stale
         // interceptor sets. They rebuild (fresh slot, fresh fill) instead.
-        let deco_targets: HashSet<TypeId> = self.deco_fills.iter().map(|(t, _)| *t).collect();
+        forced_rebuild.extend(self.deco_fills.iter().map(|(t, _)| *t));
         // A decorator target cannot keep its old OnceLock-backed slot. Any
         // bean that captured that target (directly or transitively) must also
         // rebuild, otherwise the new context would expose a fresh target while
         // a reused dependent still held a clone of the previous instance.
-        let mut forced_rebuild = deco_targets.clone();
         // Same argument for volatile registrations (the plugin group node and
         // its per-provision projections): their factories re-run every cycle by
         // design, so the new context exposes a FRESH plugin bean while any
@@ -72,7 +133,7 @@ impl BeanRegistry {
                 .chain(
                     self.lazy_beans
                         .iter()
-                        .map(|reg| (reg.type_id, &reg.dependencies)),
+                        .map(|reg| (reg.eager.type_id, &reg.eager.dependencies)),
                 )
             {
                 if !forced_rebuild.contains(&type_id)
@@ -138,17 +199,9 @@ impl BeanRegistry {
         let disposer_builders = std::mem::take(&mut self.disposers);
         let deco_fills = std::mem::take(&mut self.deco_fills);
 
-        // Resolve default/alternative beans: remove overridable registrations
-        // that have been superseded by a later registration of the same TypeId.
-        Self::resolve_alternatives(&mut self.beans);
-        Self::resolve_alternatives(&mut self.lazy_beans);
-
         let bean_count = self.beans.len();
-        let lazy_type_ids: HashSet<TypeId> = self.lazy_beans.iter().map(|lr| lr.type_id).collect();
-
-        // Check for duplicates before any construction.
-        Self::check_for_duplicates(&self.beans, &entries, &self.plugin_owners)?;
-        Self::check_for_lazy_duplicates(&self.lazy_beans, &entries, &self.beans)?;
+        let lazy_type_ids: HashSet<TypeId> =
+            self.lazy_beans.iter().map(|lr| lr.eager.type_id).collect();
 
         // ── Config validation, aggregated across every declaring host ────
         //
@@ -237,7 +290,7 @@ impl BeanRegistry {
             let eager_ids: HashSet<TypeId> =
                 ctx.base.keys().chain(ctx.overlay.keys()).copied().collect();
 
-            for lazy_reg in &self.lazy_beans {
+            for lazy_reg in self.lazy_beans.iter().map(|lazy| &lazy.eager) {
                 for (dep_id, dep_name) in &lazy_reg.dependencies {
                     if !eager_ids.contains(dep_id) && !lazy_type_ids.contains(dep_id) {
                         return Err(BeanError::MissingDependency {
@@ -252,6 +305,7 @@ impl BeanRegistry {
             let lazy_keys: Vec<_> = self
                 .lazy_beans
                 .iter()
+                .map(|lazy| &lazy.eager)
                 .flat_map(|reg| {
                     // Only `Required` keys are presence-validated.
                     reg.config_keys
@@ -265,32 +319,19 @@ impl BeanRegistry {
                 ctx.try_get::<crate::config::R2eConfig>().as_ref(),
             )?;
 
-            // Build lazy slots from the fully resolved context.
-            // Use a shared, mutable map so snapshots can resolve lazy-to-lazy deps.
-            let lazy_slots: Arc<RwLock<HashMap<TypeId, Arc<dyn crate::di::lazy::LazyResolve>>>> =
-                Arc::new(RwLock::new(HashMap::new()));
-            ctx = ctx.with_lazy_slots(Arc::clone(&lazy_slots));
-            for lazy_reg in self.lazy_beans {
-                // Dev-reload partial rebuild: an unchanged lazy bean keeps
-                // its previous slot `Arc` — including any already-resolved
-                // value inside it — instead of getting a fresh slot.
-                if let Some(plan) = &reuse
-                    && plan.unchanged.contains(&lazy_reg.type_id)
-                        && !forced_rebuild.contains(&lazy_reg.type_id)
-                        && let Some(slot) = plan.old_ctx.lazy_slot(lazy_reg.type_id) {
-                            lazy_slots
-                                .write()
-                                .expect("Lazy slots lock poisoned")
-                                .insert(lazy_reg.type_id, slot);
-                            continue;
-                        }
-                let snapshot = ctx.clone();
-                let slot = (lazy_reg.slot_factory)(snapshot);
-                lazy_slots
-                    .write()
-                    .expect("Lazy slots lock poisoned")
-                    .insert(lazy_reg.type_id, slot);
+            // Slots receive the current context on first use. Unused factories
+            // hold no reference back to this map or a previous reload cycle.
+            let mut slots = HashMap::with_capacity(self.lazy_beans.len());
+            for lazy in self.lazy_beans {
+                let tid = lazy.eager.type_id;
+                let slot = reuse
+                    .as_ref()
+                    .filter(|plan| plan.unchanged.contains(&tid) && !forced_rebuild.contains(&tid))
+                    .and_then(|plan| plan.old_ctx.lazy_slot(tid))
+                    .unwrap_or_else(lazy.slot_factory);
+                slots.insert(tid, slot);
             }
+            ctx = ctx.with_lazy_slots(Arc::new(slots));
         }
 
         // Materialize pre-destroy disposers against the fully resolved graph and

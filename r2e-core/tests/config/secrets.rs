@@ -331,3 +331,16 @@ fn unclosed_nested_placeholder_is_an_error() {
     let err = resolve("${TEST_R2E_1472_UNSET:${OTHER}").unwrap_err();
     assert!(matches!(&err, ConfigError::Load(msg) if msg.contains("Unclosed placeholder")));
 }
+
+#[test]
+fn placeholder_errors_keep_the_diagnostic_without_echoing_the_config_value() {
+    let _env = crate::support::env_lock();
+    crate::support::set_env("TEST_R2E_LOOP", "${TEST_R2E_LOOP}");
+    let cycle = resolve("db://private-value@${TEST_R2E_LOOP}").unwrap_err();
+    crate::support::remove_env("TEST_R2E_LOOP");
+    assert!(cycle.to_string().contains("TEST_R2E_LOOP -> TEST_R2E_LOOP"));
+    assert!(!cycle.to_string().contains("private-value"));
+    let malformed = resolve("${KEY:private-value").unwrap_err();
+    assert!(malformed.to_string().contains("Unclosed placeholder"));
+    assert!(!malformed.to_string().contains("private-value"));
+}

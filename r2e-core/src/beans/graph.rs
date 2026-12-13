@@ -105,8 +105,19 @@ impl BeanRegistry {
             .contains_key(&type_id)
             .then_some(None)
             .into_iter()
-            .chain(beans.iter().filter(|r| r.type_id == type_id).map(|r| r.owner))
-            .chain(lazy_beans.iter().filter(|r| r.type_id == type_id).map(|r| r.owner))
+            .chain(
+                beans
+                    .iter()
+                    .filter(|r| r.type_id == type_id)
+                    .map(|r| r.owner),
+            )
+            .chain(
+                lazy_beans
+                    .iter()
+                    .map(|r| &r.eager)
+                    .filter(|r| r.type_id == type_id)
+                    .map(|r| r.owner),
+            )
             .map(super::error::owner_label)
             .collect()
     }
@@ -145,7 +156,8 @@ impl BeanRegistry {
     ) -> Result<(), BeanError> {
         let eager_ids: HashSet<TypeId> = beans.iter().map(|r| r.type_id).collect();
         let mut seen: HashSet<TypeId> = HashSet::new();
-        for reg in lazy_beans {
+        for lazy in lazy_beans {
+            let reg = &lazy.eager;
             if entries.contains_key(&reg.type_id)
                 || eager_ids.contains(&reg.type_id)
                 || !seen.insert(reg.type_id)

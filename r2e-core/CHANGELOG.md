@@ -115,6 +115,25 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Fixed
 
+- Eager constructors can now depend on lazy beans, including transitive
+  async dependencies. A failed constructor in that chain returns a
+  `BeanBuild` error. Unused lazy slots no longer keep the graph alive.
+- The injected `ShutdownToken` now signals an aborted start even when worker
+  validation or listener setup fails before the first lifecycle hook runs.
+  A controller `#[post_construct]` error also signals synchronous plugin
+  shutdown hooks, as an `#[on_start]` error already did.
+- Live config writers now advance versions atomically. A concurrent error
+  report can no longer overwrite a newer value with an older snapshot.
+- Under `dev-reload`, stopped graphs get fresh shutdown tokens and edits to
+  typed settings reach their transitive consumers. Existing live handles
+  follow pin changes. A rejected build restores the preceding boot config,
+  pins and live values while preserving newer writes to unpinned keys.
+- Unclosed placeholders and reference cycles no longer echo the containing
+  config value in error messages.
+
+- A streaming `WsWriter` now checks for a claimed close under the socket
+  lock. This prevents a cancelled send from taking the wake-up needed to
+  finish the read half's close reply on a busy connection.
 - `WsStream::next` and `WsReader::next` are cancel-safe for the peer's close
   frame and for the receive error of an oversized message (#1655): it is
   parked before the bounded wait for the answer (the close reply, the `1009`)

@@ -1276,3 +1276,33 @@ async fn a_failing_app_producer_names_no_module() {
         )
     );
 }
+
+#[r2e_core::test]
+async fn forward_module_imports_share_the_pinned_private_provider() {
+    use r2e_core::type_list::BeanAccess;
+    let app = r2e_core::AppBuilder::new()
+        .override_bean(UserRepo {
+            pool: DbPool("pinned"),
+        })
+        .register_modules::<(OrderModule, UserModule)>()
+        .provide(DbPool("production"))
+        .try_build_state()
+        .await
+        .unwrap();
+    assert_eq!(app.state().get::<DbPool>().0, "production");
+    assert!(app.state().bean::<UserRepo>().is_none());
+    assert_eq!(
+        app.bean_context().as_ref().get::<UserRepo>().pool.0,
+        "pinned"
+    );
+    assert_eq!(
+        app.state().get::<OrderService>().users.repo.pool.0,
+        "pinned"
+    );
+    let router = app.build();
+    for (path, expected) in [("/admin", "admin:pinned"), ("/orders", "orders for pinned")] {
+        let (status, body) = get(&router, path).await;
+        assert_eq!(status, r2e_core::http::StatusCode::OK);
+        assert_eq!(body, expected);
+    }
+}

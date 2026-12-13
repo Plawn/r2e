@@ -294,3 +294,106 @@ async fn lazy_bean_optional_config_key_absent_is_fine() {
     reg.register::<LazyCfgOptional>();
     assert!(reg.resolve().await.is_ok());
 }
+
+#[r2e_core::test]
+async fn unused_lazy_slots_release_the_graph_on_drop() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let weak = Arc::downgrade(&calls);
+    let mut reg = BeanRegistry::new();
+    reg.provide(Probe { calls });
+    reg.register::<LazyCounter>();
+    reg.register::<LazyOuter>();
+    let ctx = reg.resolve().await.unwrap();
+    let snapshot = ctx.clone();
+    drop(ctx);
+    assert_eq!(snapshot.get::<Probe>().calls.load(Ordering::SeqCst), 0);
+    drop(snapshot);
+    assert!(weak.upgrade().is_none(), "unused slots retained the graph");
+}
+
+#[derive(Clone)]
+struct DeferredSource(Arc<AtomicUsize>);
+
+#[r2e_core::prelude::bean(lazy)]
+impl DeferredSource {
+    async fn new(probe: Probe) -> Self {
+        probe.calls.fetch_add(1, Ordering::SeqCst);
+        Self(probe.calls)
+    }
+}
+
+#[derive(Clone)]
+struct DeferredMiddle(DeferredSource);
+
+#[r2e_core::prelude::bean(lazy)]
+impl DeferredMiddle {
+    fn new(source: DeferredSource) -> Self {
+        Self(source)
+    }
+}
+
+#[derive(Clone)]
+struct EagerReader(DeferredMiddle);
+
+#[r2e_core::prelude::bean]
+impl EagerReader {
+    fn new(middle: DeferredMiddle) -> Self {
+        Self(middle)
+    }
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn eager_reader_resolves_transitive_lazy_dependencies_once() {
+    use r2e_core::type_list::BeanAccess;
+    let calls = Arc::new(AtomicUsize::new(0));
+    let app = r2e_core::AppBuilder::new()
+        .register::<EagerReader>()
+        .register::<DeferredSource>()
+        .register::<DeferredMiddle>()
+        .provide(Probe {
+            calls: calls.clone(),
+        })
+        .try_build_state()
+        .await
+        .unwrap();
+    let EagerReader(DeferredMiddle(DeferredSource(captured))) = app.state().get::<EagerReader>();
+    assert!(Arc::ptr_eq(&calls, &captured));
+    assert!(Arc::ptr_eq(
+        &calls,
+        &app.bean_context().as_ref().get::<DeferredSource>().0
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[derive(Clone)]
+struct Unavailable;
+
+#[r2e_core::prelude::bean(lazy)]
+impl Unavailable {
+    async fn new() -> Result<Self, std::io::Error> {
+        Err(std::io::Error::other("source unavailable"))
+    }
+}
+
+#[derive(Clone)]
+struct NeedsSource;
+
+#[r2e_core::prelude::bean]
+impl NeedsSource {
+    fn new(_source: Unavailable) -> Self {
+        Self
+    }
+}
+
+#[r2e_core::test]
+async fn eager_dependency_reports_the_lazy_constructor_error_at_boot() {
+    let mut reg = BeanRegistry::new();
+    reg.register::<NeedsSource>();
+    reg.register_async::<Unavailable>();
+    let error = reg.resolve().await.unwrap_err();
+    let BeanError::BeanBuild { bean, source, .. } = error else {
+        panic!("unexpected failure: {error}");
+    };
+    assert_eq!(bean, type_name::<Unavailable>());
+    assert_eq!(source.to_string(), "source unavailable");
+}
