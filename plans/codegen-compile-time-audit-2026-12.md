@@ -3,8 +3,31 @@
 The first change landed in [provision_index.rs](../r2e-core/src/type_list/provision_index.rs).
 It keeps the eight-slot index from #167 and moves slot selection onto
 the tuple alone. The [DI reference](../docs/claude/di-compile-time.md)
-records the measurements on the integrated code. The figures below are
-from the original experiments in temporary copies of `7c1abd35`.
+records the measurements on the integrated code. Sections 1–3 describe
+the original experiments in temporary copies of `7c1abd35`.
+
+## Combined results, 2026-12-14
+
+These are median downstream `cargo check` times using the method below.
+The baseline `c3926c95` already includes the bean graph optimization.
+P1 shares HTTP metadata helpers. P2 also indexes controller dependencies.
+
+| Consumer | Baseline | P1 | P1 + P2 | Total reduction |
+|---|---:|---:|---:|---:|
+| 100 controllers × 1 GET | 1.426 s | 1.050 s | 1.014 s | 29% |
+| 1 controller × 100 GETs | 0.824 s | 0.628 s | 0.619 s | 25% |
+| 20 controllers × 5 GETs with path and JSON | 1.054 s | 0.883 s | 0.858 s | 19% |
+| 250 provisions, 50 controllers, no injection | 1.148 s | 0.964 s | 0.975 s | 15% |
+| Same, one shared bean | 1.165 s | 0.974 s | 0.967 s | 17% |
+| Same, 50 distinct beans | 1.559 s | 1.350 s | 1.078 s | 31% |
+
+P2 saves another 20% over P1 when controllers inject every fifth bean.
+With no injection or one shared bean the difference is within run-to-run
+variation. The combined figures come from recompiling each scenario.
+
+On the workspace example, three runs of `cargo check --locked -p example-app --lib`
+per variant gave medians of **1.190 s → 1.088 s → 1.201 s** (baseline,
+P1 + P2, baseline restored). This is about 9% faster with warm dependencies.
 
 ## What was measured
 
@@ -120,7 +143,7 @@ cargo test -p r2e-compile-tests --test compile_tests -- compile_fail
 
 ## 2. Share the HTTP metadata implementation
 
-[controller_impl.rs](../r2e-macros/src/codegen/controller_impl.rs) emits
+[controller_impl.rs](../r2e-macros/src/codegen/controller_impl.rs) used to emit
 `__r2e_route_params` once per controller, local probe types and trait
 implementations for individual signatures, and a loop to collect and
 deduplicate rejection kinds per route. This work appears even in a
@@ -151,18 +174,17 @@ with the app's own feature set took **1.203 s → 1.118 s → 1.196 s**
 (baseline, shared metadata, baseline restored). The observed improvement
 was about 7%. The example combines other work with HTTP code generation.
 
-**Release constraint.** Generated calls to new core helpers change the
-macro/core contract. The comment at `route_params_helper` explains why
-this code is currently emitted locally. Coordinate the breaking macro
-release and direct consumer pins per the repository policy. Verify
-metadata equality for prefixes, placeholders, deduplication order,
-custom schemas, identity, validation, SSE and WS before shipping.
+**P1 implementation.** [Shared helpers](../r2e-core/src/di/meta/codegen.rs)
+handle HTTP, SSE and WebSocket metadata. Generated code still resolves
+probes at each concrete type and computes the prefixed path once. The
+new calls change the macro/core contract. Coordinate the breaking macro
+release and direct consumer pins per the repository policy.
 
 ## 3. Index controller dependency checks separately
 
 [RegisterController](../r2e-core/src/builder/registration.rs) checks
 `C::Deps: AllSatisfied<T, DepIdx>`. In [type_list.rs](../r2e-core/src/type_list.rs)
-`BeanState<L>` forwards `Contains` to the ordinary recursive HList.
+`BeanState<L>` originally forwarded `Contains` to the ordinary recursive HList.
 The benchmark provides 250 different unit structs and registers 50
 controllers with a single GET each. The experiment indexed the HList
 in blocks of eight for `BeanState` membership only.
@@ -173,11 +195,11 @@ in blocks of eight for `BeanState` membership only.
 | Same first-provided type | 1.150 s | 1.135 s |
 | Distinct types, every fifth provision | 1.527 s | 1.219 s |
 
-This helps when controllers consume many distinct types. Changing the
-blanket `BeanState` implementation can break explicit `Here` / `There`
-witnesses and custom lists. Prefer a separate design review for indexing
-only the registration proof. Keep `HasBean`, `state.get()`, extractor
-witnesses and runtime layout intact.
+**P2 implementation.** `StateBlock` preserves explicit `Here` / `There`
+witnesses while checking eight slots per step. `HasBean`, `state.get()`,
+extractor witnesses and runtime layout are unchanged. Generic helpers
+that relied on forwarding from `L: Contains<T, I>` and custom lists need
+the [updated bounds](../docs/migration/di-provision-index.md#controller-and-service-dependencies).
 
 ## Lower priority
 

@@ -75,9 +75,10 @@ the state model.
   request — O(N) in the width of the graph. The wrapper makes it one refcount
   bump (task #992, `docs/claude/hot-path-clone-audit.md`). It forwards
   `HasBean<T, Idx>` (index witness intact — so `state.get::<T>()` is still one
-  pointer deref plus a constant field offset, no `TypeId` lookup), `Contains`
-  (so every `AllSatisfied<StateType, _>` bound sees through it), `BeanLookup`,
-  and `Deref<Target = L>`. `BeanAccess::get` comes free from its blanket impl.
+  pointer deref plus a constant field offset, no `TypeId` lookup), `BeanLookup`
+  and `Deref<Target = L>`. `Contains` uses `<L as ProvisionIndex>::Index` to
+  verify controller and service dependencies in blocks of eight with the
+  same HList witnesses. `BeanAccess::get` comes free from its blanket impl.
   Nothing in `r2e-macros` changed: the generated extractor and the
   `Controller<S, W>` impl were already state-generic.
 - **`build_state()`** takes no type arguments: it materializes `P` into the HList

@@ -78,12 +78,6 @@ pub fn generate_controller_impl(def: &RoutesImplDef) -> TokenStream {
     // type inference issues with empty vec![].
     let register_meta_stmts = {
         let mut stmts = Vec::new();
-        if !(route_metadata_items.is_empty()
-            && sse_metadata_items.is_empty()
-            && ws_metadata_items.is_empty())
-        {
-            stmts.push(route_params_helper(&r2e_core_path()));
-        }
         if !route_metadata_items.is_empty() {
             stmts.push(quote! { __registry.extend(vec![#(#route_metadata_items),*]); });
         }
@@ -297,8 +291,7 @@ fn generate_route_metadata(
             }
             let roles: Vec<_> = role_strs.iter().map(|r| quote! { #r.to_string() }).collect();
 
-            let params_expr =
-                params_expr(&rm.member.fn_item.sig, None, meta_mod, &rm.path, &krate);
+            let params_expr = params_expr(&rm.member.fn_item.sig, None, &krate);
             let request = super::handlers::RequestParams::route(rm);
             let extracted = request.owned();
             let body = extract_body_info(&extracted, request.last_consumes_body, &rm.method);
@@ -353,17 +346,15 @@ fn generate_route_metadata(
 
             quote! {
                 {
-                    let __params: Vec<#krate::di::meta::ParamInfo> = #params_expr;
+                    let __path = #krate::di::meta::codegen::route_path(#meta_mod::PATH_PREFIX, #route_path_str);
+                    let __params = #params_expr;
                     let __body: Option<#krate::di::meta::__BodyProbeResult> = #body_probe;
                     let __kinds: Vec<#krate::RejectionKind> = #kinds_expr;
                     // `None`: the return type has no `ResponseBodySchema` impl
                     // (or is opaque) → unmapped. `Some(vec![])`: no body.
                     let __response: Option<Vec<#krate::di::meta::ResponseContent>> = #response_probe;
                     #krate::di::meta::RouteInfo {
-                        path: match #meta_mod::PATH_PREFIX {
-                            Some(__prefix) => format!("{}{}", __prefix, #route_path_str),
-                            None => #route_path_str.to_string(),
-                        },
+                        path: __path,
                         method: #method.to_string(),
                         operation_id: #op_id.to_string(),
                         summary: #summary_token,
@@ -373,11 +364,7 @@ fn generate_route_metadata(
                         } else {
                             None
                         },
-                        request_body: __body.map(|__b| #krate::di::meta::RequestBody {
-                            content_type: __b.content_type.to_string(),
-                            schema: __b.schema,
-                            required: #body_required,
-                        }),
+                        request_body: #krate::di::meta::codegen::request_body(__body, #body_required),
                         response_status: #status_code,
                         response_unmapped: if __response.is_none() {
                             #response_unmapped_token
@@ -530,55 +517,32 @@ fn rejection_kinds_expr(
     } else {
         quote! { #meta_mod::HAS_STRUCT_IDENTITY }
     };
-    let validate_probes: Vec<TokenStream> = extracted
+    let validate_probes = extracted
         .iter()
-        .map(|pt| {
-            let ty = validation_target_type(&pt.ty);
-            quote! {
-                {
-                    struct __ValidateProbe<T>(::core::marker::PhantomData<T>);
-                    trait __NoValidate {
-                        fn __validates(&self) -> bool { false }
-                    }
-                    impl<T> __NoValidate for &__ValidateProbe<T> {}
-                    impl<T: #krate::web::validation::Validate> __ValidateProbe<T>
-                    where
-                        T::Context: Default,
-                    {
-                        fn __validates(&self) -> bool { true }
-                    }
-                    #[allow(unused_imports)]
-                    use __NoValidate as _;
-                    if (&__ValidateProbe::<#ty>(::core::marker::PhantomData)).__validates() {
-                        __kinds.push(#krate::RejectionKind::Validation);
-                    }
-                }
-            }
-        })
-        .collect();
+        .map(|pt| metadata_probe(&validation_target_type(&pt.ty), "validates"));
 
     quote! {
-        {
-            let mut __kinds: Vec<#krate::RejectionKind> = vec![#(#statics),*];
-            for __p in &__params {
-                __kinds.push(match __p.location {
-                    #krate::di::meta::ParamLocation::Path => #krate::RejectionKind::InvalidPath,
-                    #krate::di::meta::ParamLocation::Query => #krate::RejectionKind::InvalidQuery,
-                    #krate::di::meta::ParamLocation::Header => #krate::RejectionKind::InvalidHeader,
-                });
-            }
-            if #struct_identity {
-                __kinds.push(#krate::RejectionKind::Unauthenticated);
-            }
-            #(#validate_probes)*
-            if let Some(__b) = &__body {
-                __kinds.extend(__b.rejection_kinds.iter().copied());
-            }
-            let mut __seen = ::std::collections::HashSet::new();
-            __kinds.retain(|__k| __seen.insert(*__k));
-            __kinds
-        }
+        #krate::di::meta::codegen::rejection_kinds(
+            vec![#(#statics),*],
+            &__params,
+            #struct_identity,
+            false #(|| #validate_probes)*,
+            __body.as_ref(),
+        )
     }
+}
+
+/// Keep the autoref call at the concrete type site. A generic helper
+/// without the relevant bound would always select the fallback.
+fn metadata_probe(ty: &syn::Type, method: &str) -> TokenStream {
+    let krate = r2e_core_path();
+    // Extension traits in the caller's scope can also define e.g. body().
+    let method = format_ident!("__r2e_{}", method);
+    quote! {{
+        #[allow(unused_imports)]
+        use #krate::di::meta::codegen::Fallback as _;
+        (&#krate::di::meta::codegen::Probe::<#ty>::VALUE).#method()
+    }}
 }
 
 /// The `RouteInfo.params` expression for a handler signature.
@@ -601,13 +565,10 @@ fn rejection_kinds_expr(
 /// excluded) drops the WS socket parameter, which the upgrade supplies rather
 /// than an extractor.
 ///
-/// The expression calls `__r2e_route_params`, emitted once per metadata
-/// function by [`route_params_helper`].
+/// The caller binds `__path` once for both the parameters and RouteInfo.
 fn params_expr(
     sig: &syn::Signature,
     skip_param: Option<usize>,
-    meta_mod: &syn::Ident,
-    route_path: &str,
     krate: &TokenStream,
 ) -> TokenStream {
     let params: Vec<&syn::PatType> = sig
@@ -648,11 +609,7 @@ fn params_expr(
         {
             let mut __p: Vec<#krate::di::meta::ParamInfo> = Vec::new();
             #(#probe_blocks)*
-            let __path: String = match #meta_mod::PATH_PREFIX {
-                Some(__prefix) => format!("{}{}", __prefix, #route_path),
-                None => #route_path.to_string(),
-            };
-            __r2e_route_params(&__path, vec![#(#path_extractors),*], __p)
+            #krate::di::meta::codegen::route_params(&__path, vec![#(#path_extractors),*], __p)
         }
     }
 }
@@ -690,71 +647,6 @@ fn path_extractor_types(params: &[&syn::PatType], krate: &TokenStream) -> Vec<To
             }
         })
         .collect()
-}
-
-/// The `__r2e_route_params` function `params_expr` calls, emitted once at the
-/// top of the generated metadata function.
-///
-/// It lives in the expansion rather than in `r2e-core` so that this crate's
-/// output keeps compiling against every `r2e-core` that pins it (no codegen
-/// contract change).
-fn route_params_helper(krate: &TokenStream) -> TokenStream {
-    quote! {
-        fn __r2e_route_params(
-            __path: &str,
-            __extractors: Vec<Vec<(&str, Option<#krate::serde_json::Value>)>>,
-            __probed: Vec<#krate::di::meta::ParamInfo>,
-        ) -> Vec<#krate::di::meta::ParamInfo> {
-            use #krate::di::meta::{ParamInfo, ParamLocation};
-            // The template's placeholders, in order: `{name}` / `{*name}`.
-            let mut __names: Vec<&str> = Vec::new();
-            let mut __rest = __path;
-            while let Some(__open) = __rest.find('{') {
-                let __after = &__rest[__open + 1..];
-                let Some(__close) = __after.find('}') else { break };
-                let __name = __after[..__close].trim_start_matches('*');
-                if !__name.is_empty() && !__names.contains(&__name) {
-                    __names.push(__name);
-                }
-                __rest = &__after[__close + 1..];
-            }
-            // `Path<T>` deserializes every placeholder positionally, so only
-            // an extractor of the template's arity can type them.
-            let mut __types = __extractors
-                .into_iter()
-                .find(|__e| __e.len() == __names.len());
-            let mut __probed: Vec<Option<ParamInfo>> = __probed.into_iter().map(Some).collect();
-            let mut __out: Vec<ParamInfo> = Vec::with_capacity(__names.len() + __probed.len());
-            for (__i, __name) in __names.iter().enumerate() {
-                let __declared = __probed
-                    .iter_mut()
-                    .find(|__p| {
-                        __p.as_ref().is_some_and(|__p| {
-                            __p.name == *__name && __p.location == ParamLocation::Path
-                        })
-                    })
-                    .and_then(Option::take);
-                __out.push(__declared.unwrap_or_else(|| {
-                    let (__ty, __schema) = __types
-                        .as_mut()
-                        .map_or(("string", None), |__t| (__t[__i].0, __t[__i].1.take()));
-                    ParamInfo::new(*__name, ParamLocation::Path, __ty, true)
-                        .with_schema(__schema)
-                }));
-            }
-            // Everything else the `Params` structs declared, deduplicated by
-            // (name, location).
-            for __p in __probed.into_iter().flatten() {
-                if !__out
-                    .iter()
-                    .any(|__o| __o.name == __p.name && __o.location == __p.location)
-                {
-                    __out.push(__p);
-                }
-            }
-            __out
-        }
-    }
 }
 
 /// Unwrap generic wrapper types to get the inner type for metadata probing.
@@ -866,24 +758,7 @@ fn response_info(rm: &crate::model::types::RouteMethod) -> ResponseInfo {
 /// An autoref-specialization probe of `ty` for `ResponseBodySchema`:
 /// `Some(T::response_contents())` when implemented, `None` otherwise.
 fn response_probe_tokens(ty: &syn::Type) -> TokenStream {
-    let krate = r2e_core_path();
-    quote! {
-        {
-            struct __ResponseProbe<T>(::core::marker::PhantomData<T>);
-            trait __NoResponseSchema {
-                fn __contents(&self) -> Option<Vec<#krate::di::meta::ResponseContent>> { None }
-            }
-            impl<T> __NoResponseSchema for &__ResponseProbe<T> {}
-            impl<T: #krate::di::meta::ResponseBodySchema> __ResponseProbe<T> {
-                fn __contents(&self) -> Option<Vec<#krate::di::meta::ResponseContent>> {
-                    Some(<T as #krate::di::meta::ResponseBodySchema>::response_contents())
-                }
-            }
-            #[allow(unused_imports)]
-            use __NoResponseSchema as _;
-            (&__ResponseProbe::<#ty>(::core::marker::PhantomData)).__contents()
-        }
-    }
+    metadata_probe(ty, "response")
 }
 
 /// Render a `syn::Type` as a readable Rust type name for warning messages,
@@ -933,25 +808,9 @@ impl BodyInfo {
         match &self.ty {
             Some(ty) => {
                 let name = readable_type(ty);
-                let krate = r2e_core_path();
+                let is_params = metadata_probe(ty, "is_params");
                 quote! {
-                    {
-                        struct __ParamsProbe<T>(::core::marker::PhantomData<T>);
-                        trait __NotParams {
-                            fn __is_params(&self) -> bool { false }
-                        }
-                        impl<T> __NotParams for &__ParamsProbe<T> {}
-                        impl<T: #krate::web::params::ParamsMetadata> __ParamsProbe<T> {
-                            fn __is_params(&self) -> bool { true }
-                        }
-                        #[allow(unused_imports)]
-                        use __NotParams as _;
-                        if (&__ParamsProbe::<#ty>(::core::marker::PhantomData)).__is_params() {
-                            None
-                        } else {
-                            Some(#name.to_string())
-                        }
-                    }
+                    if #is_params { None } else { Some(#name.to_string()) }
                 }
             }
             None => quote! { None },
@@ -963,30 +822,9 @@ impl BodyInfo {
     /// framework's `Json`, `Bytes`, `String`, `Form`, `Multipart`,
     /// `TypedMultipart` and any custom extractor), `None` otherwise.
     fn probe_expr(&self) -> TokenStream {
-        let Some(ty) = &self.ty else {
-            return quote! { None };
-        };
-        let krate = r2e_core_path();
-        quote! {
-            {
-                struct __BodyProbe<T>(::core::marker::PhantomData<T>);
-                trait __NoBodySchema {
-                    fn __body(&self) -> Option<#krate::di::meta::__BodyProbeResult> { None }
-                }
-                impl<T> __NoBodySchema for &__BodyProbe<T> {}
-                impl<T: #krate::di::meta::RequestBodySchema> __BodyProbe<T> {
-                    fn __body(&self) -> Option<#krate::di::meta::__BodyProbeResult> {
-                        Some(#krate::di::meta::__BodyProbeResult {
-                            content_type: <T as #krate::di::meta::RequestBodySchema>::content_type(),
-                            schema: <T as #krate::di::meta::RequestBodySchema>::body_schema(),
-                            rejection_kinds: <T as #krate::di::meta::RequestBodySchema>::rejection_kinds(),
-                        })
-                    }
-                }
-                #[allow(unused_imports)]
-                use __NoBodySchema as _;
-                (&__BodyProbe::<#ty>(::core::marker::PhantomData)).__body()
-            }
+        match &self.ty {
+            Some(ty) => metadata_probe(ty, "body"),
+            None => quote! { None },
         }
     }
 }
@@ -1484,7 +1322,7 @@ fn emit_streaming_route_info(
 ) -> TokenStream {
     let krate = r2e_core_path();
     let op_id = format!("{}_{}", controller_name, sig.ident);
-    let params_expr = params_expr(sig, ws_param, meta_mod, path, &krate);
+    let params_expr = params_expr(sig, ws_param, &krate);
     let roles_tokens: Vec<_> = roles.iter().map(|r| quote! { #r.to_string() }).collect();
     let kinds_expr = rejection_kinds_expr(static_kinds, anonymous, extracted, meta_mod);
 
@@ -1497,24 +1335,18 @@ fn emit_streaming_route_info(
 
     quote! {
         {
-            let __params: Vec<#krate::di::meta::ParamInfo> = #params_expr;
+            let __path = #krate::di::meta::codegen::route_path(#meta_mod::PATH_PREFIX, #path);
+            let __params = #params_expr;
             let __body: Option<#krate::di::meta::__BodyProbeResult> = #body_probe;
             let __kinds: Vec<#krate::RejectionKind> = #kinds_expr;
             #krate::di::meta::RouteInfo {
-                path: match #meta_mod::PATH_PREFIX {
-                    Some(__prefix) => format!("{}{}", __prefix, #path),
-                    None => #path.to_string(),
-                },
+                path: __path,
                 method: "GET".to_string(),
                 operation_id: #op_id.to_string(),
                 summary: Some(#summary.to_string()),
                 description: #description_token,
                 request_body_unmapped: if __body.is_none() { #body_unmapped } else { None },
-                request_body: __body.map(|__b| #krate::di::meta::RequestBody {
-                    content_type: __b.content_type.to_string(),
-                    schema: __b.schema,
-                    required: #body_required,
-                }),
+                request_body: #krate::di::meta::codegen::request_body(__body, #body_required),
                 response_status: 200,
                 response_unmapped: None,
                 response_contents: #response_contents,

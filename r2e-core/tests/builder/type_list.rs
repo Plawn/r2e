@@ -193,8 +193,7 @@ fn bean_state_delegates_bean_lookup() {
 #[test]
 fn all_satisfied_holds_against_the_wrapped_state_type() {
     // Controller `Deps`, gRPC/MCP service registration and module checks are
-    // all `AllSatisfied<StateType, _>` bounds — they must see through the
-    // wrapper, which is what the delegated `Contains` impl buys.
+    // all `AllSatisfied<StateType, _>` bounds against the wrapped state.
     fn assert_satisfied<Reqs, S, W>()
     where
         Reqs: AllSatisfied<S, W>,
@@ -203,6 +202,53 @@ fn all_satisfied_holds_against_the_wrapped_state_type() {
     type State = BeanState<HCons<Alpha, HCons<Beta, HCons<Gamma, HNil>>>>;
     assert_satisfied::<TCons<Gamma, TCons<Alpha, TNil>>, State, _>();
     assert_satisfied::<TNil, State, _>();
+}
+
+#[test]
+fn indexed_state_preserves_the_exact_hlist_witness_for_every_position() {
+    use r2e_core::type_list::Contains;
+
+    // The dependency proof and the field access must infer the SAME
+    // Here/There witness, including after skipping a whole block.
+    fn check<S, T, I>()
+    where
+        S: Contains<T, I> + HasBean<T, I>,
+    {
+    }
+
+    type Eight<T> = HCons<
+        u8,
+        HCons<u16, HCons<u32, HCons<u64, HCons<i8, HCons<i16, HCons<i32, HCons<i64, T>>>>>>>,
+    >;
+    type State = BeanState<Eight<HCons<Alpha, HNil>>>;
+    check::<State, u8, _>();
+    check::<State, u16, _>();
+    check::<State, u32, _>();
+    check::<State, u64, _>();
+    check::<State, i8, _>();
+    check::<State, i16, _>();
+    check::<State, i32, _>();
+    check::<State, i64, _>();
+    check::<State, Alpha, _>();
+}
+
+#[test]
+fn custom_state_can_use_its_own_membership_proof() {
+    use r2e_core::type_list::{Contains, ProvisionIndex};
+
+    struct Custom;
+    struct Position;
+    impl Contains<Alpha, Position> for Custom {}
+    impl ProvisionIndex for Custom {
+        type Index = Self;
+    }
+
+    fn check<L, I>()
+    where
+        BeanState<L>: Contains<Alpha, I>,
+    {
+    }
+    check::<Custom, Position>();
 }
 
 #[tokio::test]

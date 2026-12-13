@@ -17,6 +17,12 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Breaking
 
+- Controller and service dependency checks on `BeanState<L>` now use
+  `L: ProvisionIndex` and `L::Index: Contains<T, I>`. Generic helpers can
+  bound `BeanState<L>: Contains<T, I>` directly. Custom lists can set
+  `type Index = Self`. Inferred builders, `Here` and `There` witnesses and
+  runtime access are unchanged. See the [migration guide](../docs/migration/di-provision-index.md#controller-and-service-dependencies).
+
 - `BeanError::DuplicateBean` and `BeanError::BeanBuild` gain a field each, so
   bean-graph diagnostics name the feature module that owns the bean (#1492):
   - `DuplicateBean { type_name: String, owners: Vec<String> }` — one rendered
@@ -90,6 +96,10 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   boundary). Without the call the frame is unchanged.
 
 ### Changed
+
+- HTTP, SSE and WebSocket routes share the implementation of parameter
+  metadata, schema probes and rejection collection across controllers.
+  This reduces the code that applications compile for each route.
 
 - Faster compile-time dependency checks for large bean graphs. `build_state()`
   and `try_build_state()` now resolve each slot within its eight-type tuple.

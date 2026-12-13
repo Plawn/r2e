@@ -31,6 +31,13 @@ target is downstream `cargo check` with dependencies already compiled.
    between 1 500 and 1 900 edges.
    Materialize the original `P` with `BuildHList`. Runtime sort, overrides,
    hooks, and controller access continue to use the existing paths.
+4. **Check controller and service dependencies on the materialized state.**
+   `BeanState<L>` uses `L::Index` for `Contains`. For each eight-cell run of
+   `HCons`, a `StateBlock` reuses the tuple's `HasSlot` checks. It consumes
+   eight `There` steps in one obligation when searching the next block.
+   The witnesses remain the same `Here` and `There<I>` used by `HasBean`.
+   Runtime access still reads the original HList. See the
+   [generic bounds and custom list migration](../migration/di-provision-index.md#controller-and-service-dependencies).
 
 ## Reproduce and verify
 

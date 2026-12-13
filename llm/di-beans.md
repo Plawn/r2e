@@ -1,7 +1,7 @@
 ---
 topic: di-beans
 features: core
-tokens: ~3900
+tokens: ~4000
 requires: core-concepts
 ---
 
@@ -42,6 +42,10 @@ need no bound on `R` (the result is `Registered<B::Provided, B::Deps, P, R, Mods
 Helpers that finish a generic builder use
 `P: BuildHList + ProvisionIndex` and `R: AllGroupsSatisfied<P::Index, W>`.
 Import these traits from `r2e::type_list` and let concrete chains infer `W`.
+For controller or service dependencies, bound the wrapped state directly
+with `BeanState<L>: Contains<T, I>` or `Deps: AllSatisfied<BeanState<L>, W>`.
+A custom list wrapped in `BeanState` needs `ProvisionIndex` for these checks.
+Use `type Index = Self` to reuse its own `Contains` implementations.
 
 ### Three bean kinds, one `register()`
 

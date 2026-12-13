@@ -346,6 +346,17 @@ struct SecuredController {
 
 #[routes]
 impl SecuredController {
+    #[post("/import/{id}")]
+    async fn import(
+        &self,
+        _id: Path<u32>,
+        _query: Query<Validated>,
+        _filter: Filter,
+        _body: CsvBody,
+    ) -> &'static str {
+        "ok"
+    }
+
     #[get("/me")]
     async fn me(&self) -> &'static str {
         "ok"
@@ -654,6 +665,25 @@ fn struct_identity_is_unauthenticated_except_anonymous() {
             RejectionKind::Unauthenticated,
             RejectionKind::Internal
         ])
+    );
+}
+
+#[test]
+fn metadata_merges_static_and_probed_kinds_in_first_seen_order() {
+    use RejectionKind::*;
+    // Both Query and the derived Filter contribute InvalidQuery.
+    let route = route!(SecuredController, "/secured/import/{id}");
+    assert_eq!(
+        route.rejection_kinds,
+        vec![
+            Internal,
+            InvalidPath,
+            InvalidQuery,
+            Unauthenticated,
+            Validation,
+            UnsupportedMediaType,
+            MalformedBody,
+        ]
     );
 }
 

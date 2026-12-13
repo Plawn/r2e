@@ -5,6 +5,9 @@ use crate::error::{ErrorSchemaInfo, RejectionKind};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 
+#[doc(hidden)]
+pub mod codegen;
+
 /// A generic, type-erased metadata registry.
 ///
 /// Plugins register typed consumers via
