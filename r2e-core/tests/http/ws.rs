@@ -1551,6 +1551,135 @@ mod closing {
         unsplit_parked_close_is_released_by_shutdown(false).await;
     }
 
+    // ── the peer's close crossing a `WsWriter::close*` (#1655) ──
+
+    fn spin(micros: u64) {
+        let until = Instant::now() + Duration::from_micros(micros);
+        while Instant::now() < until {
+            std::hint::spin_loop();
+        }
+    }
+
+    /// One round: the write half closes (`with_code` picks `close_with`) and
+    /// the client sends its own close frame `gap` microseconds before
+    /// (`peer_first`) or after. With `streaming`, the write half was sending
+    /// frames until then. Returns what the client saw and what `close*` said.
+    async fn crossing_close_round(
+        with_code: bool,
+        streaming: bool,
+        peer_first: bool,
+        gap: u64,
+    ) -> (Ending, String) {
+        use tokio_tungstenite::tungstenite::protocol::CloseFrame as ClientCloseFrame;
+        let go = std::sync::Arc::new(tokio::sync::Notify::new());
+        let fire = go.clone();
+        let said = std::sync::Arc::new(std::sync::Mutex::new(String::new()));
+        let say = said.clone();
+        let (client, done) = connect(None, WsStream::new, move |ws| {
+            let go = go.clone();
+            let say = say.clone();
+            async move {
+                let (mut writer, mut reader) = ws.split();
+                let reading = r2e_core::rt::spawn(async move {
+                    while let Some(Ok(message)) = reader.next().await {
+                        if matches!(message, Message::Close(_)) {
+                            break;
+                        }
+                    }
+                });
+                let wait = go.notified();
+                tokio::pin!(wait);
+                while streaming {
+                    tokio::select! {
+                        biased;
+                        _ = &mut wait => break,
+                        sent = writer.send_binary(vec![0u8; 64 * 1024]) => {
+                            if sent.is_err() { break; }
+                        }
+                    }
+                }
+                if !streaming {
+                    wait.await;
+                }
+                let closed = if with_code {
+                    writer.close_with(4001, "server").await
+                } else {
+                    writer.close().await
+                };
+                *say.lock().unwrap() = match closed {
+                    Ok(()) => "Ok".to_string(),
+                    Err(error) => error.to_string(),
+                };
+                let _ = reading.await;
+                Ok(())
+            }
+        })
+        .await;
+        let (mut sink, stream) = client.split();
+        let reading = r2e_core::rt::spawn(read_to_the_end(stream));
+        tokio::time::sleep(Duration::from_millis(if streaming { 30 } else { 5 })).await;
+        let close = ClientMessage::Close(Some(ClientCloseFrame {
+            code: 1000.into(),
+            reason: "client".into(),
+        }));
+        if peer_first {
+            let _ = sink.send(close).await;
+            spin(gap);
+            fire.notify_one();
+        } else {
+            fire.notify_one();
+            spin(gap);
+            // Refused by the client's own socket when the server's close
+            // frame was read first: nothing crossed, the handshake is the
+            // server's.
+            let _ = sink.send(close).await;
+        }
+        let ending = reading.await.unwrap();
+        // The client is gone: a server still waiting for an answer sees the
+        // end of the stream instead of sitting out its budget.
+        drop(sink);
+        assert!(finished(done).await.is_ok());
+        let said = said.lock().unwrap().clone();
+        (ending, said)
+    }
+
+    async fn crossing_close(with_code: bool, streaming: bool) {
+        let mut tally = std::collections::BTreeMap::<String, usize>::new();
+        let mut lost = 0;
+        let mut rounds = 0;
+        for peer_first in [true, false] {
+            for gap in (0..400u64).step_by(4) {
+                let (ending, said) = crossing_close_round(with_code, streaming, peer_first, gap).await;
+                rounds += 1;
+                if matches!(ending, Ending::Lost(_)) {
+                    lost += 1;
+                }
+                *tally.entry(format!("{ending:?} / close* -> {said}")).or_default() += 1;
+            }
+        }
+        assert_eq!(lost, 0, "no closing handshake in {lost}/{rounds} rounds: {tally:#?}");
+    }
+
+    #[r2e_core::test]
+    async fn crossing_peer_close_and_writer_close_with_idle() {
+        crossing_close(true, false).await;
+    }
+
+    #[r2e_core::test]
+    async fn crossing_peer_close_and_writer_close_idle() {
+        crossing_close(false, false).await;
+    }
+
+    #[r2e_core::test]
+    async fn crossing_peer_close_and_writer_close_with_streaming() {
+        crossing_close(true, true).await;
+    }
+
+    #[r2e_core::test]
+    async fn crossing_peer_close_and_writer_close_streaming() {
+        crossing_close(false, true).await;
+    }
+
     // ── the answer reaches a socket that is busy, not dead (#1655) ──
 
     /// Read on the client until the session ends; the client never stops

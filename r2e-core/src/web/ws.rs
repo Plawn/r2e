@@ -946,6 +946,17 @@ impl SplitShared {
         self.flush().await
     }
 
+    /// Send a close frame of ours. When the socket refuses it — the peer's
+    /// close frame was read first — flush what is queued instead: the answer
+    /// to that frame, which nothing else would write.
+    async fn send_close(&self, frame: CloseFrame) -> Result<(), crate::http::Error> {
+        let sent = self.send(Message::Close(Some(frame))).await;
+        if sent.is_err() {
+            let _ = self.flush().await;
+        }
+        sent
+    }
+
     /// Flush, then send a close frame carrying no status code.
     async fn close(&self) -> Result<(), crate::http::Error> {
         std::future::poll_fn(|cx| Pin::new(&mut *self.socket()).poll_close(cx)).await
@@ -1070,10 +1081,7 @@ impl WsWriter {
         let shared = &*self.shared;
         let _ = crate::rt::timeout(SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT, async {
             if shared.claim_close()
-                && shared
-                    .send(Message::Close(Some(going_away_frame())))
-                    .await
-                    .is_ok()
+                && shared.send_close(going_away_frame()).await.is_ok()
             {
                 shared.await_read_side().await;
             }
@@ -1165,8 +1173,7 @@ impl WsWriter {
             code,
             reason: bound_close_reason(reason.into()).into(),
         };
-        self.close_handshake(shared.send(Message::Close(Some(frame))))
-            .await
+        self.close_handshake(shared.send_close(frame)).await
     }
 
     /// Write this session's close frame through `write` — the close is

@@ -121,6 +121,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   to be written, and a call dropped in that wait yields it on the next call —
   the answer itself may then stay unwritten. A `WsWriter` call that loses the
   socket to a close claimed meanwhile fails with `Closed`, not `Send`.
+  A `WsWriter::close_with` that crosses the peer's own close frame still
+  gets the answer to it written, so the peer sees a closing handshake.
 - An `Opaque` rejection re-wrapped by a non-passthrough envelope keeps the
   carried response's headers (#1527). A refusal built as a `Response` — say an
   identity extractor's `401` with a `WWW-Authenticate` challenge — used to
