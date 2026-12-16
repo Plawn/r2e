@@ -2,12 +2,16 @@ use r2e_core::plugin::{PluginBuildContext, PluginBuildError};
 use r2e_core::Plugin;
 
 use crate::multiplex::MultiplexService;
-use crate::registry::{GrpcServiceRegistry, RegisteredServices, ServedServices};
+use crate::registry::{DuplicateService, GrpcServiceRegistry, RegisteredServices, ServedServices};
 
-/// Transport mode for the gRPC server.
-#[derive(Debug, Clone)]
+/// Transport mode for the gRPC server — chosen by [`GrpcServer::on_port`] /
+/// [`GrpcServer::multiplexed`], readable by a dependent plugin through
+/// [`GrpcMarker::transport`].
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum GrpcTransport {
     /// Run gRPC on a separate port (e.g., HTTP on :3000, gRPC on :50051).
+    /// Carries the address as it was given to [`GrpcServer::on_port`] (not
+    /// resolved: `"127.0.0.1:0"` stays `:0`).
     SeparatePort(String),
     /// Multiplex gRPC and HTTP on a single port, using content-type detection.
     Multiplexed,
@@ -164,7 +168,10 @@ impl Plugin for GrpcServer {
             #[cfg(feature = "reflection")]
             self.reflection,
         );
-        let marker = GrpcMarker(served.clone());
+        let marker = GrpcMarker {
+            served: served.clone(),
+            transport: transport.clone(),
+        };
         #[cfg(feature = "web")]
         let grpc_web = self.grpc_web;
 
@@ -314,12 +321,40 @@ impl Plugin for GrpcServer {
     }
 }
 
-/// Marker type provided by `GrpcServer` plugin.
+/// The bean the `GrpcServer` plugin provides: proof that the plugin is
+/// installed, and a dependent plugin's handle on the gRPC server.
 ///
-/// This exists so the plugin can participate in the type-level provision list.
-/// Users don't need to reference it directly.
+/// Applications rarely name it. A **plugin** that ships gRPC services lists it
+/// in its `Deps` — which makes "`GrpcServer` is not installed" a compile error
+/// and orders the two builds — then adds its services with
+/// [`add_service`](Self::add_service) and reads the transport the application
+/// picked with [`transport`](Self::transport):
 ///
-/// **Unconstructible outside this crate** (the private field is deliberate):
+/// ```ignore
+/// impl Plugin for Connectors {
+///     type Provided = ();
+///     type Deps = (GrpcMarker,);
+///     type Config = ();
+///     type Controllers = ();
+///
+///     async fn build(
+///         self,
+///         (grpc,): Self::Deps,
+///         _config: Option<Self::Config>,
+///         _ctx: &mut PluginBuildContext,
+///     ) -> Result<Self::Provided, PluginBuildError> {
+///         if *grpc.transport() != GrpcTransport::Multiplexed {
+///             return Err("Connectors needs GrpcServer::multiplexed()".into());
+///         }
+///         grpc.add_service(ConnectorServer::<Impl>::NAME, None, |routes| {
+///             routes.add_service(ConnectorServer::new(Impl))
+///         })?;
+///         Ok(())
+///     }
+/// }
+/// ```
+///
+/// **Unconstructible outside this crate** (the private fields are deliberate):
 /// module `RequiredPlugins` are verified by checking a plugin's provisions
 /// against the provision list, so a marker anyone could `.provide(..)` would
 /// let `#[module(grpc_services(..))]` compile with no `GrpcServer` installed
@@ -327,18 +362,80 @@ impl Plugin for GrpcServer {
 /// "`grpc_services(..)` without `.plugin(GrpcServer::..)` is a compile error"
 /// exact rather than merely conventional.
 ///
-/// What it carries is the plugin's view of the registered services, which
+/// It also carries the plugin's view of the registered services, which
 /// `r2e-test` reads to call them in-process (`TestApp::grpc`).
 #[derive(Clone)]
-pub struct GrpcMarker(pub(crate) ServedServices);
+pub struct GrpcMarker {
+    served: ServedServices,
+    transport: GrpcTransport,
+}
 
 impl GrpcMarker {
+    /// Add an already-built tonic service to the gRPC server — the raw
+    /// counterpart of `register_grpc_service`, for a plugin that depends on
+    /// `GrpcMarker`.
+    ///
+    /// `name` is the gRPC service's full name (`NamedService::NAME`, e.g.
+    /// `greeter.Greeter`), `descriptor` its encoded file descriptor set for
+    /// reflection (if any), and `add` receives the accumulated
+    /// [`Routes`](tonic::service::Routes) and returns it with the service
+    /// added. Because `add` owns the whole route collection it can also mount
+    /// the service under a path prefix, by nesting a router (multiplexed
+    /// transport; the client then sets the prefix as its origin path):
+    ///
+    /// ```ignore
+    /// grpc.add_service(ConnectorServer::<Impl>::NAME, None, |routes| {
+    ///     let nested = Routes::new(ConnectorServer::new(Impl)).into_axum_router();
+    ///     routes.into_axum_router().nest("/acme", nested).into()
+    /// })?;
+    /// // served at /acme/connector.ConnectorService/<Method>
+    /// ```
+    ///
+    /// # When to call it
+    ///
+    /// From the plugin's `build` or from an `after_routes` effect. Both run
+    /// before either transport takes the services (the multiplexed transport
+    /// at the Finalize stage, the separate port when the server starts), in
+    /// either plugin install order. A service added **later** — from a serve
+    /// hook, say — is not served; that is logged as a warning.
+    ///
+    /// # Errors
+    ///
+    /// A service name is registered once, whoever registers it
+    /// (`register_grpc_service`, a module's `grpc_services(..)`, another
+    /// plugin). A second registration returns [`DuplicateService`] and changes
+    /// nothing — `add` is not called.
+    ///
+    /// # What does not apply
+    ///
+    /// The service is served as given: R2E guards (`#[roles]`, `#[guard]`),
+    /// identity extraction and `#[intercept]` are generated by
+    /// `#[grpc_routes]` and do **not** run on a raw service. Authenticate
+    /// inside the service (or with a tonic interceptor) if it needs it.
+    pub fn add_service<F>(
+        &self,
+        name: &'static str,
+        descriptor: Option<&'static [u8]>,
+        add: F,
+    ) -> Result<(), DuplicateService>
+    where
+        F: FnOnce(tonic::service::Routes) -> tonic::service::Routes,
+    {
+        self.served.add_service(name, descriptor, add)
+    }
+
+    /// The transport the application installed the gRPC server with:
+    /// multiplexed on the HTTP port, or on a port of its own.
+    pub fn transport(&self) -> &GrpcTransport {
+        &self.transport
+    }
+
     /// The routes the plugin serves (or would serve, for an app that was never
     /// served) and their service names, reflection included — `None` when no
     /// service is registered. Nothing is consumed.
     #[doc(hidden)] // the seam `r2e-test`'s in-process gRPC channel is built on
     pub fn served_routes(&self) -> Option<(tonic::service::Routes, Vec<&'static str>)> {
-        self.0.current()
+        self.served.current()
     }
 }
 
