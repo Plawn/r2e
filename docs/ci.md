@@ -28,6 +28,9 @@ Three jobs:
     `cargo check -p r2e-core --features dev-reload --all-targets`,
     `cargo test -p r2e-core --features dev-reload --test runtime` and
     `--test dev_reload`;
+  - gRPC under `dev-reload` (when `example-grpc` is affected — any change to
+    `r2e-grpc` or below reaches it):
+    `cargo test -p example-grpc --features dev-reload --test grpc_plugin_services_dev`;
   - MCP loopback: `cargo test -p r2e-mcp --features loopback,testing --test server`
     and `cargo check -p r2e --features mcp-loopback`;
   - scheduler test clock: `cargo test -p r2e-scheduler --features testing --test testing`;

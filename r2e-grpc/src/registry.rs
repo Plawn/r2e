@@ -193,6 +193,36 @@ impl ServedServices {
         services
     }
 
+    /// Add a service on behalf of a plugin holding the marker
+    /// ([`GrpcMarker::add_service`](crate::GrpcMarker::add_service)).
+    ///
+    /// Once a transport drained the registry, a new service has nowhere to
+    /// go: it is still recorded (so the name stays unique) but it is never
+    /// served, which is said out loud rather than left to be discovered as an
+    /// `Unimplemented` at the first call.
+    pub(crate) fn add_service<F>(
+        &self,
+        name: &'static str,
+        descriptor: Option<&'static [u8]>,
+        add: F,
+    ) -> Result<(), DuplicateService>
+    where
+        F: FnOnce(Routes) -> Routes,
+    {
+        self.registry.add_service(name, descriptor, add)?;
+        if self.drained.lock().unwrap().is_some() {
+            tracing::warn!(
+                service = name,
+                "gRPC service added after the gRPC server took its services; it will NOT \
+                 be served. Call `GrpcMarker::add_service` from the plugin's `build` or \
+                 from an `after_routes` effect."
+            );
+        } else {
+            tracing::debug!(service = name, "Registered gRPC service (raw)");
+        }
+        Ok(())
+    }
+
     /// Drain the registry for a transport, reflection services included.
     /// `None` when no service was registered.
     pub(crate) fn drain(&self) -> Option<RegisteredServices> {

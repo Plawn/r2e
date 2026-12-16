@@ -7,6 +7,7 @@
 //! `#[grpc_routes]` to expand and typecheck against it.
 
 
+pub use proto::greeter::greeter_server::GreeterServer;
 pub use r2e::r2e_grpc::{AppBuilderGrpcExt, GrpcServer, GrpcService};
 pub use r2e::{BeanContext, EndpointDeps};
 pub use std::sync::Arc;
@@ -115,5 +116,21 @@ impl<S: Clone + Send + Sync + 'static> GrpcService<S> for GreeterService {
         _ctx: &Arc<BeanContext>,
     ) -> r2e::r2e_grpc::tonic::service::Routes {
         routes
+    }
+}
+
+/// A hand-written tonic service (no `#[grpc_routes]`) — what a plugin hands
+/// to `GrpcMarker::add_service`.
+pub struct RawGreeter;
+
+#[r2e::r2e_grpc::tonic::async_trait]
+impl proto::greeter::greeter_server::Greeter for RawGreeter {
+    async fn say_hello(
+        &self,
+        request: r2e::r2e_grpc::tonic::Request<HelloRequest>,
+    ) -> Result<r2e::r2e_grpc::tonic::Response<HelloReply>, r2e::r2e_grpc::tonic::Status> {
+        Ok(r2e::r2e_grpc::tonic::Response::new(HelloReply {
+            message: request.into_inner().name,
+        }))
     }
 }

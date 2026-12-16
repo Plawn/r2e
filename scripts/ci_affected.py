@@ -39,6 +39,7 @@ def plan(packages=(), *, full=False, reason):
         "run": full or bool(packages),
         "packages": packages,
         "dev_reload": full or "r2e-core" in packages,
+        "grpc_dev_reload": full or "example-grpc" in packages,
         "compile_tests": full or "r2e-compile-tests" in packages,
         "mcp_loopback": full or "r2e-mcp" in packages,
         "scheduler_testing": full or "r2e-scheduler" in packages,

@@ -1,5 +1,5 @@
 //! `GrpcMarker` — the provision `requires_plugins(GrpcServer)` checks for — is
-//! **sealed**: it carries a private field, so no crate outside `r2e-grpc` can
+//! **sealed**: its fields are private, so no crate outside `r2e-grpc` can
 //! construct one. Hand-providing it to fake the plugin (which would satisfy the
 //! provision-based required-plugin check while leaving no registry to drain) is
 //! a compile error, which is what makes "a module with `grpc_services(..)` and
@@ -18,7 +18,7 @@ fn main() {
         .register_module::<EmptyModule>();
 }
 
-fn tuple_spoof() {
-    // Tuple-struct spoof: the constructor is private to `r2e-grpc`.
-    let _ = r2e::AppBuilder::new().provide(GrpcMarker(()));
+fn literal_spoof() {
+    // Struct-literal spoof: the fields are private to `r2e-grpc`.
+    let _ = r2e::AppBuilder::new().provide(GrpcMarker {});
 }

@@ -17,6 +17,16 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Added
 
+- A plugin can add a raw tonic service to the application's gRPC server
+  (#1661). `GrpcMarker` — the `GrpcServer` provision a plugin lists in `Deps`
+  — gains `add_service(name, descriptor, |routes| ..) ->
+  Result<(), DuplicateService>` (same registry and duplicate rule as
+  `register_grpc_service`; callable from `build` or an `after_routes` effect,
+  on both transports, in either install order; a path prefix is a nested
+  tonic router) and `transport() -> &GrpcTransport`, so a plugin can refuse a
+  transport it does not support. `GrpcTransport` now derives `PartialEq`/`Eq`.
+  The marker stays sealed. r2e guards and identity do not apply to a service
+  added this way.
 - A domain error projects onto `tonic::Status` (#1218). `IntoStatus` (for
   `Status`, `Rejection`, `HttpError`), `http_error_to_status` (any
   `IntoHttpResponse` error, e.g. a `#[derive(ApiError)]` enum) and

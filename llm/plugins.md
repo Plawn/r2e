@@ -1,7 +1,7 @@
 ---
 topic: plugins
 features: core
-tokens: ~3500
+tokens: ~3600
 requires: di-beans
 ---
 
@@ -218,6 +218,16 @@ controllers, with the same `EndpointDeps`/`AllSatisfied` compile check: a
 controller injecting a bean the plugin does not provide (and the app does not
 either) is a **compile error**, not a boot panic. Plugin controllers are visible
 to `after_routes` (Routes stage), so `OpenApiPlugin` documents them too.
+
+### A plugin that adds a gRPC service
+
+Depend on the `GrpcServer` plugin's provision and add the tonic service
+through it — `type Deps = (GrpcMarker,)`, then
+`grpc.add_service(name, descriptor, |routes| routes.add_service(svc))?` in
+`build` (or in an `after_routes` effect); `grpc.transport()` tells
+multiplexed from separate port. The application still installs `GrpcServer`
+itself (missing = compile error at `build_state()`). Full example, duplicate
+rule, path prefix and limits: llm/grpc.md § A plugin that adds a gRPC service.
 
 ### `HealthRegistry` — plugins contributing health checks
 

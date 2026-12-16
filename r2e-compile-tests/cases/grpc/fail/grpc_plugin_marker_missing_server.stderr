@@ -1,0 +1,18 @@
+error[E0599]: the method `build_state` exists for struct `r2e::AppBuilder<NoState, TCons<ShutdownToken, TNil>, TCons<TCons<GrpcMarker, TNil>, TNil>>`, but its trait bounds were not satisfied
+  --> cases/grpc/fail/grpc_plugin_marker_missing_server.rs:35:14
+   |
+32 | /         AppBuilder::new()
+33 | |             // No `.plugin(GrpcServer::…)`: nothing provides `GrpcMarker`.
+34 | |             .plugin(Connectors)
+35 | |             .build_state()
+   | |             -^^^^^^^^^^^ method cannot be called due to unsatisfied trait bounds
+   | |_____________|
+   |
+   |
+  ::: $WORKSPACE/r2e-core/src/type_list.rs
+   |
+   |   pub struct TNil;
+   |   --------------- doesn't satisfy `TNil: Contains<GrpcMarker, _>`
+   |
+   = note: the following trait bounds were not satisfied:
+           `TNil: Contains<GrpcMarker, _>`

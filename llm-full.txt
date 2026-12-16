@@ -1583,6 +1583,16 @@ controller injecting a bean the plugin does not provide (and the app does not
 either) is a **compile error**, not a boot panic. Plugin controllers are visible
 to `after_routes` (Routes stage), so `OpenApiPlugin` documents them too.
 
+### A plugin that adds a gRPC service
+
+Depend on the `GrpcServer` plugin's provision and add the tonic service
+through it — `type Deps = (GrpcMarker,)`, then
+`grpc.add_service(name, descriptor, |routes| routes.add_service(svc))?` in
+`build` (or in an `after_routes` effect); `grpc.transport()` tells
+multiplexed from separate port. The application still installs `GrpcServer`
+itself (missing = compile error at `build_state()`). Full example, duplicate
+rule, path prefix and limits: llm/grpc.md § A plugin that adds a gRPC service.
+
 ### `HealthRegistry` — plugins contributing health checks
 
 `Health` (simple `/health` → 200 "OK") provides nothing. `Health::builder()
@@ -6659,6 +6669,10 @@ struct CatalogCategoriesController;   // both merge under the "Catalog" tag
 - A service owned by a feature module is registered by
   `#[module(grpc_services(GreeterService))]` — the only way for it to inject
   the module's private beans.
+- A **plugin** adds an already-built tonic service with
+  `Deps = (GrpcMarker,)` + `grpc.add_service(name, descriptor, |routes| ..)`,
+  and reads the app's choice with `grpc.transport()` (`GrpcTransport`). No
+  r2e guard, identity or interceptor runs on such a raw service.
 
 Requires feature: `grpc`. Same DX as HTTP controllers: `#[inject]`, `#[config]`,
 interceptors.
@@ -6742,6 +6756,82 @@ impl GreeterService {
 ```
 
 (`descriptor = …` is optional — only needed for reflection.)
+
+### A plugin that adds a gRPC service
+
+A plugin does not own the gRPC server — the application installs `GrpcServer`
+and picks the transport. The plugin depends on that plugin's provision,
+`GrpcMarker`, and adds its services through it:
+
+```rust
+use r2e::r2e_grpc::tonic::server::NamedService;
+use r2e::r2e_grpc::{GrpcMarker, GrpcTransport};
+use r2e::{Plugin, PluginBuildContext, PluginBuildError};
+
+pub struct Connectors;
+
+impl Plugin for Connectors {
+    type Provided = ();
+    type Deps = (GrpcMarker,);          // no `GrpcServer` installed = compile error
+    type Config = ();
+    type Controllers = ();
+
+    async fn build(
+        self,
+        (grpc,): Self::Deps,
+        _config: Option<Self::Config>,
+        _ctx: &mut PluginBuildContext,
+    ) -> Result<Self::Provided, PluginBuildError> {
+        // Which transport did the application pick?
+        if *grpc.transport() != GrpcTransport::Multiplexed {
+            return Err("Connectors needs GrpcServer::multiplexed()".into());
+        }
+        grpc.add_service(
+            <GreeterServer<RawGreeter> as NamedService>::NAME,   // "greeter.Greeter"
+            None,                                                // or Some(FILE_DESCRIPTOR_SET) for reflection
+            |routes| routes.add_service(GreeterServer::new(RawGreeter)),
+        )?;                                                      // Err(DuplicateService) if the name is taken
+        Ok(())
+    }
+}
+# fn main() {}
+```
+
+- **Signature**: `add_service(name: &'static str, descriptor: Option<&'static [u8]>,
+  add: impl FnOnce(tonic::service::Routes) -> tonic::service::Routes) ->
+  Result<(), DuplicateService>`. The name space is shared with
+  `register_grpc_service` and `grpc_services(..)`: a name registered twice is
+  `Err(DuplicateService { name })`, the closure is not called and nothing
+  changes. `?` converts it into a `PluginBuildError` (boot aborts).
+- **When**: from `build` or from a `ctx.after_routes(..)` effect (clone the
+  marker into the closure). Both run before either transport takes its
+  services, so the install order of the two plugins does not matter. A
+  service added later (a serve hook, a request handler) is **not served** —
+  r2e logs a warning.
+- **Transport**: `grpc.transport()` returns `&GrpcTransport` —
+  `GrpcTransport::Multiplexed` or `GrpcTransport::SeparatePort(addr)` (the
+  address as given to `GrpcServer::on_port`, unresolved).
+- **Path prefix**: the closure owns the tonic `Routes`, so a service can be
+  nested — it then answers at `/{prefix}/pkg.Service/Method` (clients set the
+  prefix in their origin: `XClient::with_origin(channel, "https://host/acme")`):
+
+```rust
+# use r2e::r2e_grpc::GrpcMarker;
+# use r2e::r2e_grpc::tonic::service::Routes;
+# fn __doc(grpc: &GrpcMarker) -> Result<(), r2e::r2e_grpc::DuplicateService> {
+grpc.add_service("greeter.Greeter", None, |routes| {
+    let nested = Routes::new(GreeterServer::new(RawGreeter)).into_axum_router();
+    routes.into_axum_router().nest("/acme", nested).into()
+})
+# }
+```
+
+- **What does not apply**: a service added this way is plain tonic.
+  `#[guard]`, `#[roles]`, `#[intercept]`, identity extraction and the
+  `Rejection` → `Status` projection belong to `#[grpc_routes]` services; a raw
+  service authenticates in its own code or tonic interceptor.
+- `GrpcMarker` is sealed (only `GrpcServer` constructs it), so it cannot be
+  `.provide()`-d by hand. `app.grpc()` in tests sees these services too.
 
 ### Guards and identity
 
