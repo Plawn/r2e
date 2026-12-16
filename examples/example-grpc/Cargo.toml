@@ -33,5 +33,10 @@ serde = {workspace = true}
 # Guard-scope e2e test: impl-level vs method-level `RateLimit` buckets.
 r2e = {workspace = true, features = ["rate-limit"]}
 
+# Hot-patch cycles are process-global state: own target, `dev-reload` only.
+[[test]]
+name = "grpc_plugin_services_dev"
+required-features = ["dev-reload"]
+
 [build-dependencies]
 r2e-grpc-build = {workspace = true}

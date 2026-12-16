@@ -122,6 +122,13 @@ jobs:
         if: fromJSON(env.CI_PLAN).dev_reload
         run: cargo test -p r2e-core --features dev-reload --test dev_reload
 
+      # gRPC across hot-patch cycles (a plugin-added service is re-added
+      # and served on every cycle, both transports): same process-global
+      # flag, so its own target behind `dev-reload`.
+      - name: cargo test -p example-grpc --features dev-reload --test grpc_plugin_services_dev
+        if: fromJSON(env.CI_PLAN).grpc_dev_reload
+        run: cargo test -p example-grpc --features dev-reload --test grpc_plugin_services_dev
+
       # `loopback` (r2e-mcp) is off by default: it compiles rmcp's client
       # role and a second inbound transport on the MCP port, with its own
       # test module (`tests/server/loopback.rs`) and facade feature.

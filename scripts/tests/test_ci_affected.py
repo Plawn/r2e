@@ -85,6 +85,12 @@ class SelectionTests(unittest.TestCase):
         self.assertTrue(self.select(["r2e-scheduler/src/lib.rs"], graph=graph)["scheduler_testing"])
         self.assertFalse(self.select(["examples/app/src/main.rs"], graph=graph)["scheduler_testing"])
 
+    def test_grpc_change_enables_the_grpc_dev_reload_leg(self):
+        graph = metadata(package("r2e-grpc"), package("example-grpc", "examples/example-grpc", ["r2e-grpc"]),
+                         package("app", "examples/app"))
+        self.assertTrue(self.select(["r2e-grpc/src/server.rs"], graph=graph)["grpc_dev_reload"])
+        self.assertFalse(self.select(["examples/app/src/main.rs"], graph=graph)["grpc_dev_reload"])
+
     def test_lock_only_transitive_upgrade(self):
         old = lock(("external", "1", ["transitive 1"]), ("transitive", "1", []))
         new = lock(("external", "1", ["transitive 2"]), ("transitive", "2", []))
