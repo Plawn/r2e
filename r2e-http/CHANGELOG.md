@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.8.0] - 2026-12-16
+
 ### Breaking
 
 - `Option<Json<T>>` rejects a `Content-Type` that is present and not JSON with

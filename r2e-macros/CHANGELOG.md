@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-16
+
 ### Breaking
 
 - The `#[routes]` expansion calls shared HTTP metadata helpers in

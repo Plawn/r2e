@@ -12,6 +12,13 @@ and uses the section as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.1.2] - 2026-12-16
+
+### Changed
+
+- No code change: tests added by the mutation-testing passes (#173, #206).
+  Re-released so the registry carries what the repository ships.
+
 ## [0.1.1] - 2026-11-01
 
 ### Added

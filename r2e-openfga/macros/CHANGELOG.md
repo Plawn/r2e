@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-16
+
 ### Fixed
 
 - New hidden entry point `__r2e_openfga_model_with_crate!((<path>) …)`, used

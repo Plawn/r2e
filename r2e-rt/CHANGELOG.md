@@ -15,6 +15,13 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-16
+
+### Changed
+
+- No code change: tests added by the mutation-testing pass (#176).
+  Re-released so the registry carries what the repository ships.
+
 ## [0.6.2] - 2026-11-29
 
 ### Changed

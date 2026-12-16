@@ -15,6 +15,14 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.6.2] - 2026-12-16
+
+### Changed
+
+- No functional change: mutation-testing lot Q1 (#202) added tests and a
+  `#[doc(hidden)]` `TtlCache::entry_count` they read. Re-released so the
+  registry carries what the repository ships.
+
 ## [0.6.1] - 2026-11-29
 
 ### Changed

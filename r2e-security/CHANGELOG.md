@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-16
+
 ### Added
 
 - `DEFAULT_ALLOWED_ALGORITHMS` (`[RS256, ES256, PS256]`), the default
@@ -31,6 +33,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   for RS256/PS256, EC for ES256). An application that must keep refusing
   ES256/PS256 pins the old list with
   `.with_allowed_algorithm(Algorithm::RS256)`.
+
+### Changed
+
+- Built against `r2e-core` 0.13.0 — its breaking changes surface through this crate's re-exports (see [`r2e-core/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-core-v0.13.0/r2e-core/CHANGELOG.md)).
+- Built against `r2e-grpc` 0.14.0 — its breaking changes surface through this crate's re-exports (see [`r2e-grpc/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-grpc-v0.14.0/r2e-grpc/CHANGELOG.md)).
 
 ## [0.13.1] - 2026-11-29
 
