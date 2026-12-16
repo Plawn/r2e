@@ -119,8 +119,9 @@ Rules (`secrets::resolve_placeholders`):
   the empty string stays empty.
 - **Placeholders nest**: a default may hold one (`${A:${B:x}}`), and a resolved
   value is rendered in turn (`URL=postgres://${HOST}/app`). A value that refers
-  back to itself fails with `ConfigError::Load("Placeholder cycle A -> B -> A
-  in: …")` instead of hanging.
+  back to itself fails with `ConfigError::Load("Placeholder cycle A -> B -> A")`.
+  Cycles and unclosed placeholders omit the surrounding value because it
+  may contain credentials.
 - **One error names every missing variable**: `ConfigError::NotFound("A, B,
   env:C")`, gathered over the whole config (strings, lists and maps).
 

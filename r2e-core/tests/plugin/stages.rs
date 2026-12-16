@@ -37,6 +37,7 @@ macro_rules! stage_plugin {
             type Deps = ();
             type Config = ();
             type Controllers = ();
+            const CONFIG_PREFIX: Option<&'static str> = Some($name);
 
             async fn build(
                 self,
@@ -45,6 +46,8 @@ macro_rules! stage_plugin {
                 ctx: &mut PluginBuildContext,
             ) -> Result<(), PluginBuildError> {
                 let trace = self.0;
+                let t = trace.clone();
+                ctx.on_shutdown(move || t.push(concat!("stop:", $name)));
 
                 let t = trace.clone();
                 ctx.after_build(move |_| t.push(concat!("graph:", $name)));
@@ -55,7 +58,10 @@ macro_rules! stage_plugin {
                 let t = trace.clone();
                 ctx.wrap_router(move |router| {
                     t.push(concat!("finalize:", $name));
-                    router
+                    router.middleware_fn(move |req, next: r2e_core::http::middleware::Next| {
+                        t.push(concat!("enter:", $name));
+                        async move { next.run(req).await }
+                    })
                 });
 
                 Ok(())
@@ -66,6 +72,52 @@ macro_rules! stage_plugin {
 
 stage_plugin!(StageA = "a");
 stage_plugin!(StageB = "b");
+
+#[r2e_core::test]
+async fn late_routes_see_outermost_wrap_first_and_disabled_plugins_still_clean_up() {
+    for enabled in [true, false] {
+        let trace = Trace::default();
+        let app = AppBuilder::new()
+            .override_config_value("b.enabled", enabled)
+            .load_config::<()>()
+            .plugin(StageB(trace.clone()))
+            .plugin(StageA(trace.clone()))
+            .build_state()
+            .await
+            .register_controller::<LateController>()
+            .prepare("127.0.0.1:0")
+            .start_in_process()
+            .await
+            .unwrap();
+        let response = crate::support::send_get(app.routes().clone(), "/late/ping").await;
+        assert_eq!(response, (StatusCode::OK, "pong".into()));
+        app.shutdown().await;
+        let expected = if enabled {
+            vec![
+                "graph:b",
+                "graph:a",
+                "routes:b",
+                "routes:a",
+                "finalize:b",
+                "finalize:a",
+                "enter:a",
+                "enter:b",
+                "stop:b",
+                "stop:a",
+            ]
+        } else {
+            vec![
+                "graph:a",
+                "routes:a",
+                "finalize:a",
+                "enter:a",
+                "stop:b",
+                "stop:a",
+            ]
+        };
+        assert_eq!(trace.entries(), expected);
+    }
+}
 
 #[r2e_core::test]
 async fn stages_run_graph_then_routes_then_finalize() {

@@ -918,32 +918,36 @@ impl SplitShared {
         std::future::poll_fn(|cx| Pin::new(&mut *self.socket()).poll_next(cx)).await
     }
 
-    /// Queue `msg` without flushing. Readiness and the enqueue happen under
-    /// one lock hold, so the two halves cannot interleave inside a message.
-    async fn feed(&self, msg: Message) -> Result<(), crate::http::Error> {
-        let mut msg = Some(msg);
-        std::future::poll_fn(|cx| {
-            let mut socket = self.socket();
-            match Pin::new(&mut *socket).poll_ready(cx) {
-                Poll::Ready(Ok(())) => {}
-                Poll::Ready(Err(error)) => return Poll::Ready(Err(error)),
-                Poll::Pending => return Poll::Pending,
+    /// One sink poll under the socket lock. Once enqueued, the message
+    /// stays consumed even when flushing needs another poll.
+    fn poll_write(
+        socket: &mut WebSocket,
+        cx: &mut Context<'_>,
+        msg: &mut Option<Message>,
+        flush: bool,
+    ) -> Poll<Result<(), crate::http::Error>> {
+        if msg.is_some() {
+            std::task::ready!(Pin::new(&mut *socket).poll_ready(cx))?;
+            if let Some(msg) = msg.take() {
+                Pin::new(&mut *socket).start_send(msg)?;
             }
-            match msg.take() {
-                Some(msg) => Poll::Ready(Pin::new(&mut *socket).start_send(msg)),
-                None => Poll::Ready(Ok(())),
-            }
-        })
-        .await
+        }
+        if flush {
+            Pin::new(socket).poll_flush(cx)
+        } else {
+            Poll::Ready(Ok(()))
+        }
     }
 
     async fn flush(&self) -> Result<(), crate::http::Error> {
         std::future::poll_fn(|cx| Pin::new(&mut *self.socket()).poll_flush(cx)).await
     }
 
+    /// The half that claimed the close owns the sink until the answer
+    /// finishes or its deadline expires.
     async fn send(&self, msg: Message) -> Result<(), crate::http::Error> {
-        self.feed(msg).await?;
-        self.flush().await
+        let mut msg = Some(msg);
+        std::future::poll_fn(|cx| Self::poll_write(&mut self.socket(), cx, &mut msg, true)).await
     }
 
     /// Send a close frame of ours. When the socket refuses it — the peer's
@@ -1050,14 +1054,22 @@ impl WsWriter {
     /// `biased`, shutdown first: once it has fired nothing but the going-away
     /// frame leaves this half. `close_started` also covers the wake-up the
     /// read half's own close frame can take from a write parked on the socket.
-    async fn write<T>(
-        &mut self,
-        op: impl Future<Output = Result<T, crate::http::Error>>,
-    ) -> Result<T, WsError> {
+    async fn write(&mut self, mut msg: Option<Message>, flush: bool) -> Result<(), WsError> {
         let shared = &*self.shared;
         if shared.close_claimed() {
             return Err(WsError::Closed);
         }
+        let op = std::future::poll_fn(|cx| {
+            let mut socket = shared.socket();
+            // The reader can claim the close and park its reply between
+            // select! checking close_started and this poll acquiring the
+            // lock. Polling the sink then would replace the reply's only
+            // write waker with one belonging to a cancelled send.
+            if shared.close_claimed() {
+                return Poll::Ready(Err(WsError::Closed));
+            }
+            SplitShared::poll_write(&mut socket, cx, &mut msg, flush).map_err(WsError::Send)
+        });
         let written = crate::rt::select! {
             biased;
             _ = fired(&shared.shutdown) => None,
@@ -1067,7 +1079,7 @@ impl WsWriter {
         match written {
             // A write that lost the socket to a close claimed meanwhile.
             Some(Err(_)) if shared.close_claimed() => Err(WsError::Closed),
-            Some(written) => written.map_err(WsError::Send),
+            Some(written) => written,
             None => {
                 self.go_away().await;
                 Err(WsError::Closed)
@@ -1091,8 +1103,7 @@ impl WsWriter {
 
     /// Send a raw message: queue it and flush the socket.
     pub async fn send(&mut self, msg: Message) -> Result<(), WsError> {
-        let shared = self.shared.clone();
-        self.write(shared.send(msg)).await
+        self.write(Some(msg), true).await
     }
 
     /// Send a text message.
@@ -1113,8 +1124,7 @@ impl WsWriter {
 
     /// Queue a raw message **without** flushing — see [`WsStream::feed`].
     pub async fn feed(&mut self, msg: Message) -> Result<(), WsError> {
-        let shared = self.shared.clone();
-        self.write(shared.feed(msg)).await
+        self.write(Some(msg), false).await
     }
 
     /// Queue a text message without flushing.
@@ -1129,8 +1139,7 @@ impl WsWriter {
 
     /// Flush every queued frame to the socket.
     pub async fn flush(&mut self) -> Result<(), WsError> {
-        let shared = self.shared.clone();
-        self.write(shared.flush()).await
+        self.write(None, true).await
     }
 
     /// Flush queued frames, send a close frame carrying no status code, and

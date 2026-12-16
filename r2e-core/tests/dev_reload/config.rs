@@ -647,3 +647,102 @@ async fn characterize_provider_watch_runs_once_but_its_registry_is_the_live_one(
         "from-watch-later"
     );
 }
+
+#[derive(Clone, Bean)]
+struct GreetingReader {
+    #[inject]
+    settings: DevSettings,
+}
+
+#[derive(Clone, Bean)]
+struct GreetingService {
+    #[inject]
+    reader: GreetingReader,
+}
+
+#[r2e_core::test]
+async fn config_edits_reach_transitive_consumers_of_typed_settings() {
+    let _serial = dev_serial();
+    r2e_core::invalidate_state_cache();
+    r2e_core::runtime::dev::mark_hot_reload_loop();
+    for greeting in ["hello", "bonjour"] {
+        let mut config = R2eConfig::empty();
+        config.set("greeting", ConfigValue::String(greeting.into()));
+        let app = AppBuilder::new()
+            .override_config(config)
+            .load_config::<DevSettings>()
+            .register::<GreetingService>()
+            .register::<GreetingReader>()
+            .build_state()
+            .await
+            .commit_cycle();
+        let state = app.state();
+        assert_eq!(state.get::<DevSettings>().greeting, greeting);
+        assert_eq!(
+            state.get::<GreetingService>().reader.settings.greeting,
+            greeting
+        );
+    }
+}
+
+#[r2e_core::test]
+async fn a_new_pin_updates_an_existing_live_handle_even_when_boot_value_matches() {
+    let _serial = dev_serial();
+    r2e_core::invalidate_state_cache();
+    r2e_core::runtime::dev::mark_hot_reload_loop();
+    let app = AppBuilder::new()
+        .override_config(config_with("boot", "x"))
+        .load_config::<()>()
+        .build_state()
+        .await
+        .commit_cycle();
+    let live = app.state().get::<LiveConfigRegistry>();
+    let handle = live.live_config::<String>("app.live");
+    assert!(live.set("app.live", "provider"));
+    assert_eq!(handle.get().unwrap(), "provider");
+    for value in ["boot", "changed"] {
+        let _app = AppBuilder::new()
+            .override_config(config_with("boot", "x"))
+            .override_config_value("app.live", value)
+            .load_config::<()>()
+            .build_state()
+            .await
+            .commit_cycle();
+        assert!(!live.set("app.live", "provider"));
+        assert_eq!(handle.get().unwrap(), value);
+    }
+}
+
+#[r2e_core::test]
+async fn rejected_patch_restores_live_values_pins_and_lazy_seeds() {
+    let _serial = dev_serial();
+    r2e_core::invalidate_state_cache();
+    r2e_core::runtime::dev::mark_hot_reload_loop();
+    let app = AppBuilder::new()
+        .override_config(config_with("boot", "original"))
+        .load_config::<()>()
+        .build_state()
+        .await
+        .commit_cycle();
+    let registry = app.state().get::<LiveConfigRegistry>();
+    let live = registry.live_config::<String>("app.live");
+    assert!(registry.set("app.live", "provider"));
+    let incoming = registry.live_config::<String>("incoming");
+    let rejected = AppBuilder::new()
+        .override_config(config_with("broken", "bad"))
+        .load_config::<()>()
+        .override_config_value("app.live", "temporary")
+        .build_state()
+        .await;
+    assert_eq!(live.get().unwrap(), "temporary");
+    let staged_version = live.snapshot().version();
+    assert_eq!(registry.get::<String>("app.unrelated").unwrap(), "bad");
+    assert!(registry.set("incoming", "during-build"));
+    drop(rejected);
+    r2e_core::rollback_dev_cycle();
+    assert_eq!(live.get().unwrap(), "provider");
+    assert!(live.snapshot().version() > staged_version);
+    assert_eq!(incoming.get().unwrap(), "during-build");
+    assert_eq!(registry.get::<String>("app.unrelated").unwrap(), "original");
+    assert!(registry.set("app.live", "allowed-again"));
+}

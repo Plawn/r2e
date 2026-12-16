@@ -84,7 +84,6 @@ pub(crate) fn resolve_collecting(
     missing: &mut Missing,
 ) -> Result<String, ConfigError> {
     Renderer {
-        source: value,
         resolver,
         stack: Vec::new(),
         missing,
@@ -93,8 +92,6 @@ pub(crate) fn resolve_collecting(
 }
 
 struct Renderer<'a> {
-    /// The value being resolved, for error messages.
-    source: &'a str,
     resolver: &'a dyn SecretResolver,
     /// References currently being rendered, outermost first.
     stack: Vec<String>,
@@ -108,9 +105,8 @@ impl Renderer<'_> {
         while let Some(start) = rest.find("${") {
             out.push_str(&rest[..start]);
             let body = &rest[start + 2..];
-            let end = closing_brace(body).ok_or_else(|| {
-                ConfigError::Load(format!("Unclosed placeholder in: {}", self.source))
-            })?;
+            let end = closing_brace(body)
+                .ok_or_else(|| ConfigError::Load("Unclosed placeholder".into()))?;
             let resolved = self.reference(&body[..end])?;
             out.push_str(&resolved);
             rest = &body[end + 1..];
@@ -161,9 +157,8 @@ impl Renderer<'_> {
             let mut chain = self.stack.clone();
             chain.push(name.to_string());
             return Err(ConfigError::Load(format!(
-                "Placeholder cycle {} in: {}",
-                chain.join(" -> "),
-                self.source
+                "Placeholder cycle {}",
+                chain.join(" -> ")
             )));
         }
         self.stack.push(name.to_string());

@@ -100,6 +100,53 @@ async fn child_token_does_not_cancel_the_app() {
     );
 }
 
+// The graph already exists when startup fails before the first hook.
+#[r2e_core::test]
+async fn listener_setup_failure_cancels_the_injected_token() {
+    let app = AppBuilder::new().build_state().await;
+    let token = app.state().get::<ShutdownToken>();
+    let prepared = app.prepare("127.0.0.1:invalid-port");
+    assert!(!token.is_cancelled());
+    prepared.run().await.expect_err("invalid port");
+    assert!(token.is_cancelled());
+}
+
+#[r2e_core::test]
+async fn rejected_in_process_start_cancels_the_injected_token() {
+    let app = AppBuilder::new()
+        .per_worker_service(|_| async { Ok(()) })
+        .build_state()
+        .await;
+    let token = app.state().get::<ShutdownToken>();
+    let prepared = app.prepare("127.0.0.1:0");
+    assert!(!token.is_cancelled());
+    let err = prepared
+        .start_in_process()
+        .await
+        .err()
+        .expect("requires workers");
+    assert!(err.to_string().contains("per_worker_service"));
+    assert!(token.is_cancelled());
+}
+
+#[r2e_core::test]
+async fn rejected_explicit_listener_cancels_the_injected_token() {
+    let listener = r2e_core::rt::bind_tcp("127.0.0.1:0").await.unwrap();
+    let app = AppBuilder::new()
+        .per_worker_service(|_| async { Ok(()) })
+        .build_state()
+        .await;
+    let token = app.state().get::<ShutdownToken>();
+    let prepared = app.prepare("127.0.0.1:0");
+    assert!(!token.is_cancelled());
+    let err = prepared
+        .run_with_listener(listener)
+        .await
+        .expect_err("requires workers");
+    assert!(err.to_string().contains("per_worker_service"));
+    assert!(token.is_cancelled());
+}
+
 #[tokio::test]
 async fn graceful_drain_cancels_the_injected_token() {
     let app = AppBuilder::new().build_state().await;

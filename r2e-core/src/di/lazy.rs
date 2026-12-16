@@ -4,6 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
+use crate::beans::BeanContext;
 use crate::rt::sync::OnceCell;
 
 /// Boxed async factory for a lazy bean, held until first access.
@@ -67,6 +68,8 @@ impl Drop for ResolutionGuard {
 
 // ── LazySlot (internal) ─────────────────────────────────────────────────────
 
+type SlotFactory<T> = fn(BeanContext) -> Pin<Box<dyn Future<Output = T>>>;
+
 /// Type-erased lazy bean slot stored in `BeanContext::lazy_slots`.
 ///
 /// This trait lets `get::<T>()` resolve a lazy bean without requiring
@@ -75,7 +78,7 @@ impl Drop for ResolutionGuard {
 pub(crate) trait LazyResolve: Send + Sync {
     /// Resolve the lazy bean and return a reference to it.
     /// First call runs the factory; subsequent calls return the cached value.
-    fn resolve(&self) -> &dyn Any;
+    fn resolve(&self, ctx: &BeanContext) -> &dyn Any;
 }
 
 /// Internal lazy bean slot used by [`BeanContext`](crate::beans::BeanContext)
@@ -94,41 +97,36 @@ pub(crate) trait LazyResolve: Send + Sync {
 /// (which covers current-thread runtimes and runtime-less threads).
 pub(crate) struct LazySlot<T: Clone + Send + Sync + 'static> {
     cell: OnceLock<T>,
-    factory: std::sync::Mutex<Option<LazyFactory<T>>>,
+    factory: SlotFactory<T>,
 }
 
 impl<T: Clone + Send + Sync + 'static> LazySlot<T> {
-    pub(crate) fn new<F>(factory: F) -> Self
-    where
-        F: FnOnce() -> Pin<Box<dyn Future<Output = T>>> + Send + Sync + 'static,
-    {
+    pub(crate) fn new(factory: SlotFactory<T>) -> Self {
         Self {
             cell: OnceLock::new(),
-            factory: std::sync::Mutex::new(Some(Box::new(factory))),
+            factory,
         }
     }
 
-    fn get_or_init(&self) -> &T {
+    fn get_or_init(&self, ctx: &BeanContext) -> &T {
         // Fast path: already initialized — skip the resolution-stack bookkeeping.
         if let Some(v) = self.cell.get() {
             return v;
         }
         let _guard = ResolutionGuard::enter(TypeId::of::<T>(), std::any::type_name::<T>());
         self.cell.get_or_init(|| {
-            let factory = self
-                .factory
-                .lock()
-                .expect("LazySlot factory mutex poisoned")
-                .take()
-                .expect("LazySlot factory already consumed (possible circular lazy dependency)");
-            resolve_lazy_factory(factory)
+            // Snapshot only on first access. Storing the snapshot in the
+            // slot itself would keep an unused graph alive through its own map.
+            let factory = self.factory;
+            let snapshot = ctx.clone();
+            resolve_lazy_factory(Box::new(move || factory(snapshot)))
         })
     }
 }
 
 impl<T: Clone + Send + Sync + 'static> LazyResolve for LazySlot<T> {
-    fn resolve(&self) -> &dyn Any {
-        self.get_or_init()
+    fn resolve(&self, ctx: &BeanContext) -> &dyn Any {
+        self.get_or_init(ctx)
     }
 }
 

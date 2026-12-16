@@ -178,6 +178,8 @@ pub struct LiveConfigSnapshot {
     version: u64,
     updated_at: Option<SystemTime>,
     last_error: Option<String>,
+    #[cfg(feature = "dev-reload")]
+    runtime_write: bool,
 }
 
 impl LiveConfigSnapshot {
@@ -218,6 +220,23 @@ struct LiveSlot {
     sender: watch::Sender<LiveConfigSnapshot>,
 }
 
+impl LiveSlot {
+    fn publish(&self, value: Option<ConfigValue>, _runtime_write: bool) {
+        // Increment under the watch write lock. Two writers must never
+        // publish different values under the same typed-cache version.
+        self.sender.send_modify(|snapshot| {
+            snapshot.value = value;
+            snapshot.version = snapshot.version.saturating_add(1);
+            snapshot.updated_at = Some(SystemTime::now());
+            snapshot.last_error = None;
+            #[cfg(feature = "dev-reload")]
+            {
+                snapshot.runtime_write = _runtime_write;
+            }
+        });
+    }
+}
+
 /// The boot config a registry seeds its lazy slots from.
 ///
 /// Behind an `RwLock` because a dev-reload cycle **swaps** it (see
@@ -232,15 +251,30 @@ struct BootSnapshot {
     at: SystemTime,
 }
 
+#[cfg(feature = "dev-reload")]
+struct ReloadCheckpoint {
+    boot: BootSnapshot,
+    pinned: HashSet<String>,
+    slots: HashMap<String, LiveConfigSnapshot>,
+    has_providers: bool,
+}
+
+#[derive(Default)]
+struct PinState {
+    keys: HashSet<String>,
+    #[cfg(feature = "dev-reload")]
+    checkpoint: Option<ReloadCheckpoint>,
+}
+
 struct LiveConfigRegistryInner {
     boot: RwLock<BootSnapshot>,
     slots: RwLock<HashMap<String, LiveSlot>>,
-    pinned: RwLock<HashSet<String>>,
+    pinned: RwLock<PinState>,
     /// Whether at least one [`ConfigProvider`] is registered on the app that
     /// owns this registry — i.e. whether *anything* is expected to write values
     /// this registry did not get from the boot config. Set by `load_config`;
     /// `false` for a hand-built registry, which is the correct default (nobody
-    /// registered a writer, so nobody will). Only ever moves `false → true`.
+    /// registered a writer, so nobody will).
     ///
     /// Read exclusively by the dead-key diagnostic — see
     /// [`LiveConfigRegistry::is_dead_key`].
@@ -294,7 +328,11 @@ impl LiveConfigRegistry {
                     at: SystemTime::now(),
                 }),
                 slots: RwLock::default(),
-                pinned: RwLock::new(pinned),
+                pinned: RwLock::new(PinState {
+                    keys: pinned,
+                    #[cfg(feature = "dev-reload")]
+                    checkpoint: None,
+                }),
                 has_providers: AtomicBool::new(false),
             }),
         }
@@ -329,9 +367,10 @@ impl LiveConfigRegistry {
             return false;
         }
         if let Some(slot) = self.inner.slots.read().unwrap().get(key)
-            && slot.sender.borrow().value.is_some() {
-                return false;
-            }
+            && slot.sender.borrow().value.is_some()
+        {
+            return false;
+        }
         self.inner.boot.read().unwrap().config.raw(key).is_none()
     }
 
@@ -349,47 +388,90 @@ impl LiveConfigRegistry {
     /// 2. The pinned set is **replaced** (not merged): the env overlay keys and
     ///    the drained `override_config_value` keys are both recomputed from
     ///    scratch every cycle.
-    /// 3. Already-materialized slots are pushed the new value **only when the
-    ///    boot value actually changed** between the old and new snapshot. This
-    ///    is the rule that keeps a runtime provider push alive: the single
-    ///    surviving `ConfigProvider::watch` task writes into this same
-    ///    instance, and an unconditional re-push would revert its updates on
-    ///    every unrelated patch. A key whose YAML value *did* change is
-    ///    deliberately allowed to win over a runtime push — the edit is the
-    ///    more recent human intent.
+    /// 3. Changed boot values and pin transitions reach existing handles.
+    ///    Unrelated edits preserve runtime writes. Late pins may have changed
+    ///    a value without updating the boot snapshot.
     ///
-    /// Pinned keys are skipped entirely (same guarantee `set` gives), and a key
-    /// dropped from the config pushes an absence, so `LiveConfig::get` starts
-    /// reporting `NotFound` again.
+    /// The old snapshots stay available until the dev loop accepts the build.
     #[cfg(feature = "dev-reload")]
     pub(crate) fn reseed(&self, config: &R2eConfig, pinned: HashSet<String>) {
-        let previous = {
-            let mut boot = self.inner.boot.write().unwrap();
-            std::mem::replace(
-                &mut *boot,
-                BootSnapshot {
-                    config: config.clone(),
-                    at: SystemTime::now(),
-                },
-            )
+        // Writers take pins before slots. Holding the slot map across the boot
+        // swap also prevents a first read from seeding a slot in between.
+        let mut pins = self.inner.pinned.write().unwrap();
+        let slots = self.inner.slots.read().unwrap();
+        let previous = std::mem::replace(
+            &mut *self.inner.boot.write().unwrap(),
+            BootSnapshot {
+                config: config.clone(),
+                at: SystemTime::now(),
+            },
+        );
+        let old_pins = std::mem::replace(&mut pins.keys, pinned);
+        let fingerprint = |value: Option<&ConfigValue>| {
+            use std::hash::{DefaultHasher, Hash, Hasher};
+            let mut hasher = DefaultHasher::new();
+            value.hash(&mut hasher);
+            hasher.finish()
         };
-        *self.inner.pinned.write().unwrap() = pinned;
+        let mut snapshots = HashMap::with_capacity(slots.len());
+        for (key, slot) in slots.iter() {
+            let current = slot.sender.borrow().clone();
+            // Compare pins against the effective value (including late
+            // overrides). For unpinned keys compare the two boot values so
+            // unrelated edits leave a provider's newer value untouched.
+            let before = if old_pins.contains(key) || pins.keys.contains(key) {
+                current.value.as_ref()
+            } else {
+                previous.config.raw(key)
+            };
+            let after = config.raw(key);
+            if fingerprint(before) != fingerprint(after) {
+                slot.publish(after.cloned(), false);
+            }
+            snapshots.insert(key.clone(), current);
+        }
+        pins.checkpoint.get_or_insert(ReloadCheckpoint {
+            boot: previous,
+            pinned: old_pins,
+            slots: snapshots,
+            has_providers: self.inner.has_providers.load(Ordering::Relaxed),
+        });
+    }
 
-        // Only slots that already exist need a push — the rest seed lazily from
-        // the snapshot we just installed.
-        let materialized: Vec<String> = self.inner.slots.read().unwrap().keys().cloned().collect();
-        for key in materialized {
-            if self.is_pinned(&key) {
-                continue;
-            }
-            // "Did this key's value change?" answered with the project's
-            // existing structural digest — `ConfigValue` holds an `f64` variant
-            // and deliberately does not derive `PartialEq`.
-            let keys = [key.as_str()];
-            if config.config_fingerprint(&keys) == previous.config.config_fingerprint(&keys) {
-                continue;
-            }
-            self.publish(&key, config.raw(&key).cloned());
+    #[cfg(feature = "dev-reload")]
+    pub(crate) fn finish_reload(&self, commit: bool) {
+        let mut pins = self.inner.pinned.write().unwrap();
+        let Some(mut old) = pins.checkpoint.take() else {
+            return;
+        };
+        if commit {
+            return;
+        }
+
+        let slots = self.inner.slots.read().unwrap();
+        *self.inner.boot.write().unwrap() = old.boot;
+        pins.keys = old.pinned;
+        self.inner
+            .has_providers
+            .store(old.has_providers, Ordering::Relaxed);
+        for (key, slot) in slots.iter() {
+            let previous = old.slots.remove(key);
+            slot.sender.send_if_modified(|current| {
+                // A surviving provider can keep writing during assembly.
+                if (current.runtime_write && !pins.keys.contains(key))
+                    || previous
+                        .as_ref()
+                        .is_some_and(|s| s.version == current.version)
+                {
+                    return false;
+                }
+                // Restore even slots first accessed during the rejected build.
+                // Never reuse a version that a typed handle may have cached.
+                let mut restored = previous.unwrap_or_else(|| self.boot_snapshot(key));
+                restored.version = current.version.saturating_add(1);
+                *current = restored;
+                true
+            });
         }
     }
 
@@ -423,7 +505,7 @@ impl LiveConfigRegistry {
     }
 
     pub fn get<T: FromConfigValue>(&self, key: &str) -> Result<T, ConfigError> {
-        self.slot(key).sender.borrow().get::<T>(key)
+        self.snapshot(key).get::<T>(key)
     }
 
     #[must_use]
@@ -433,10 +515,12 @@ impl LiveConfigRegistry {
 
     pub fn set(&self, key: impl Into<String>, value: impl Into<ConfigValue>) -> bool {
         let key = key.into();
-        if self.is_pinned(&key) {
+        let value = value.into();
+        let pins = self.inner.pinned.read().unwrap();
+        if pins.keys.contains(&key) {
             return false;
         }
-        self.publish(&key, Some(value.into()));
+        self.slot(&key).publish(Some(value), true);
         true
     }
 
@@ -451,37 +535,18 @@ impl LiveConfigRegistry {
     /// write.
     pub(crate) fn pin_set(&self, key: impl Into<String>, value: impl Into<ConfigValue>) {
         let key = key.into();
-        // Same lock order as `set` (pinned → slots); released before touching
-        // the slot map so the two are never held together.
-        self.inner.pinned.write().unwrap().insert(key.clone());
-        self.publish(&key, Some(value.into()));
+        let value = value.into();
+        let mut pins = self.inner.pinned.write().unwrap();
+        pins.keys.insert(key.clone());
+        self.slot(&key).publish(Some(value), false);
     }
 
     pub fn set_error(&self, key: impl Into<String>, error: impl ToString) {
         let key = key.into();
-        let slot = self.slot(&key);
-        let mut snapshot = slot.sender.borrow().clone();
-        snapshot.last_error = Some(error.to_string());
-        let _ = slot.sender.send_replace(snapshot);
-    }
-
-    /// Publish `value` at a bumped version, bypassing the pin check.
-    ///
-    /// `None` publishes an *absence*, so `LiveConfig::get` starts reporting
-    /// `NotFound` again — what a key dropped from the config between two
-    /// dev-reload cycles needs.
-    fn publish(&self, key: &str, value: Option<ConfigValue>) {
-        let slot = self.slot(key);
-        let mut snapshot = slot.sender.borrow().clone();
-        snapshot.value = value;
-        snapshot.version = snapshot.version.saturating_add(1);
-        snapshot.updated_at = Some(SystemTime::now());
-        snapshot.last_error = None;
-        let _ = slot.sender.send_replace(snapshot);
-    }
-
-    fn is_pinned(&self, key: &str) -> bool {
-        self.inner.pinned.read().unwrap().contains(key)
+        let error = error.to_string();
+        self.slot(&key).sender.send_modify(|snapshot| {
+            snapshot.last_error = Some(error);
+        });
     }
 
     /// Resolve the slot for `key`, creating (and boot-seeding) it on first use.
@@ -510,6 +575,8 @@ impl LiveConfigRegistry {
                 version: 1,
                 updated_at: Some(boot.at),
                 last_error: None,
+                #[cfg(feature = "dev-reload")]
+                runtime_write: false,
             },
             None => LiveConfigSnapshot::default(),
         }
@@ -580,7 +647,7 @@ impl<T: FromConfigValue + Clone + Send + Sync + 'static> LiveConfig<T> {
 
     /// Read the current value, converting only when the snapshot version moved.
     ///
-    /// Version and value are published together by a single `send_replace`, so
+    /// Version and value are published together by a single `send_modify`, so
     /// one `borrow()` reads a consistent pair: a cache entry tagged with the
     /// version we just observed is by construction the conversion of the value
     /// we just observed. A cached entry is therefore never served for a newer
@@ -596,9 +663,11 @@ impl<T: FromConfigValue + Clone + Send + Sync + 'static> LiveConfig<T> {
         let (version, raw) = {
             let snapshot = self.slot.sender.borrow();
             if let Some(entry) = self.cache.load().as_ref()
-                && entry.version == snapshot.version {
-                    return Ok(entry.value.clone());
-                }
+                && entry.version == snapshot.version
+            {
+                drop(snapshot);
+                return Ok(entry.value.clone());
+            }
             (snapshot.version, snapshot.value.clone())
         };
         // A missing value caches nothing: the key stays `NotFound` until a
@@ -641,7 +710,8 @@ impl<T: FromConfigValue> LiveConfigReceiver<T> {
     }
 
     pub fn borrow_and_update(&mut self) -> Result<T, ConfigError> {
-        self.receiver.borrow_and_update().get::<T>(&self.key)
+        let snapshot = self.receiver.borrow_and_update().clone();
+        snapshot.get::<T>(&self.key)
     }
 
     #[must_use]

@@ -309,8 +309,11 @@ async fn indexed_graph_checks_every_slot_including_forward_dependencies() {
             + i128::from(h)
     }
 
-    // The last provision is at the head of the full block. The first
-    // provision (u8) is beyond it, in the same short tail as ShutdownToken.
+    // Exercise every slot after a Next step. The first provision (u8)
+    // is in the short tail with ShutdownToken and the producer output.
+    #[derive(Clone)]
+    struct Padding<const N: usize>;
+
     let app = AppBuilder::new()
         .provide(1u8)
         .register::<Total>()
@@ -322,6 +325,14 @@ async fn indexed_graph_checks_every_slot_including_forward_dependencies() {
         .provide(7i64)
         .provide(8u64)
         .provide(true)
+        .provide(Padding::<0>)
+        .provide(Padding::<1>)
+        .provide(Padding::<2>)
+        .provide(Padding::<3>)
+        .provide(Padding::<4>)
+        .provide(Padding::<5>)
+        .provide(Padding::<6>)
+        .provide(Padding::<7>)
         .try_build_state()
         .await
         .unwrap();

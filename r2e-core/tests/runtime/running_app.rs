@@ -482,3 +482,70 @@ fn dropping_an_app_counts_its_live_after_drain_services() {
     assert!(captured.contains(DROP_WARNING), "{}", captured.dump());
     assert!(captured.contains("aborted_tasks=1"), "{}", captured.dump());
 }
+
+#[derive(Clone, Copy)]
+enum FailAt {
+    PostConstruct,
+    OnStart,
+}
+
+#[r2e_core::prelude::controller]
+struct FailedBoot {
+    #[inject]
+    phase: FailAt,
+}
+
+#[r2e_core::prelude::routes]
+impl FailedBoot {
+    #[get("/")]
+    async fn index(&self) {}
+
+    #[post_construct]
+    fn initialize(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        match self.phase {
+            FailAt::PostConstruct => Err("initialize failed".into()),
+            FailAt::OnStart => Ok(()),
+        }
+    }
+
+    #[on_start]
+    fn start(&self) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+        Err("start failed".into())
+    }
+}
+
+#[r2e_core::test]
+async fn failed_controller_boot_signals_plugins_without_running_disposers() {
+    use r2e_core::RegisterController;
+    for (phase, message) in [
+        (FailAt::OnStart, "start failed"),
+        (FailAt::PostConstruct, "initialize failed"),
+    ] {
+        for kind in [HookKind::Sync, HookKind::Async, HookKind::AfterDrain] {
+            let log = Log::default();
+            let app = AppBuilder::new()
+                .provide(phase)
+                .plugin(HookPlugin {
+                    kind,
+                    log: log.clone(),
+                })
+                .build_state()
+                .await
+                .register_controller::<FailedBoot>()
+                .on_stop(|_| async { panic!("aborted start must skip on_stop") });
+            let err = app
+                .prepare("127.0.0.1:0")
+                .start_in_process()
+                .await
+                .err()
+                .expect("boot failed");
+            assert!(err.to_string().contains(message), "{err}");
+            let expected = if matches!(kind, HookKind::Sync) {
+                vec!["sync"]
+            } else {
+                vec![]
+            };
+            assert_eq!(*log.lock().unwrap(), expected, "{message}");
+        }
+    }
+}

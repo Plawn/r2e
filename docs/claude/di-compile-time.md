@@ -18,8 +18,11 @@ target is downstream `cargo check` with dependencies already compiled.
    `type_list/provision_index.rs`, `ProvisionIndex` maps eight adjacent
    `TCons` cells to one block containing a tuple of eight types and the
    index of the tail. Zero to seven trailing cells use their original list.
-   A membership witness selects a slot or continues to the next block.
-   Each occurrence has its own witness, including duplicates.
+   The two `Contains` implementations on a block either select a local
+   `Slot<N>` or continue to the next block with `Next<I>`. Keep the eight
+   `HasSlot<Bean, N>` implementations on the tuple alone. Putting them
+   on the block makes rustc match the entire remaining index for each
+   candidate. Each occurrence has its own witness, including duplicates.
 3. **Check the completed graph.** Both `build_state` and `try_build_state`
    require `R: AllGroupsSatisfied<P::Index, W>`, which checks each group with
    `AllSatisfied`. This permits forward references. The solver depth is the
@@ -28,6 +31,13 @@ target is downstream `cargo check` with dependencies already compiled.
    between 1 500 and 1 900 edges.
    Materialize the original `P` with `BuildHList`. Runtime sort, overrides,
    hooks, and controller access continue to use the existing paths.
+4. **Check controller and service dependencies on the materialized state.**
+   `BeanState<L>` uses `L::Index` for `Contains`. For each eight-cell run of
+   `HCons`, a `StateBlock` reuses the tuple's `HasSlot` checks. It consumes
+   eight `There` steps in one obligation when searching the next block.
+   The witnesses remain the same `Here` and `There<I>` used by `HasBean`.
+   Runtime access still reads the original HList. See the
+   [generic bounds and custom list migration](../migration/di-provision-index.md#controller-and-service-dependencies).
 
 ## Reproduce and verify
 
@@ -56,14 +66,25 @@ before this work; "index only" is the eight-slot index with a flat `R`):
 A crate that only defines 100 beans (no builder chain) checks in about 0.3 s,
 so at that size the graph check is within 0.3 s of the floor.
 
+The follow-up moved slot selection from `Contains` to `HasSlot`.
+Both runs used eight-slot blocks on Apple Silicon with the same nightly.
+Each time is the median of three checks with dependencies already built.
+
+| beans × deps | `7c1abd35` | With `HasSlot` |
+|---|---:|---:|
+| 100 × 10 | 0.55 s | 0.53 s |
+| 250 × 10 | 1.69 s | 1.52 s |
+| 500 × 5 | 5.39 s | 3.93 s |
+
 ## What is left
 
-- The check at `build_state()` is still superlinear in the number of
-  **distinct required types**: about 1.1 s at 300 beans, 4.4 s at 500 (and
-  +670 MB of rustc memory), independent of the edge count. Not profiled yet
-  (`-Zself-profile` + `summarize`).
-- Wider blocks do not help: 16 or 32 slots per block move the 500 × 5 case by
-  less than 10 %. Walking the index is not the remaining cost.
+- The cost of checking **distinct required types** still grows superlinearly.
+  Compare graphs with similar edge counts, such as 250 × 10 and 500 × 5,
+  to distinguish this from the cost of emitting constructor arguments.
+- Wider blocks had little effect before tuple-local lookup. With `HasSlot`,
+  a 16-slot experiment improved the 500 × 5 case further, but would change
+  `ProvisionIndex::Index` and the inferred witnesses. Keep the eight-slot
+  shape for compatibility.
 - `recursion_limit` now depends on the number of provisions only (the HList
   state), not on dependencies: the default 128 holds up to about 110 beans,
   512 up to about 500.

@@ -12,20 +12,31 @@ pub struct MyService;
 pub struct ApiController {
     #[inject]
     service: MyService,
+    #[inject]
+    count: u32,
 }
 
 #[routes]
 impl ApiController {
     #[get("/")]
     async fn index(&self) -> &'static str {
-        let _ = &self.service;
+        let _ = (&self.service, self.count);
         "ok"
     }
 }
 
 async fn _assemble() {
+    // The full block contains the counter. MyService is in the short tail.
     let app = AppBuilder::new()
         .provide(MyService)
+        .provide(0u8)
+        .provide(0u16)
+        .provide(0u32)
+        .provide(0u64)
+        .provide(0i8)
+        .provide(0i16)
+        .provide(0i32)
+        .provide(0i64)
         .build_state()
         .await;
     let _service: MyService = app.state().get::<MyService>();

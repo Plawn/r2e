@@ -34,6 +34,24 @@ concatenating it into a flat list.
    `type Index = Self` if its existing `Contains` implementations already
    describe membership. For a custom tail that will receive further registrations,
    use a provision list ending in `TNil` so every partial block can be indexed.
-4. Let Rust infer the lookup witness at concrete call sites. Controller and
-   endpoint registration still check dependencies against the materialized
-   state. Runtime factories, construction order, and hooks use the bean registry.
+4. Let Rust infer the lookup witness at concrete call sites. Runtime factories,
+   construction order, and hooks use the bean registry.
+
+## Controller and service dependencies
+
+Controller and service registration checks the materialized `BeanState<L>`
+using an index over `L`. Ordinary registration chains need no changes.
+The same `Here` and `There<I>` witnesses still describe the same positions.
+
+1. In a generic helper that needs `BeanState<L>` to contain a bean, replace
+   the bound `L: Contains<T, I>` with `BeanState<L>: Contains<T, I>`.
+   Keep both bounds if the helper also needs the bare list. A helper that
+   checks a dependency list can use `Deps: AllSatisfied<BeanState<L>, W>`.
+2. To name the underlying proof explicitly, use `L: ProvisionIndex` and
+   `L::Index: Contains<T, I>`. Import the traits from `r2e::type_list`.
+3. If you wrap a custom list in `BeanState`, implement `ProvisionIndex` for
+   that list. Use `type Index = Self` to reuse its existing `Contains`
+   implementations. For an HList use `HNil` as the terminator so every
+   partial block can be indexed.
+4. Leave `HasBean` bounds and calls to `state.get()` unchanged. The index
+   is used only for compile-time membership proofs.

@@ -1,7 +1,7 @@
 ---
 topic: openapi
 features: openapi
-tokens: ~2500
+tokens: ~2600
 requires: core-concepts
 ---
 
@@ -14,6 +14,7 @@ requires: core-concepts
 - Bodies are documented through two traits the framework implements for its own types: the body parameter's `RequestBodySchema` (`Json<T>`, `Form<T>`, `Bytes`, `String`, `Multipart`, `TypedMultipart<T>`) and the return type's `ResponseBodySchema` (`Json<T>`, `String`, `Html<T>`, `Bytes`, `Vec<u8>`, `()`, `StatusCode`, `Redirect`, `Sse<S>`; `Result<T, E>` and `(StatusCode, T)` tuples delegate to `T`). Custom extractors / response types implement the trait; `#[status(N)]` / `#[returns(T)]` override; doc comments become summary/description.
 - A body-position parameter or a return type without the trait (an `impl Trait` return, a `Json<T>` whose `T` lacks `JsonSchema`) is documented without a body and warned about once at boot; read the warnings programmatically with `r2e::r2e_openapi::spec_warnings(&routes)`.
 - The tag defaults to the controller struct name; `#[controller(tag = "...")]` merges several controllers under one tag.
+- `#[routes]` uses shared metadata helpers from the matching `r2e-core` release. Depend on the `r2e` facade to keep macros and core compatible.
 
 Requires feature: `openapi`. Generates OpenAPI 3.1.0; users add `schemars = "1"`
 and derive `JsonSchema` on request/response types.

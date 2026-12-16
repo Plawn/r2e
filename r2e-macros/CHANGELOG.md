@@ -17,6 +17,10 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Breaking
 
+- The `#[routes]` expansion calls shared HTTP metadata helpers in
+  `r2e_core::di::meta::codegen`. Use the matching `r2e-core` release.
+  Controller syntax and route metadata are unchanged.
+
 - A `#[ws]` route judges the WebSocket handshake first (#1526). A request
   that is not an upgrade (method, `Connection`, `Upgrade`,
   `Sec-WebSocket-Key`, `Sec-WebSocket-Version`) is now refused with the

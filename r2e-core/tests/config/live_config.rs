@@ -257,3 +257,41 @@ async fn a_registered_config_provider_silences_the_diagnostic() {
         "a provider may fill the key in at runtime, so absence is not evidence of a typo"
     );
 }
+
+#[test]
+fn concurrent_publishers_assign_distinct_snapshot_versions() {
+    let registry = LiveConfigRegistry::new();
+    let handle = registry.live_config::<String>("shared");
+    let barrier = std::sync::Barrier::new(4);
+    std::thread::scope(|scope| {
+        for _ in 0..4 {
+            scope.spawn(|| {
+                barrier.wait();
+                for i in 0..500 {
+                    assert!(registry.set("shared", i.to_string()));
+                }
+            });
+        }
+    });
+    assert_eq!(handle.snapshot().version(), 2000);
+    assert_eq!(handle.get().unwrap(), "499");
+}
+
+#[test]
+fn reporting_an_error_cannot_restore_an_older_snapshot() {
+    struct UpdateDuringFormatting(LiveConfigRegistry);
+    impl std::fmt::Display for UpdateDuringFormatting {
+        fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            assert!(self.0.set("key", "latest"));
+            f.write_str("watch failed")
+        }
+    }
+
+    let registry = LiveConfigRegistry::new();
+    assert!(registry.set("key", "initial"));
+    registry.set_error("key", UpdateDuringFormatting(registry.clone()));
+    let snapshot = registry.snapshot("key");
+    assert_eq!(snapshot.version(), 2);
+    assert_eq!(snapshot.get::<String>("key").unwrap(), "latest");
+    assert_eq!(snapshot.last_error(), Some("watch failed"));
+}

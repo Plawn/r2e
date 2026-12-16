@@ -17,6 +17,12 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Breaking
 
+- Controller and service dependency checks on `BeanState<L>` now use
+  `L: ProvisionIndex` and `L::Index: Contains<T, I>`. Generic helpers can
+  bound `BeanState<L>: Contains<T, I>` directly. Custom lists can set
+  `type Index = Self`. Inferred builders, `Here` and `There` witnesses and
+  runtime access are unchanged. See the [migration guide](../docs/migration/di-provision-index.md#controller-and-service-dependencies).
+
 - `BeanError::DuplicateBean` and `BeanError::BeanBuild` gain a field each, so
   bean-graph diagnostics name the feature module that owns the bean (#1492):
   - `DuplicateBean { type_name: String, owners: Vec<String> }` — one rendered
@@ -91,6 +97,14 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Changed
 
+- HTTP, SSE and WebSocket routes share the implementation of parameter
+  metadata, schema probes and rejection collection across controllers.
+  This reduces the code that applications compile for each route.
+
+- Faster compile-time dependency checks for large bean graphs. `build_state()`
+  and `try_build_state()` now resolve each slot within its eight-type tuple.
+  The builder API, state layout and runtime bean resolution are unchanged.
+
 - An `#[sse]` method returning an alias of `Result` gets a diagnostic that
   names the cause (#1657): `` `#[sse]` cannot stream `Result<..>`: it is not a
   `Stream` ``, with a note to spell `Result<S, E>` out. The bound sits on
@@ -115,6 +129,25 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Fixed
 
+- Eager constructors can now depend on lazy beans, including transitive
+  async dependencies. A failed constructor in that chain returns a
+  `BeanBuild` error. Unused lazy slots no longer keep the graph alive.
+- The injected `ShutdownToken` now signals an aborted start even when worker
+  validation or listener setup fails before the first lifecycle hook runs.
+  A controller `#[post_construct]` error also signals synchronous plugin
+  shutdown hooks, as an `#[on_start]` error already did.
+- Live config writers now advance versions atomically. A concurrent error
+  report can no longer overwrite a newer value with an older snapshot.
+- Under `dev-reload`, stopped graphs get fresh shutdown tokens and edits to
+  typed settings reach their transitive consumers. Existing live handles
+  follow pin changes. A rejected build restores the preceding boot config,
+  pins and live values while preserving newer writes to unpinned keys.
+- Unclosed placeholders and reference cycles no longer echo the containing
+  config value in error messages.
+
+- A streaming `WsWriter` now checks for a claimed close under the socket
+  lock. This prevents a cancelled send from taking the wake-up needed to
+  finish the read half's close reply on a busy connection.
 - `WsStream::next` and `WsReader::next` are cancel-safe for the peer's close
   frame and for the receive error of an oversized message (#1655): it is
   parked before the bounded wait for the answer (the close reply, the `1009`)

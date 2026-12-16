@@ -21,12 +21,11 @@
 //!
 //! # Compile-Time Verification
 //!
-//! When `build_state()` is called, the requirement list `R` (every dependency
-//! declared by registered beans and, at `register_controller()`, each
-//! controller's `Deps`) is checked via [`AllSatisfied`]. For bean construction
-//! [`ProvisionIndex`] groups `P` into blocks of eight. Controllers are checked
-//! against the materialized state. `AllSatisfied` walks the requirement list and
-//! resolves one [`Contains`] bound per element.
+//! At `build_state()`, [`AllGroupsSatisfied`] checks the requirement groups
+//! in `R` against the provisions in `P`. [`ProvisionIndex`] groups `P` into
+//! blocks of eight. At `register_controller()`, the controller's dependencies
+//! are checked against the materialized [`BeanState`] with the same grouping.
+//! In both cases [`AllSatisfied`] resolves one [`Contains`] bound per dependency.
 //!
 //! If a required type is missing, the compiler produces a clear error message
 //! thanks to `#[diagnostic::on_unimplemented]`.
@@ -259,8 +258,8 @@ impl<H, X, T, I> Contains<H, There<I>> for HCons<X, T> where T: Contains<H, I> {
 ///   `state.get::<T>()` still monomorphizes to `(*arc).tail.tail.head.clone()`:
 ///   one dereference, then the same constant field offset as before. No
 ///   `TypeId` lookup, no hashing, no downcast.
-/// - [`Contains<H, Idx>`] — delegated, so `AllSatisfied` checks (controller
-///   `Deps`, gRPC/MCP service registration) work against the wrapper.
+/// - [`Contains<H, Idx>`] — checked against `L::Index` for `L: ProvisionIndex`.
+///   Controller and service dependency checks retain the HList witnesses.
 /// - [`BeanLookup`] — delegated, for the witness-free `state.bean::<T>()`.
 ///   That one is **not** a fixed offset and never was: it is a runtime walk
 ///   down the list comparing `TypeId`s, O(N) constant integer compares. This
@@ -326,7 +325,12 @@ where
     }
 }
 
-impl<L, H, Idx> Contains<H, Idx> for BeanState<L> where L: Contains<H, Idx> {}
+impl<L, H, Idx> Contains<H, Idx> for BeanState<L>
+where
+    L: ProvisionIndex,
+    L::Index: Contains<H, Idx>,
+{
+}
 
 /// Dynamic (`TypeId`-based) bean access over a value-level HList state.
 ///

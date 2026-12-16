@@ -467,6 +467,10 @@ pub(crate) fn stage_cycle<T: Clone + Send + Sync + 'static>(
 /// a cache-hit cycle reuses the committed graph and stages nothing.
 #[cfg(feature = "dev-reload")]
 pub fn commit_dev_cycle() {
+    // load_config runs even on graph cache hits and before staging can fail.
+    if let Some(registry) = carried_live_config_registry() {
+        registry.finish_reload(true);
+    }
     let Some(store) = STAGED_CYCLE.get() else {
         return;
     };
@@ -490,6 +494,10 @@ pub fn commit_dev_cycle() {
 /// Called by `r2e::launch!` when `App::build` returns `Err`.
 #[cfg(feature = "dev-reload")]
 pub fn rollback_dev_cycle() {
+    // load_config runs even on graph cache hits and before staging can fail.
+    if let Some(registry) = carried_live_config_registry() {
+        registry.finish_reload(false);
+    }
     let Some(store) = STAGED_CYCLE.get() else {
         return;
     };

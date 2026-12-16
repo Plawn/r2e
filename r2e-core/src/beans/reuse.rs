@@ -115,7 +115,8 @@ impl BeanRegistry {
             .iter()
             .enumerate()
             .filter(|(i, _)| !lazy_alt_remove.contains(i))
-            .map(|(_, reg)| FingerprintReg {
+            .map(|(_, lazy)| &lazy.eager)
+            .map(|reg| FingerprintReg {
                 type_id: reg.type_id,
                 type_name: reg.type_name,
                 dependencies: &reg.dependencies,
@@ -137,14 +138,11 @@ impl BeanRegistry {
         // Seed the graph fingerprint with the ENTIRE config: an edit that no
         // bean declares in `config_keys()` must still invalidate the cached
         // state, or the `R2eConfig` instance inside the cached graph would be
-        // served stale. Per-bean fingerprints stay key-scoped, so such an
-        // edit rebuilds nothing — the partial-rebuild path just re-provides
-        // the fresh config.
+        // served stale. Individual key declarations stay key-scoped. Typed
+        // settings injected as a whole use the entire snapshot below.
         let mut graph_hasher = std::collections::hash_map::DefaultHasher::new();
-        match config {
-            Some(config) => config.full_fingerprint().hash(&mut graph_hasher),
-            None => 0u64.hash(&mut graph_hasher),
-        }
+        let config_fp = config.map_or(0, |config| config.full_fingerprint());
+        config_fp.hash(&mut graph_hasher);
 
         let bean_count = beans.len();
         if bean_count == 0 {
@@ -155,6 +153,17 @@ impl BeanRegistry {
         let sorted_order = Self::topological_sort(&beans)?;
 
         let mut dep_fingerprints: HashMap<TypeId, u64> = HashMap::new();
+        // Typed settings are provided values, with no factory node to
+        // fingerprint. Consumers copy them at construction. Conservatively
+        // invalidate those edges on any edit, since a provided type carries
+        // no key list. Raw config and live handles use the key rules below.
+        for &id in &self.config_derived {
+            if id != TypeId::of::<crate::config::R2eConfig>()
+                && id != TypeId::of::<crate::config::LiveConfigRegistry>()
+            {
+                dep_fingerprints.insert(id, config_fp);
+            }
+        }
         let mut per_bean: BeanFingerprints = Vec::new();
 
         for &idx in &sorted_order {

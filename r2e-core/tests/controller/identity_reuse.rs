@@ -276,3 +276,91 @@ async fn sse_parameter_reuses_the_struct_identity() {
     assert!(body.contains("data: zoe"), "{body}");
     assert_eq!(extractions.count(), 1);
 }
+
+// Hold one authenticated request inside the handler while the same guard
+// accepts a different caller and refuses a third on the shared router.
+#[derive(Clone, Default)]
+struct Calls {
+    release: Arc<r2e_core::rt::sync::Notify>,
+    entered: Arc<AtomicUsize>,
+}
+
+struct MatchCaller;
+impl SelfBuilt for MatchCaller {}
+
+impl Guard<Caller> for MatchCaller {
+    async fn check(&self, ctx: &GuardContext<'_, Caller>) -> Result<(), Rejection> {
+        let subject = ctx.identity.expect("identity required").sub();
+        assert_eq!(ctx.headers["x-user"], subject);
+        if subject == "blocked" {
+            return Err(Rejection::forbidden("blocked"));
+        }
+        Ok(())
+    }
+}
+
+#[controller]
+struct Isolated {
+    #[inject]
+    calls: Calls,
+    #[inject(identity)]
+    caller: Caller,
+}
+
+#[routes]
+impl Isolated {
+    #[post("/isolated")]
+    #[guard(MatchCaller)]
+    async fn echo(&self, #[inject(identity)] caller: Caller, body: String) -> String {
+        self.calls.entered.fetch_add(1, Ordering::SeqCst);
+        if body == "wait" {
+            self.calls.release.notified().await;
+        }
+        format!("{}:{}", self.caller.sub(), caller.sub())
+    }
+}
+
+#[r2e_core::test]
+async fn overlapping_calls_keep_identity_and_rejections_never_read_the_body() {
+    let calls = Calls::default();
+    let extractions = Extractions::default();
+    let router = AppBuilder::new()
+        .provide(extractions.clone())
+        .provide(calls.clone())
+        .build_state()
+        .await
+        .register_controller::<Isolated>()
+        .build();
+    let post = |user: Option<&'static str>, body: Body| {
+        let router = router.clone();
+        async move {
+            let headers = user.map(|id| ("x-user", id));
+            crate::support::send(router, "POST", "/isolated", headers.as_slice(), body).await
+        }
+    };
+    let mut alice = Box::pin(post(Some("alice"), Body::from("wait")));
+    assert!(futures_util::poll!(&mut alice).is_pending());
+    assert_eq!(calls.entered.load(Ordering::SeqCst), 1);
+
+    let reads = Arc::new(AtomicUsize::new(0));
+    for (user, status) in [
+        (None, StatusCode::UNAUTHORIZED),
+        (Some("blocked"), StatusCode::FORBIDDEN),
+    ] {
+        let counter = reads.clone();
+        let body = Body::from_stream(futures_util::stream::once(async move {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Ok::<_, std::io::Error>("unexpected")
+        }));
+        assert_eq!(post(user, body).await.0, status);
+    }
+    assert_eq!(reads.load(Ordering::SeqCst), 0);
+    assert_eq!(calls.entered.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        post(Some("bob"), Body::empty()).await,
+        (StatusCode::OK, "bob:bob".into())
+    );
+    calls.release.notify_one();
+    assert_eq!(alice.await, (StatusCode::OK, "alice:alice".into()));
+    assert_eq!(extractions.count(), 4);
+}

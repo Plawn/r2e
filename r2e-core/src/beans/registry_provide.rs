@@ -196,41 +196,36 @@ impl BeanRegistry {
         if self.pinned.contains(&TypeId::of::<T>()) {
             return self;
         }
+        let eager = BeanRegistration {
+            type_id: TypeId::of::<T>(),
+            type_name: type_name::<T>(),
+            owner: self.bean_owner,
+            dependencies: T::dependencies(),
+            config_keys: T::config_keys(),
+            build_version: T::BUILD_VERSION,
+            factory: Box::new(|ctx| {
+                Box::pin(async move {
+                    let bean = T::build(&ctx).map_err(build_error::<T, _>)?;
+                    let boxed: Box<dyn Any + Send + Sync> = Box::new(bean);
+                    Ok((ctx, boxed))
+                })
+            }),
+            post_construct: None,
+            overridable,
+            reuse_clone: reuse_clone_of::<T>,
+            volatile: false,
+        };
         if T::LAZY {
             self.lazy_beans.push(LazyBeanRegistration {
-                type_id: TypeId::of::<T>(),
-                type_name: type_name::<T>(),
-                owner: self.bean_owner,
-                dependencies: T::dependencies(),
-                config_keys: T::config_keys(),
-                build_version: T::BUILD_VERSION,
-                slot_factory: Box::new(|ctx| {
-                    Arc::new(crate::di::lazy::LazySlot::new(move || {
+                eager,
+                slot_factory: || {
+                    Arc::new(crate::di::lazy::LazySlot::new(|ctx| {
                         Box::pin(async move { unwrap_lazy::<T, _>(T::build(&ctx)) })
-                    })) as Arc<dyn crate::di::lazy::LazyResolve>
-                }),
-                overridable,
+                    }))
+                },
             });
         } else {
-            self.beans.push(BeanRegistration {
-                type_id: TypeId::of::<T>(),
-                type_name: type_name::<T>(),
-                owner: self.bean_owner,
-                dependencies: T::dependencies(),
-                config_keys: T::config_keys(),
-                build_version: T::BUILD_VERSION,
-                factory: Box::new(|ctx| {
-                    Box::pin(async move {
-                        let bean = T::build(&ctx).map_err(build_error::<T, _>)?;
-                        let boxed: Box<dyn Any + Send + Sync> = Box::new(bean);
-                        Ok((ctx, boxed))
-                    })
-                }),
-                post_construct: None,
-                overridable,
-                reuse_clone: reuse_clone_of::<T>,
-                volatile: false,
-            });
+            self.beans.push(eager);
         }
         T::after_register(self);
         self
@@ -252,41 +247,36 @@ impl BeanRegistry {
         if self.pinned.contains(&TypeId::of::<T>()) {
             return self;
         }
+        let eager = BeanRegistration {
+            type_id: TypeId::of::<T>(),
+            type_name: type_name::<T>(),
+            owner: self.bean_owner,
+            dependencies: T::dependencies(),
+            config_keys: T::config_keys(),
+            build_version: T::BUILD_VERSION,
+            factory: Box::new(|ctx| {
+                Box::pin(async move {
+                    let bean = T::build(&ctx).await.map_err(build_error::<T, _>)?;
+                    let boxed: Box<dyn Any + Send + Sync> = Box::new(bean);
+                    Ok((ctx, boxed))
+                })
+            }),
+            post_construct: None,
+            overridable,
+            reuse_clone: reuse_clone_of::<T>,
+            volatile: false,
+        };
         if T::LAZY {
             self.lazy_beans.push(LazyBeanRegistration {
-                type_id: TypeId::of::<T>(),
-                type_name: type_name::<T>(),
-                owner: self.bean_owner,
-                dependencies: T::dependencies(),
-                config_keys: T::config_keys(),
-                build_version: T::BUILD_VERSION,
-                slot_factory: Box::new(|ctx| {
-                    Arc::new(crate::di::lazy::LazySlot::new(move || {
+                eager,
+                slot_factory: || {
+                    Arc::new(crate::di::lazy::LazySlot::new(|ctx| {
                         Box::pin(async move { unwrap_lazy::<T, _>(T::build(&ctx).await) })
-                    })) as Arc<dyn crate::di::lazy::LazyResolve>
-                }),
-                overridable,
+                    }))
+                },
             });
         } else {
-            self.beans.push(BeanRegistration {
-                type_id: TypeId::of::<T>(),
-                type_name: type_name::<T>(),
-                owner: self.bean_owner,
-                dependencies: T::dependencies(),
-                config_keys: T::config_keys(),
-                build_version: T::BUILD_VERSION,
-                factory: Box::new(|ctx| {
-                    Box::pin(async move {
-                        let bean = T::build(&ctx).await.map_err(build_error::<T, _>)?;
-                        let boxed: Box<dyn Any + Send + Sync> = Box::new(bean);
-                        Ok((ctx, boxed))
-                    })
-                }),
-                post_construct: None,
-                overridable,
-                reuse_clone: reuse_clone_of::<T>,
-                volatile: false,
-            });
+            self.beans.push(eager);
         }
         T::after_register(self);
         self
