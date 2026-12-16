@@ -15,6 +15,11 @@ in the root [`CHANGELOG.md`](../../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Changed
+
+- No code change: parser and validation tests added (#178). Re-released so
+  the registry carries what the repository ships.
+
 ## [0.6.2] - 2026-11-29
 
 ### Changed
