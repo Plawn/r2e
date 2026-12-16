@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-16
+
 ### Added
 
 - A plugin can add a raw tonic service to the application's gRPC server
@@ -42,6 +44,10 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 - `response_to_status` reads the body with `r2e_core::Rejection::from_rendered`
   (#1645); same result, needs the matching `r2e-core`.
+
+### Changed
+
+- Built against `r2e-core` 0.13.0 — its breaking changes surface through this crate's re-exports (see [`r2e-core/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-core-v0.13.0/r2e-core/CHANGELOG.md)).
 
 ## [0.13.1] - 2026-11-29
 

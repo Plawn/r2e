@@ -15,11 +15,17 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-16
+
 ### Fixed
 
 - `EmbeddedFrontendBuilder::base_path("/")` (or `""`) now mounts at the root,
   as if no base path were set. It used to keep `"/"` as the prefix, so the
   strip removed every path's leading slash and all files but `/` answered 404.
+
+### Changed
+
+- Built against `r2e-core` 0.13.0 — its breaking changes surface through this crate's re-exports (see [`r2e-core/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-core-v0.13.0/r2e-core/CHANGELOG.md)).
 
 ## [0.12.0] - 2026-11-24
 

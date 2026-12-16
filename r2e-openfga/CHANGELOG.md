@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-16
+
 ### Fixed
 
 - `model!` compiles in a crate that has the `r2e` facade (feature `openfga`)
@@ -26,6 +28,10 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   the caller reached it, whatever the manifest says. Call syntax, the
   `r2e_openfga::model` / `r2e_openfga::prelude::model` paths and the facade
   re-exports are unchanged.
+
+### Changed
+
+- Built against `r2e-core` 0.13.0 — its breaking changes surface through this crate's re-exports (see [`r2e-core/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-core-v0.13.0/r2e-core/CHANGELOG.md)).
 
 ## [0.12.1] - 2026-11-29
 

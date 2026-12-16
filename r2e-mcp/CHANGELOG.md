@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-16
+
 ### Breaking
 
 - `McpAuthConfig` gains the public field `jwks_min_refresh_interval_secs`
@@ -111,6 +113,12 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   `resource_access.<id>.roles` — `roles-claim: roles`, the Entra recipe, read
   nothing either), then the path walked through nested custom claims
   (`app.authz.groups`). An absent claim still reads as no role.
+
+### Changed
+
+- Built against `r2e-core` 0.13.0 — its breaking changes surface through this crate's re-exports (see [`r2e-core/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-core-v0.13.0/r2e-core/CHANGELOG.md)).
+- Built against `r2e-security` 0.14.0 — its breaking changes surface through this crate's re-exports (see [`r2e-security/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-security-v0.14.0/r2e-security/CHANGELOG.md)).
+- Built against `r2e-test` 0.14.0 — its breaking changes surface through this crate's re-exports (see [`r2e-test/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-test-v0.14.0/r2e-test/CHANGELOG.md)).
 
 ## [0.15.1] - 2026-11-29
 

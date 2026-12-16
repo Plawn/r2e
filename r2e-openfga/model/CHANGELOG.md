@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-16
+
 ### Changed
 
 - No code change: parser and validation tests added (#178). Re-released so

@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-16
+
 ### Breaking
 
 - Controller and service dependency checks on `BeanState<L>` now use
@@ -199,6 +201,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   When the budget runs out before the frame is written, the call now fails
   with `WsError::Closed`; a written frame still gives `Ok(())`, answered or
   not.
+
+### Changed
+
+- Built against `r2e-http` 0.8.0 — its breaking changes surface through this crate's re-exports (see [`r2e-http/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-http-v0.8.0/r2e-http/CHANGELOG.md)).
+- Built against `r2e-macros` 0.15.0 — its breaking changes surface through this crate's re-exports (see [`r2e-macros/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-macros-v0.15.0/r2e-macros/CHANGELOG.md)).
 
 ## [0.12.1] - 2026-11-29
 
