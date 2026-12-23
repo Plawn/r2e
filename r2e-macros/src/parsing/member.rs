@@ -60,22 +60,22 @@ pub struct MemberRules {
     pub duplicate_identity: String,
 }
 
-/// Disallowed on MCP members and on an MCP-only `#[routes]` impl block.
-const MCP_DISALLOWED_ATTRS: &[&str] = &[
-    // Pre-auth/anonymous/middleware are HTTP-pipeline concepts; MCP tools sit
-    // behind one shared transport endpoint and have no per-tool middleware
-    // stack. A struct-level `#[inject(identity)]` on an MCP service is
-    // extracted once per HTTP request, before any member is dispatched, so
-    // no member can opt out of it: mixed access is `Option<I>`.
+/// Disallowed on non-HTTP transports (MCP and gRPC): HTTP-pipeline concepts,
+/// HTTP response shaping, and lifecycle/transverse markers that are not wired
+/// for non-HTTP services.
+const NON_HTTP_DISALLOWED_ATTRS: &[&str] = &[
+    // Pre-auth/anonymous/middleware are HTTP-pipeline concepts; MCP and gRPC
+    // services have no per-method tower stack, and a struct-level
+    // `#[inject(identity)]` applies uniformly (mixed access uses `Option<I>`).
     "anonymous",
     "pre_guard",
     "middleware",
     "layer",
-    // HTTP response shaping has no MCP equivalent.
+    // HTTP response shaping has no MCP/gRPC equivalent.
     "status",
     "returns",
-    // Lifecycle / transverse markers are not wired for MCP services (same
-    // rationale as gRPC): left unrejected they would silently never run.
+    // Lifecycle / transverse markers are not wired for non-HTTP services:
+    // left unrejected they would silently never run or fail with confusing errors.
     "pre_destroy",
     "post_construct",
     "on_start",
@@ -84,28 +84,11 @@ const MCP_DISALLOWED_ATTRS: &[&str] = &[
     "async_exec",
 ];
 
+/// Disallowed on MCP members and on an MCP-only `#[routes]` impl block.
+const MCP_DISALLOWED_ATTRS: &[&str] = NON_HTTP_DISALLOWED_ATTRS;
+
 /// Disallowed on `#[grpc_routes]` methods and impl blocks.
-const GRPC_DISALLOWED_ATTRS: &[&str] = &[
-    // Pre-auth/middleware are HTTP-pipeline concepts: a gRPC method has no
-    // per-method tower stack. `#[anonymous]` stays out too: a struct-level
-    // identity authenticates every method of the service, and a service
-    // mixing public and protected methods declares `Option<I>` (struct
-    // field or method parameter) instead of opting methods out.
-    "anonymous",
-    "pre_guard",
-    "middleware",
-    "layer",
-    // Lifecycle / transverse markers are not wired for gRPC services. Left
-    // unrejected they either silently never run (sync shapes drop into
-    // `other_methods`) or die with a confusing E0407 "not a member of trait"
-    // (async shapes land in the tonic trait impl). Reject them up front.
-    "pre_destroy",
-    "post_construct",
-    "on_start",
-    "scheduled",
-    "consumer",
-    "async_exec",
-];
+const GRPC_DISALLOWED_ATTRS: &[&str] = NON_HTTP_DISALLOWED_ATTRS;
 
 /// The MCP member markers, stripped off the emitted method.
 pub const MCP_MEMBER_MARKERS: &[&str] = &["tool", "resource", "prompt", "completion", "method"];

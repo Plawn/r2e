@@ -206,6 +206,18 @@ impl WorkerSlot {
             .fetch_add(waited.as_nanos() as u64, Ordering::Relaxed);
     }
 
+    /// Roll back [`record_crossing`](Self::record_crossing) +
+    /// [`mailbox_enqueued`](Self::mailbox_enqueued) when a send fails.
+    pub(crate) fn mailbox_undo_enqueued(&self, local: bool) {
+        self.mailbox_depth.fetch_sub(1, Ordering::Relaxed);
+        self.mailbox_sends.fetch_sub(1, Ordering::Relaxed);
+        if local {
+            self.local_crossings.fetch_sub(1, Ordering::Relaxed);
+        } else {
+            self.remote_crossings.fetch_sub(1, Ordering::Relaxed);
+        }
+    }
+
     /// Point-in-time copy of every counter.
     pub fn snapshot(&self) -> WorkerSnapshot {
         WorkerSnapshot {

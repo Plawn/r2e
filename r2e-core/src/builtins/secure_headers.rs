@@ -35,6 +35,7 @@ use crate::plugin::Plugin;
 /// `SecureHeaders::builder()` for custom configuration.
 pub struct SecureHeaders {
     headers: Vec<(HeaderName, HeaderValue)>,
+    invalid: Vec<String>,
 }
 
 impl SecureHeaders {
@@ -67,6 +68,9 @@ impl Plugin for SecureHeaders {
         _config: Option<Self::Config>,
         ctx: &mut crate::plugin::PluginBuildContext,
     ) -> Result<Self::Provided, crate::plugin::PluginBuildError> {
+        if !self.invalid.is_empty() {
+            return Err(format!("SecureHeaders invalid header value(s): {}", self.invalid.join("; ")).into());
+        }
         let headers = self.headers;
         // Response-header policy: in the `Cors` band so the headers also land
         // on a preflight answer and on a rejection from an `Auth` gate.
@@ -174,28 +178,13 @@ impl SecureHeadersBuilder {
     /// Build the [`SecureHeaders`] plugin.
     pub fn build(self) -> SecureHeaders {
         let mut headers = Vec::new();
+        let mut invalid = Vec::new();
 
         if self.content_type_options {
             headers.push((
                 HeaderName::from_static("x-content-type-options"),
                 HeaderValue::from_static("nosniff"),
             ));
-        }
-
-        if let Some(ref fo) = self.frame_options
-            && let Ok(val) = HeaderValue::from_str(fo) {
-                headers.push((HeaderName::from_static("x-frame-options"), val));
-            }
-
-        if self.hsts {
-            let value = if self.hsts_include_subdomains {
-                format!("max-age={}; includeSubDomains", self.hsts_max_age)
-            } else {
-                format!("max-age={}", self.hsts_max_age)
-            };
-            if let Ok(val) = HeaderValue::from_str(&value) {
-                headers.push((HeaderName::from_static("strict-transport-security"), val));
-            }
         }
 
         if self.xss_protection {
@@ -205,21 +194,36 @@ impl SecureHeadersBuilder {
             ));
         }
 
-        if let Some(ref rp) = self.referrer_policy
-            && let Ok(val) = HeaderValue::from_str(rp) {
-                headers.push((HeaderName::from_static("referrer-policy"), val));
-            }
+        let mut push_checked = |name: HeaderName, raw: &str| match HeaderValue::from_str(raw) {
+            Ok(val) => headers.push((name, val)),
+            Err(err) => invalid.push(format!("{name}: {err}")),
+        };
 
-        if let Some(ref csp) = self.content_security_policy
-            && let Ok(val) = HeaderValue::from_str(csp) {
-                headers.push((HeaderName::from_static("content-security-policy"), val));
-            }
+        if let Some(ref fo) = self.frame_options {
+            push_checked(HeaderName::from_static("x-frame-options"), fo);
+        }
 
-        if let Some(ref pp) = self.permissions_policy
-            && let Ok(val) = HeaderValue::from_str(pp) {
-                headers.push((HeaderName::from_static("permissions-policy"), val));
-            }
+        if self.hsts {
+            let value = if self.hsts_include_subdomains {
+                format!("max-age={}; includeSubDomains", self.hsts_max_age)
+            } else {
+                format!("max-age={}", self.hsts_max_age)
+            };
+            push_checked(HeaderName::from_static("strict-transport-security"), &value);
+        }
 
-        SecureHeaders { headers }
+        if let Some(ref rp) = self.referrer_policy {
+            push_checked(HeaderName::from_static("referrer-policy"), rp);
+        }
+
+        if let Some(ref csp) = self.content_security_policy {
+            push_checked(HeaderName::from_static("content-security-policy"), csp);
+        }
+
+        if let Some(ref pp) = self.permissions_policy {
+            push_checked(HeaderName::from_static("permissions-policy"), pp);
+        }
+
+        SecureHeaders { headers, invalid }
     }
 }

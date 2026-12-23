@@ -143,13 +143,7 @@ impl<'de> ValueDeserializer<'de> {
     }
 }
 
-fn parse_bool(s: &str) -> Option<bool> {
-    match s.to_ascii_lowercase().as_str() {
-        "true" | "1" | "yes" => Some(true),
-        "false" | "0" | "no" => Some(false),
-        _ => None,
-    }
-}
+use super::value::parse_bool_str as parse_bool;
 
 macro_rules! coerce_signed {
     ($($method:ident),+) => {

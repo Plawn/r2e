@@ -62,6 +62,8 @@ pub enum MailboxError {
     /// The worker exists but has not attached its mailbox (its services are
     /// not up yet, or it never attached).
     NotAttached(usize),
+    /// `attach`: the worker already has an attached mailbox.
+    AlreadyAttached(usize),
     /// The worker dropped its mailbox (it is shutting down).
     Closed(usize),
     /// `try_send_to`: the mailbox is at capacity.
@@ -75,6 +77,7 @@ impl std::fmt::Display for MailboxError {
         match self {
             Self::NoSuchWorker(w) => write!(f, "no worker {w}"),
             Self::NotAttached(w) => write!(f, "worker {w} has not attached its mailbox"),
+            Self::AlreadyAttached(w) => write!(f, "worker {w} already attached its mailbox"),
             Self::Closed(w) => write!(f, "worker {w} closed its mailbox"),
             Self::Full(w) => write!(f, "worker {w}'s mailbox is full"),
             Self::NoReply(w) => write!(f, "worker {w} dropped the reply without answering"),
@@ -157,9 +160,8 @@ impl<M: Send + 'static> Mailboxes<M> {
     /// once per worker, on the worker; the receiver is `!Send`-free but
     /// intended to be consumed by a `spawn_local` task.
     ///
-    /// Fails with [`MailboxError::NotAttached`]'s sibling — a second attach on
-    /// the same worker — as `Err(MailboxError::Full)` is never returned here;
-    /// re-attaching replaces nothing and is reported as an error.
+    /// Fails with [`MailboxError::AlreadyAttached`] on a second attach for the
+    /// same worker; re-attaching replaces nothing and is reported as an error.
     pub fn attach(&self, ctx: &WorkerContext) -> Result<Mailbox<M>, MailboxError> {
         let id = ctx.id();
         let (tx, rx) = mpsc::channel(self.inner.capacity);
@@ -177,7 +179,7 @@ impl<M: Send + 'static> Mailboxes<M> {
             v
         });
         if duplicate {
-            return Err(MailboxError::Closed(id));
+            return Err(MailboxError::AlreadyAttached(id));
         }
         Ok(Mailbox {
             id,
@@ -190,18 +192,19 @@ impl<M: Send + 'static> Mailboxes<M> {
         self.inner.set.slot(id)
     }
 
-    fn account(&self, target: usize) {
+    fn account(&self, target: usize) -> bool {
+        let local =
+            WorkerInfo::current().is_some_and(|w| w.is_data_plane() && w.id() == target);
         if let Some(slot) = self.slot(target) {
-            let local =
-                WorkerInfo::current().is_some_and(|w| w.is_data_plane() && w.id() == target);
             slot.record_crossing(local);
             slot.mailbox_enqueued();
         }
+        local
     }
 
-    fn undo_account(&self, target: usize) {
+    fn undo_account(&self, target: usize, local: bool) {
         if let Some(slot) = self.slot(target) {
-            slot.mailbox_dequeued(std::time::Duration::ZERO);
+            slot.mailbox_undo_enqueued(local);
         }
     }
 
@@ -214,7 +217,7 @@ impl<M: Send + 'static> Mailboxes<M> {
         let Some(tx) = slot else {
             return Err(self.missing(target));
         };
-        self.account(target);
+        let local = self.account(target);
         let env = Envelope {
             msg,
             sent_at: Instant::now(),
@@ -222,7 +225,7 @@ impl<M: Send + 'static> Mailboxes<M> {
         match tx.send(env).await {
             Ok(()) => Ok(()),
             Err(_) => {
-                self.undo_account(target);
+                self.undo_account(target, local);
                 Err(MailboxError::Closed(target))
             }
         }
@@ -235,7 +238,7 @@ impl<M: Send + 'static> Mailboxes<M> {
         let Some(Some(tx)) = senders.get(target) else {
             return Err((self.missing(target), msg));
         };
-        self.account(target);
+        let local = self.account(target);
         let env = Envelope {
             msg,
             sent_at: Instant::now(),
@@ -243,11 +246,11 @@ impl<M: Send + 'static> Mailboxes<M> {
         match tx.try_send(env) {
             Ok(()) => Ok(()),
             Err(mpsc::error::TrySendError::Full(env)) => {
-                self.undo_account(target);
+                self.undo_account(target, local);
                 Err((MailboxError::Full(target), env.msg))
             }
             Err(mpsc::error::TrySendError::Closed(env)) => {
-                self.undo_account(target);
+                self.undo_account(target, local);
                 Err((MailboxError::Closed(target), env.msg))
             }
         }
