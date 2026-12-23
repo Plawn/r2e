@@ -242,32 +242,22 @@ impl BeanRegistry {
 
         hasher.finish()
     }
-}
 
-#[cfg(all(test, feature = "dev-reload"))]
-mod fingerprint_tests {
-    use super::*;
-
-    #[test]
-    fn eager_and_lazy_registration_modes_have_distinct_fingerprints() {
+    /// Test helper: compute the per-bean fingerprint for a synthetic
+    /// registration with the given `type_id` and `is_lazy` mode.
+    #[cfg(feature = "dev-reload")]
+    #[doc(hidden)]
+    pub fn __fingerprint_for_mode(type_id: TypeId, type_name: &'static str, is_lazy: bool) -> u64 {
         let dependencies = Vec::new();
         let config_keys = Vec::new();
-        let eager = FingerprintReg {
-            type_id: TypeId::of::<u32>(),
-            type_name: "u32",
+        let reg = FingerprintReg {
+            type_id,
+            type_name,
             dependencies: &dependencies,
             config_keys: &config_keys,
             build_version: 7,
-            is_lazy: false,
+            is_lazy,
         };
-        let lazy = FingerprintReg {
-            is_lazy: true,
-            ..eager
-        };
-
-        assert_ne!(
-            BeanRegistry::compute_reg_fingerprint(&eager, None, &HashMap::new()),
-            BeanRegistry::compute_reg_fingerprint(&lazy, None, &HashMap::new()),
-        );
+        Self::compute_reg_fingerprint(&reg, None, &HashMap::new())
     }
 }

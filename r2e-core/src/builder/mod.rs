@@ -948,10 +948,6 @@ pub struct AppBuilder<
     /// list at `build_inner` (reversed there so later-registered controllers
     /// dispose first), after the plugin async hooks and before the bean disposers.
     controller_disposers: Vec<crate::plugin::AsyncShutdownHook>,
-    /// Bean `#[pre_destroy]` disposers, drained from the resolved graph at
-    /// `build_state()` (reverse registration order) and run at the end of the
-    /// async shutdown phase.
-    bean_disposers: Vec<crate::plugin::AsyncShutdownHook>,
     _provided: PhantomData<P>,
     _required: PhantomData<R>,
     /// Pending feature modules whose controllers `build_state()` registers.

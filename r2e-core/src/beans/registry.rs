@@ -11,8 +11,8 @@ use std::sync::Arc;
 /// Async factory: takes BeanContext by value (to avoid lifetime issues with
 /// async captures), returns the context back along with the constructed bean.
 /// Fallible: a plugin `build` node surfaces its error as
-/// [`BeanError::PluginBuild`]; ordinary bean factories are infallible and
-/// always return `Ok`.
+/// [`BeanError::PluginBuild`], and bean/producer constructors surface theirs as
+/// [`BeanError::BeanBuild`].
 ///
 /// The **closure** is `Send` (a `BeanRegistry` is moved around before it is
 /// resolved), but the **future it returns is not**: the graph is constructed

@@ -112,11 +112,11 @@ enum ServeStrategy {
     /// candidate from `addrs` that binds).
     // Under dev-reload the constructing path (`run_sharded`) is compiled out
     // (sharding + hot-reload is unsupported), so the variant is never built.
-    #[cfg_attr(feature = "dev-reload", allow(dead_code))]
+    #[cfg_attr(any(feature = "dev-reload", not(unix)), allow(dead_code))]
     Sharded {
-        #[allow(dead_code)]
+        #[cfg_attr(any(feature = "dev-reload", not(unix)), allow(dead_code))]
         addrs: Vec<std::net::SocketAddr>,
-        #[allow(dead_code)]
+        #[cfg_attr(any(feature = "dev-reload", not(unix)), allow(dead_code))]
         workers: usize,
     },
 }

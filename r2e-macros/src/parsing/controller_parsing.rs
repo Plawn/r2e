@@ -113,10 +113,7 @@ pub struct ControllerArgs {
 }
 
 /// Parse the `#[controller(path = "...", tag = "...")]` attribute arguments.
-pub fn parse_controller_args(
-    args: proc_macro2::TokenStream,
-    span: proc_macro2::Span,
-) -> syn::Result<ControllerArgs> {
+pub fn parse_controller_args(args: proc_macro2::TokenStream) -> syn::Result<ControllerArgs> {
     let mut prefix: Option<String> = None;
     let mut tag: Option<String> = None;
 
@@ -150,7 +147,6 @@ pub fn parse_controller_args(
         }
     });
     parser.parse2(args)?;
-    let _ = span;
 
     Ok(ControllerArgs { prefix, tag })
 }

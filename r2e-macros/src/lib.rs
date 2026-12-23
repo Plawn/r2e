@@ -128,15 +128,16 @@ fn deny_decorator_above_impl(name: &str, input: TokenStream) -> TokenStream {
 ///
 /// | Parameter | Required | Description |
 /// |-----------|----------|-------------|
-/// | `state`   | **yes**  | The Axum application state type (e.g. `Services`) |
 /// | `path`    | no       | Route prefix applied to every route in this controller |
+/// | `tag`     | no       | OpenAPI tag name (defaults to the struct name) |
 ///
 /// # Field attributes
 ///
 /// | Attribute | Scope | Description |
 /// |-----------|-------|-------------|
-/// | `#[inject]` | App-scoped | Cloned from the Axum state. Type must impl `Clone + Send + Sync`. |
-/// | `#[inject(identity)]` | Request-scoped | Extracted via Axum's `FromRequestParts` (e.g. `AuthenticatedUser`). Type must impl `Identity`. |
+/// | `#[inject]` | App-scoped | Cloned from the bean graph by type. Type must impl `Clone + Send + Sync`. |
+/// | `#[inject(identity)]` | Request-scoped | Extracted via `FromRequestPartsVia` (e.g. `AuthenticatedUser`). Type must impl `Identity`. |
+/// | `#[inject(request)]` | Request-scoped | Any other request-scoped extractor. |
 /// | `#[config("key")]` | App-scoped | Resolved from `R2eConfig` at registration. |
 ///
 /// # Handler parameter attributes
@@ -148,10 +149,10 @@ fn deny_decorator_above_impl(name: &str, input: TokenStream) -> TokenStream {
 /// # Example
 ///
 /// ```ignore
-/// use r2e_core::prelude::*;
+/// use r2e::prelude::*;
 ///
 /// // Struct-level identity (all endpoints require auth)
-/// #[controller(path = "/users", state = Services)]
+/// #[controller(path = "/users")]
 /// pub struct UserController {
 ///     #[inject]  user_service: UserService,
 ///     #[inject]  pool: sqlx::SqlitePool,
@@ -160,7 +161,7 @@ fn deny_decorator_above_impl(name: &str, input: TokenStream) -> TokenStream {
 /// }
 ///
 /// // Mixed controller (param-level identity)
-/// #[controller(path = "/api", state = Services)]
+/// #[controller(path = "/api")]
 /// pub struct MixedController {
 ///     #[inject] user_service: UserService,
 ///     // No identity on struct → ContextConstruct is generated

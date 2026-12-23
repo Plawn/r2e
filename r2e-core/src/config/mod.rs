@@ -805,28 +805,10 @@ fn resolve_in_value(
     Ok(())
 }
 
-#[cfg(test)]
-mod tests {
-    use super::{ConfigValue, R2eConfig};
-    use std::sync::Arc;
-
-    #[test]
-    fn clone_shares_values_backing_store() {
-        let config = R2eConfig::from_yaml_str("app:\n  name: original\n").unwrap();
-        let cloned = config.clone();
-
-        assert!(Arc::ptr_eq(&config.values, &cloned.values));
-    }
-
-    #[test]
-    fn set_on_clone_uses_copy_on_write() {
-        let config = R2eConfig::from_yaml_str("app:\n  name: original\n").unwrap();
-        let mut cloned = config.clone();
-
-        cloned.set("app.name", ConfigValue::String("updated".into()));
-
-        assert!(!Arc::ptr_eq(&config.values, &cloned.values));
-        assert_eq!(config.get::<String>("app.name").unwrap(), "original");
-        assert_eq!(cloned.get::<String>("app.name").unwrap(), "updated");
+impl R2eConfig {
+    /// Returns `true` if `self` and `other` share the same copy-on-write value store.
+    #[doc(hidden)]
+    pub fn shares_backing_store(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.values, &other.values)
     }
 }

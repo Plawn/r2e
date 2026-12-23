@@ -608,8 +608,7 @@ pub(crate) fn load_plugin_config_from<T: Plugin>(
 /// The group-node bean for a plugin `Pl`: the whole `Provided` tuple, built by
 /// one run of [`Plugin::build`]. Projection nodes clone individual
 /// elements out of it. Internal — never inject this type.
-#[doc(hidden)]
-pub struct PluginOut<Pl: Plugin>(pub Pl::Provided);
+pub(crate) struct PluginOut<Pl: Plugin>(pub Pl::Provided);
 
 // Manual impl: `#[derive(Clone)]` would bound `Pl: Clone`, but only the tuple
 // needs to be cloneable (and `PluginProvisions: Clone` guarantees it).

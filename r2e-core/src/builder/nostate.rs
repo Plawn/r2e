@@ -12,7 +12,6 @@ impl AppBuilder<NoState, BuiltinProvisions, TNil, TNil> {
     /// can mint, the [`ShutdownToken`](crate::rt::ShutdownToken) — see
     /// [`BuiltinProvisions`].
     pub fn new() -> Self {
-        #[allow(unused_mut)]
         let mut builder = Self {
             shared: BuilderConfig {
                 config: None,
@@ -59,7 +58,6 @@ impl AppBuilder<NoState, BuiltinProvisions, TNil, TNil> {
             plugin_async_shutdown_hooks: Vec::new(),
             plugin_post_drain_async_hooks: Vec::new(),
             controller_disposers: Vec::new(),
-            bean_disposers: Vec::new(),
             _provided: PhantomData,
             _required: PhantomData,
             _modules: PhantomData,
@@ -200,7 +198,6 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
             plugin_async_shutdown_hooks: self.plugin_async_shutdown_hooks,
             plugin_post_drain_async_hooks: self.plugin_post_drain_async_hooks,
             controller_disposers: self.controller_disposers,
-            bean_disposers: self.bean_disposers,
             _provided: PhantomData,
             _required: PhantomData,
             _modules: PhantomData,

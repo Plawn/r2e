@@ -10,7 +10,7 @@ pub fn expand(args: TokenStream, input: TokenStream) -> TokenStream {
     let item = parse_macro_input!(input as syn::ItemStruct);
     let args = TokenStream2::from(args);
 
-    let parsed = controller_parsing::parse_controller_args(args, item.ident.span())
+    let parsed = controller_parsing::parse_controller_args(args)
         .and_then(|prefix| controller_parsing::parse(prefix, &item));
 
     match parsed {

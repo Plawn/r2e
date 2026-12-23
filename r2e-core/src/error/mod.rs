@@ -38,6 +38,7 @@ pub fn error_response(status: StatusCode, message: impl Into<String>) -> Respons
 
 // ── HttpError ─────────────────────────────────────────────────────────
 
+#[derive(Clone)]
 #[non_exhaustive]
 pub enum HttpError {
     NotFound(Cow<'static, str>),
@@ -72,35 +73,6 @@ pub enum HttpError {
         message: Cow<'static, str>,
         source: Arc<dyn std::error::Error + Send + Sync>,
     },
-}
-
-impl Clone for HttpError {
-    fn clone(&self) -> Self {
-        match self {
-            HttpError::NotFound(msg) => HttpError::NotFound(msg.clone()),
-            HttpError::Unauthorized(msg) => HttpError::Unauthorized(msg.clone()),
-            HttpError::Forbidden(msg) => HttpError::Forbidden(msg.clone()),
-            HttpError::BadRequest(msg) => HttpError::BadRequest(msg.clone()),
-            HttpError::Internal(msg) => HttpError::Internal(msg.clone()),
-            HttpError::Validation { status, response } => HttpError::Validation {
-                status: *status,
-                response: response.clone(),
-            },
-            HttpError::Custom { status, body } => HttpError::Custom {
-                status: *status,
-                body: body.clone(),
-            },
-            HttpError::WithSource {
-                status,
-                message,
-                source,
-            } => HttpError::WithSource {
-                status: *status,
-                message: message.clone(),
-                source: Arc::clone(source),
-            },
-        }
-    }
 }
 
 // ── Convenience constructors ──────────────────────────────────────────

@@ -1,7 +1,7 @@
 //! Advanced health check system with liveness/readiness probes.
 //!
 //! Provides a [`HealthIndicator`] trait for custom health checks and a builder
-//! pattern for assembling multiple checks into the [`Health`](super::plugins::Health) plugin.
+//! pattern for assembling multiple checks into the [`Health`] plugin.
 //!
 //! # Endpoints
 //!

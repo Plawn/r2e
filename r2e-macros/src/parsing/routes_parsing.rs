@@ -134,7 +134,6 @@ fn find_ws_param(method: &syn::ImplItemFn) -> syn::Result<Option<WsParam>> {
                 };
                 ws_param = Some(WsParam {
                     index: idx,
-                    ty: (*pt.ty).clone(),
                     is_ws_stream,
                 });
             }

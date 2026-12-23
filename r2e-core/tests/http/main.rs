@@ -18,6 +18,7 @@ mod layer_slots;
 mod managed;
 #[cfg(feature = "multipart")]
 mod multipart;
+mod pagination;
 mod panic;
 mod params;
 mod plugins;
