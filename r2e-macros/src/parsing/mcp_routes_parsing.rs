@@ -485,18 +485,7 @@ pub fn parse_impl_args(args: proc_macro2::TokenStream) -> syn::Result<Option<Mcp
 
 /// If `ty` is `Params<T>` (by last path segment), return `T`.
 fn unwrap_params_type(ty: &syn::Type) -> Option<syn::Type> {
-    let syn::Type::Path(tp) = ty else { return None };
-    let seg = tp.path.segments.last()?;
-    if seg.ident != "Params" {
-        return None;
-    }
-    let syn::PathArguments::AngleBracketed(args) = &seg.arguments else {
-        return None;
-    };
-    args.args.iter().find_map(|a| match a {
-        syn::GenericArgument::Type(t) => Some(t.clone()),
-        _ => None,
-    })
+    crate::util::type_utils::unwrap_single_generic_arg(ty, "Params").cloned()
 }
 
 /// Classify the typed parameters of a member method, in order.

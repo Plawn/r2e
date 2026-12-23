@@ -59,40 +59,13 @@ pub fn two_arg_result_ok_type(output: &syn::ReturnType) -> Option<&Type> {
     let syn::ReturnType::Type(_, ty) = output else {
         return None;
     };
-    let Type::Path(tp) = &**ty else {
-        return None;
-    };
-    if tp.qself.is_some() {
-        return None;
-    }
-    let last = tp.path.segments.last()?;
-    if last.ident != "Result" {
-        return None;
-    }
-    let syn::PathArguments::AngleBracketed(args) = &last.arguments else {
-        return None;
-    };
-    let mut types = args.args.iter().filter_map(|a| match a {
-        syn::GenericArgument::Type(t) => Some(t),
-        _ => None,
-    });
-    let ok = types.next()?;
-    types.next()?;
-    if types.next().is_some() || args.args.len() != 2 {
-        return None;
-    }
-    Some(ok)
+    result_ok_err_types(ty).map(|(ok, _)| ok)
 }
 
-/// Unwrap `Result<T, E>` / `ApiResult<T>` / `JsonResult<T>` to `T`, leaving
-/// every other type unchanged.
-pub fn unwrap_result_type(ty: &Type) -> &Type {
-    result_ok_type(ty).unwrap_or(ty)
-}
-
-/// Extract `T` from `Json<T>` (including fully-qualified paths).
-pub fn unwrap_json_type(ty: &Type) -> Option<&Type> {
-    if !type_last_segment_is(ty, "Json") {
+/// Extract the single type argument `T` from a path type whose last segment
+/// equals `name` (e.g. `Json<T>`, `Params<T>`, `Option<T>`).
+pub fn unwrap_single_generic_arg<'a>(ty: &'a Type, name: &str) -> Option<&'a Type> {
+    if !type_last_segment_is(ty, name) {
         return None;
     }
     let Type::Path(type_path) = ty else {
@@ -106,6 +79,17 @@ pub fn unwrap_json_type(ty: &Type) -> Option<&Type> {
         Some(syn::GenericArgument::Type(inner)) => Some(inner),
         _ => None,
     }
+}
+
+/// Unwrap `Result<T, E>` / `ApiResult<T>` / `JsonResult<T>` to `T`, leaving
+/// every other type unchanged.
+pub fn unwrap_result_type(ty: &Type) -> &Type {
+    result_ok_type(ty).unwrap_or(ty)
+}
+
+/// Extract `T` from `Json<T>` (including fully-qualified paths).
+pub fn unwrap_json_type(ty: &Type) -> Option<&Type> {
+    unwrap_single_generic_arg(ty, "Json")
 }
 
 /// If `ty` is `Option<X>` (or `std::option::Option<X>`), return `Some(X)`.

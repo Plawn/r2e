@@ -38,7 +38,7 @@ use crate::util::type_utils::is_result_like;
 /// `#[pre_destroy]`, `#[on_start]`, `#[scheduled]`, `#[intercept]`) from a
 /// method's attribute list, preserving
 /// order. Used when re-emitting a source method's inner fn / dispatch wrapper.
-fn strip_transverse_attrs(attrs: Vec<syn::Attribute>) -> Vec<syn::Attribute> {
+pub(crate) fn strip_transverse_attrs(attrs: Vec<syn::Attribute>) -> Vec<syn::Attribute> {
     strip_consumer_attrs(attrs)
         .into_iter()
         .filter(|a| {

@@ -39,24 +39,7 @@ pub(crate) fn wrapper_ident(controller_name: &syn::Ident) -> syn::Ident {
     format_ident!("__R2eMcp{}", controller_name)
 }
 
-/// The `#[controller]`-generated items a service is wired through: the meta
-/// module, the request-data type and its marker generic, the façade.
-pub(crate) struct ControllerItems {
-    pub meta_mod: syn::Ident,
-    pub data_name: syn::Ident,
-    pub data_marker: syn::Ident,
-    pub facade_name: syn::Ident,
-}
-
-pub(crate) fn controller_items(controller_name: &syn::Ident) -> ControllerItems {
-    ControllerItems {
-        meta_mod: format_ident!("__r2e_meta_{}", controller_name),
-        data_name: format_ident!("__R2eRequestData_{}", controller_name),
-        // The same spelling `#[routes]` uses (`handlers::data_marker`).
-        data_marker: format_ident!("__R2eMd"),
-        facade_name: format_ident!("__R2eRequest_{}", controller_name),
-    }
-}
+pub(crate) use crate::codegen::controller_codegen::{controller_items, ControllerItems};
 
 /// The hidden per-member invocation method ident on the wrapper, prefixed by
 /// family so a method name can never collide across kinds.
