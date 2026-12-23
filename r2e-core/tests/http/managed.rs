@@ -145,7 +145,7 @@ impl<S: Send + Sync> FromRequestParts<S> for Subject {
             .get("x-user")
             .and_then(|value| value.to_str().ok())
             .map(|sub| Subject(sub.to_owned()))
-            .ok_or_else(|| GuardError::unauthorized("missing header").into())
+            .ok_or_else(|| r2e_core::Rejection::from(GuardError::unauthorized("missing header")).into())
     }
 }
 

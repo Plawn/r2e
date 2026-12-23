@@ -1,7 +1,6 @@
 mod de;
 mod loader;
 pub mod layered;
-pub mod registry;
 mod runtime;
 pub mod secrets;
 mod serde_config;
@@ -15,7 +14,6 @@ use std::path::Path;
 use std::sync::Arc;
 
 pub use layered::Layered;
-pub use registry::{register_section, registered_sections, RegisteredSection};
 pub use runtime::{
     supervise_config_watch, supervise_config_watch_with_backoff, ConfigProvider,
     ConfigProviderContext, ConfigUpdateSink, ConfigWatchContext, LiveConfig, LiveConfigReceiver,

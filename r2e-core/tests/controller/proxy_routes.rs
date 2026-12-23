@@ -315,7 +315,7 @@ impl<S: Send + Sync> r2e_core::http::extract::FromRequestParts<S> for Subject {
             .get("x-user")
             .and_then(|v| v.to_str().ok())
             .map(|s| Subject(s.to_owned()))
-            .ok_or_else(|| GuardError::unauthorized("missing header").into())
+            .ok_or_else(|| r2e_core::Rejection::from(GuardError::unauthorized("missing header")).into())
     }
 }
 

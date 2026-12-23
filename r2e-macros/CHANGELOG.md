@@ -15,6 +15,17 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- MCP `#[routes]` codegen now emits the compile-time `DecoratorSpec::REQUIRES_IDENTITY`
+  assertion for `#[guard(...)]` sites, matching HTTP and gRPC.
+- `#[grpc_routes]` now rejects `#[status]` and `#[returns]` instead of silently
+  stripping them (`GRPC_DISALLOWED_ATTRS` shares `NON_HTTP_DISALLOWED_ATTRS` with MCP).
+- `#[async_exec]` now rejects conflicting `#[pre_destroy]` and `#[on_start]` markers.
+- `#[derive(Params)]` now maps `u128`/`i128` to OpenAPI `"integer"` via the shared
+  `type_to_openapi_str` helper instead of `"string"`.
+- Updated stale `#[controller(state = ...)]` documentation in `r2e-macros/src/lib.rs`.
+
 ## [0.15.0] - 2026-12-16
 
 ### Breaking

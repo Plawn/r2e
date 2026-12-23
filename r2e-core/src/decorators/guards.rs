@@ -1,6 +1,5 @@
 use std::net::{IpAddr, SocketAddr};
 
-use crate::http::response::Response;
 use crate::http::{Extensions, HeaderMap, Method, Uri};
 use crate::web::request_head::RequestHead;
 
@@ -584,12 +583,6 @@ impl GuardError {
         Self::bad_request(format!(
             "invalid path parameter `{name}` value `{value}`: {err}"
         ))
-    }
-}
-
-impl From<GuardError> for Response {
-    fn from(err: GuardError) -> Self {
-        crate::error::error_response(err.status, err.message)
     }
 }
 

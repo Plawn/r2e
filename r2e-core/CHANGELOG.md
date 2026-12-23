@@ -15,6 +15,40 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Breaking
+
+- Removed unused and deprecated public items from `r2e-core`:
+  - `CONFIG_REGISTRY`, `RegisteredSection`, `register_section`, and
+    `registered_sections` (unused global config registry);
+  - `R2eState` (`r2e_core::state` module; use `Clone + Send + Sync + 'static` directly);
+  - `LifecycleController<T>` (superseded by `#[on_start]` / `#[pre_destroy]` on controllers);
+  - `LaunchOptions` and `launch_with` (empty shell since `tracing:` config replaced
+    `LaunchOptions.tracing`; call `launch::<A>()` directly);
+  - `Lazy<T>` wrapper (superseded by transparent `#[bean(lazy)]`);
+  - `impl<S: BeanLookup> BeanLookup for Arc<S>` (unused legacy impl);
+  - `impl From<GuardError> for Response` (bypassed the `Rejection` hub; guards return
+    `Result<(), Rejection>` and `From<GuardError> for Rejection` remains).
+- `MailboxError` gains `AlreadyAttached(usize)` for duplicate `Mailboxes::attach` calls
+  (previously returned `MailboxError::Closed(id)`).
+
+### Fixed
+
+- `load_plugin_config_from` returns `Err(BeanError::PluginBuild { .. })` on invalid
+  plugin configuration instead of panicking inside `try_build_state()`.
+- `BeanError::source()` now returns `Some(err)` for `BeanError::MissingConfigKeys`.
+- `FromConfigValue for u64` now parses string values larger than `i64::MAX`, matching
+  `ValueDeserializer`, and both share `parse_bool_str`.
+- `SecureHeaders` now reports invalid header values as a `PluginBuildError` at boot
+  instead of silently dropping them.
+- `Mailboxes::send_to` / `try_send_to` roll back `mailbox_sends` and crossing counters
+  when delivery fails.
+- `WorkerHarness` now installs an `ExitGuard` (preventing `WorkerInfo` TLS leaks on
+  panic) and `r2e_worker` span matching `sharded::serve_sharded`.
+- `BeanRegistry::resolve_reusing` skips dev-reload `forced_rebuild` closure computation
+  on production boots (`reuse.is_none()`).
+- `dev-reload` cycle cache statics are consolidated under a single `DevCycleState`
+  mutex for atomic commit/rollback/invalidation.
+
 ## [0.13.0] - 2026-12-16
 
 ### Breaking

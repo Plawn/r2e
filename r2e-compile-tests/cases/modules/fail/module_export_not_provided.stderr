@@ -8,7 +8,7 @@ error[E0277]: `Pool` is exported but not provided by this feature module
    = note: `Exports` must be a subset of the providers' provided types — add a provider for `Pool` or remove it from the module's `Exports`
    = note: beans of a plugin the module brings via `plugins(..)` are already app-global: drop them from `Exports`
 help: the following other types implement trait `ProvidedByModule<H, Idx>`
-  --> $WORKSPACE/r2e-core/src/di/module.rs
+  --> $WORKSPACE/r2e-core/src/di/module/mod.rs
    |
    | impl<H, T> ProvidedByModule<H, Here> for TCons<H, T> {}
    | ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^ `TCons<H, T>` implements `ProvidedByModule<H, Here>`

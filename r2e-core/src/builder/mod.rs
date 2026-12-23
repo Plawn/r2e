@@ -20,7 +20,7 @@ mod typed;
 #[cfg(feature = "ws")]
 mod ws_sessions;
 
-pub use app::{boot_error_report, exit_on_boot_error, launch, launch_with, App, LaunchOptions};
+pub use app::{boot_error_report, exit_on_boot_error, launch, App};
 pub use bootable::BootableApp;
 pub use prepared::{PreparedApp, PER_WORKER_REQUIRES_SHARDING_MSG};
 pub use registration::{

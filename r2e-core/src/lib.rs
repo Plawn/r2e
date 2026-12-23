@@ -79,7 +79,6 @@ pub mod prelude;
 /// resolving to exactly what it always did.
 pub use r2e_rt as rt;
 pub mod runtime;
-pub mod state;
 pub mod type_list;
 pub mod types;
 pub mod web;
@@ -101,9 +100,9 @@ pub use beans::{
     PostConstruct, PreDestroy, Producer,
 };
 pub use builder::{
-    boot_error_report, exit_on_boot_error, launch, launch_with, App, AppBuilder, BootableApp,
-    LaunchOptions, PreparedApp, RegisterController, RegisterControllers, RegisterModule,
-    RegisterModules, RunningApp, ServeContext, SpawnService, TaskRegistryHandle,
+    boot_error_report, exit_on_boot_error, launch, App, AppBuilder, BootableApp, PreparedApp,
+    RegisterController, RegisterControllers, RegisterModule, RegisterModules, RunningApp,
+    ServeContext, SpawnService, TaskRegistryHandle,
 };
 pub use builtins::http_trace::{HttpTrace, HttpTraceBuilder, HttpTraceConfig};
 pub use builtins::request_id::{RequestId, RequestIdPlugin};
@@ -113,13 +112,12 @@ pub use builtins::AdvancedHealth;
 #[allow(deprecated)]
 pub use builtins::ConfiguredTracing;
 pub use config::{
-    deserialize_value, register_section, registered_sections, validate_declared_keys,
-    validate_declared_sections, validate_keys, validate_section, ConfigError, ConfigProperties,
-    ConfigProvider, ConfigProviderContext, ConfigUpdateSink, ConfigValidationDetail,
-    ConfigValidationError, ConfigValue, ConfigWatchContext, DefaultSecretResolver, FromConfigValue,
-    LiveConfig, LiveConfigReceiver, LiveConfigRegistry, LiveConfigSnapshot, LoadableConfig,
-    MissingKeyError, PluginConfig, PropertyMeta, R2eConfig, RegisteredSection, SecretResolver,
-    SectionValidator,
+    deserialize_value, validate_declared_keys, validate_declared_sections, validate_keys,
+    validate_section, ConfigError, ConfigProperties, ConfigProvider, ConfigProviderContext,
+    ConfigUpdateSink, ConfigValidationDetail, ConfigValidationError, ConfigValue,
+    ConfigWatchContext, DefaultSecretResolver, FromConfigValue, LiveConfig, LiveConfigReceiver,
+    LiveConfigRegistry, LiveConfigSnapshot, LoadableConfig, MissingKeyError, PluginConfig,
+    PropertyMeta, R2eConfig, SecretResolver, SectionValidator,
 };
 pub use controller::{ContextConstruct, Controller, EndpointDeps};
 pub use decorators::claims::{Audience, ClientAccess, RealmAccess, StandardClaims};
@@ -134,7 +132,6 @@ pub use decorators::guards::{
 pub use decorators::interceptors::{Cacheable, Interceptor, InterceptorContext};
 pub use di::event_subscriber::EventSubscriber;
 pub use di::late::Late;
-pub use di::lazy::Lazy;
 pub use di::meta::MetaRegistry;
 pub use di::module::FeatureModule;
 pub use di::scheduled_source::ScheduledSource;
@@ -161,7 +158,7 @@ pub use runtime::ingress::{
     reuseport_supported, reuseport_tcp, reuseport_udp, AffinityError, CbpfInsn,
 };
 pub use runtime::layers::default_cors;
-pub use runtime::lifecycle::{LifecycleController, StopHandle};
+pub use runtime::lifecycle::StopHandle;
 pub use runtime::mailbox::{Mailbox, MailboxError, Mailboxes};
 pub use runtime::panic::{PanicHook, PanicHookSlot, PanicOrigin, PanicReport, PANIC_TARGET};
 pub use runtime::service::{ServiceComponent, StopPhase};
@@ -179,7 +176,6 @@ pub use runtime::worker::{
 };
 pub use runtime::worker_local::{WorkerLocal, WorkerLocalGuard};
 pub use runtime::worker_set::{WorkerHealth, WorkerSet, WorkerSlot, WorkerSnapshot, WorkerState};
-pub use state::R2eState;
 pub use type_list::{
     AllGroupsSatisfied, AllSatisfied, BeanAccess, BeanLookup, BeanState, BuildHList, Contains, ControllerTuple, HCons,
     HNil, HasBean, Here, PluginDeps, TAppend, TCons, TNil, There,
