@@ -283,6 +283,18 @@ impl<T: 'static> WorkerService for WorkerLocalGuard<T> {
     }
 }
 
+impl<T: 'static> WorkerLocal<T> {
+    /// The per-worker service factory that installs this slot — what
+    /// [`AppBuilder::worker_local`](crate::builder::AppBuilder::worker_local)
+    /// registers, exposed for [`WorkerHarness::start`](super::harness::WorkerHarness::start).
+    pub fn into_factory(self) -> super::worker::PerWorkerServiceFactory {
+        super::worker::PerWorkerServiceFactory::new(move |ctx| {
+            let local = self.clone();
+            async move { local.install(ctx).await }
+        })
+    }
+}
+
 impl<T: 'static> Drop for WorkerLocalGuard<T> {
     fn drop(&mut self) {
         self.remove();

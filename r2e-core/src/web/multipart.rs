@@ -3,8 +3,7 @@ use std::collections::HashMap;
 use bytes::{Bytes, BytesMut};
 
 use crate::http::extract::{FromRequest, Request};
-use crate::http::response::{IntoHttpResponse, IntoResponse, Response};
-use crate::http::{Json, StatusCode};
+use crate::http::response::{IntoHttpResponse, Response};
 
 /// Re-export the raw Axum multipart extractor for advanced use cases.
 pub use crate::http::multipart::Multipart;

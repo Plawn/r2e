@@ -37,7 +37,6 @@ use super::worker::{
     shutdown_services, start_services, LocalBoxFuture, PerWorkerServiceFactory, WorkerContext,
     WorkerInfo, WorkerRole,
 };
-use super::worker_local::WorkerLocal;
 use super::worker_set::{WorkerSet, WorkerSlot, WorkerState};
 use crate::rt::sync::{mpsc, oneshot};
 use crate::rt::CancelToken;
@@ -306,17 +305,5 @@ impl Drop for WorkerHarness {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
-    }
-}
-
-impl<T: 'static> WorkerLocal<T> {
-    /// The per-worker service factory that installs this slot — what
-    /// [`AppBuilder::worker_local`](crate::builder::AppBuilder::worker_local)
-    /// registers, exposed for [`WorkerHarness::start`].
-    pub fn into_factory(self) -> PerWorkerServiceFactory {
-        PerWorkerServiceFactory::new(move |ctx| {
-            let local = self.clone();
-            async move { local.install(ctx).await }
-        })
     }
 }
