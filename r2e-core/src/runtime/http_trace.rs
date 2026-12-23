@@ -42,7 +42,7 @@ pub const TRACE_TARGET: &str = "r2e::http";
 /// Name of the per-request span.
 pub const SPAN_NAME: &str = "request";
 
-static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+use crate::builtins::request_id::X_REQUEST_ID;
 
 /// The per-request span, published as a **request extension** for every traced
 /// request — the enrichment channel for handlers and services.
@@ -659,23 +659,7 @@ where
 /// downstream: the [`RequestId`](crate::builtins::request_id::RequestId)
 /// extension and the `x-request-id` request header.
 fn resolve_request_id<B>(req: &mut Request<B>) -> (String, HeaderValue) {
-    use crate::builtins::request_id::{fresh_request_id, RequestId};
-
-    let resolved = req
-        .extensions()
-        .get::<RequestId>()
-        .and_then(|id| HeaderValue::from_str(&id.0).ok().map(|h| (id.0.clone(), h)))
-        .or_else(|| {
-            req.headers()
-                .get(&X_REQUEST_ID)
-                .and_then(|value| value.to_str().ok().map(|s| (s.to_owned(), value.clone())))
-        });
-
-    let (id, header) = resolved.unwrap_or_else(fresh_request_id);
-    req.extensions_mut().insert(RequestId(id.clone()));
-    req.headers_mut()
-        .insert(X_REQUEST_ID.clone(), header.clone());
-    (id, header)
+    crate::builtins::request_id::resolve_request_id_from(req, true)
 }
 
 pin_project! {

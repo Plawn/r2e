@@ -647,24 +647,30 @@ impl PostDrainServices {
 /// The root of the **after-drain** service tokens, memoized in `plugin_data`
 /// like [`ShutdownRoot`] — and deliberately *not* a child of it.
 ///
+/// Get-or-insert a cloneable value in the type-erased `plugin_data` map.
+pub(super) fn plugin_data_or_default<D: Default + Clone + Send + Sync + 'static>(
+    data: &mut HashMap<TypeId, Box<dyn Any + Send + Sync>>,
+) -> D {
+    data.entry(TypeId::of::<D>())
+        .or_insert_with(|| Box::new(D::default()))
+        .downcast_ref::<D>()
+        .expect("plugin_data type mismatch")
+        .clone()
+}
+
 /// Cancelling the app root at step 3 must not reach an `AfterDrain` service:
 /// that is the whole contract. What this root is for is the uncontrolled
 /// exits: `start_lifecycle` arms a `DropGuard` on it, so a panic unwinding
 /// out of `run_inner`, or the `run()` future being dropped by an `r2e dev`
 /// hot patch, still cancels every after-drain service — liveness never
 /// depends on the ordered stop sequence having run.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct PostDrainRoot(CancelToken);
 
 /// Get-or-insert the one [`PostDrainRoot`] for this app (see
 /// [`shutdown_root`] for why this is a free function over `plugin_data`).
 fn post_drain_root(data: &mut HashMap<TypeId, Box<dyn Any + Send + Sync>>) -> CancelToken {
-    data.entry(TypeId::of::<PostDrainRoot>())
-        .or_insert_with(|| Box::new(PostDrainRoot(CancelToken::new())))
-        .downcast_ref::<PostDrainRoot>()
-        .expect("PostDrainRoot type mismatch in plugin_data")
-        .0
-        .clone()
+    plugin_data_or_default::<PostDrainRoot>(data).0
 }
 
 /// The app-scope shutdown token, created **lazily** by whichever comes first
@@ -680,7 +686,7 @@ fn post_drain_root(data: &mut HashMap<TypeId, Box<dyn Any + Send + Sync>>) -> Ca
 /// `child_token()` of this one instead of a fresh, disconnected token: a child
 /// can be cancelled on its own (the plugin sync shutdown hooks still do that,
 /// early in the shutdown sequence) **and** is cancelled with its parent.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 struct ShutdownRoot(CancelToken);
 
 /// The provision list every [`AppBuilder::new`] starts from.
@@ -704,12 +710,7 @@ pub type BuiltinProvisions = TCons<crate::rt::ShutdownToken, TNil>;
 /// `run_inner` (serve time), which is why it is a free function over the
 /// `plugin_data` map both phases own.
 fn shutdown_root(data: &mut HashMap<TypeId, Box<dyn Any + Send + Sync>>) -> CancelToken {
-    data.entry(TypeId::of::<ShutdownRoot>())
-        .or_insert_with(|| Box::new(ShutdownRoot(CancelToken::new())))
-        .downcast_ref::<ShutdownRoot>()
-        .expect("ShutdownRoot type mismatch in plugin_data")
-        .0
-        .clone()
+    plugin_data_or_default::<ShutdownRoot>(data).0
 }
 
 /// Resolve the active profile: forced (`with_profile`) > `R2E_PROFILE` env >
@@ -1161,6 +1162,13 @@ impl FallbackOrigin {
     pub(crate) fn raw_router(at: &std::panic::Location<'_>) -> Self {
         Self {
             label: format!("the router registered at {at}"),
+            raw: true,
+        }
+    }
+
+    pub(crate) fn plugin() -> Self {
+        Self {
+            label: "a router registered by a plugin".to_string(),
             raw: true,
         }
     }

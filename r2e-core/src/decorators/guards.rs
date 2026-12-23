@@ -236,7 +236,7 @@ pub fn parse_forwarded_ip(value: &str) -> Option<IpAddr> {
 /// Leftmost `X-Forwarded-For` entry, if the header is present and non-empty.
 ///
 /// Raw, **unvalidated** text — see [`forwarded_ip`] for the parsed form.
-fn forwarded_for(headers: &HeaderMap) -> Option<&str> {
+pub(crate) fn forwarded_for(headers: &HeaderMap) -> Option<&str> {
     headers
         .get("x-forwarded-for")
         .and_then(|value| value.to_str().ok())
@@ -251,7 +251,7 @@ fn forwarded_for(headers: &HeaderMap) -> Option<&str> {
 /// the header). A malformed leftmost entry yields `None` — it is never repaired
 /// by scanning further right, since everything to its right was contributed by
 /// the same untrusted hop.
-fn forwarded_ip(headers: &HeaderMap) -> Option<IpAddr> {
+pub(crate) fn forwarded_ip(headers: &HeaderMap) -> Option<IpAddr> {
     forwarded_for(headers).and_then(parse_forwarded_ip)
 }
 
@@ -353,75 +353,47 @@ impl<'a, I: Identity> GuardContext<'a, I> {
 
     /// The request path.
     pub fn path(&self) -> &str {
-        self.uri.path()
+        self.head().path()
     }
 
     /// The request query string, if any.
     pub fn query_string(&self) -> Option<&str> {
-        self.uri.query()
+        self.head().query_string()
     }
 
     /// Get a path parameter by name.
-    ///
-    /// # Example
-    /// ```ignore
-    /// // For route `/orgs/{org_id}/documents/{doc_id}`
-    /// // and request path `/orgs/acme/documents/123`
-    /// ctx.path_param("org_id")  // => Some("acme")
-    /// ctx.path_param("doc_id")  // => Some("123")
-    /// ```
     pub fn path_param(&self, name: &str) -> Option<&str> {
         self.path_params.get(name)
     }
 
     /// Parse a path parameter into a strongly typed value.
-    ///
-    /// Use this in resource guards to avoid repeating string lookup and parse
-    /// boilerplate.
-    ///
-    /// # Example
-    /// ```ignore
-    /// let project_id: ProjectId = ctx.parse_path_param("pid")?;
-    /// ```
     pub fn parse_path_param<T>(&self, name: &str) -> Result<T, GuardError>
     where
         T: std::str::FromStr,
         T::Err: std::fmt::Display,
     {
-        self.path_params.parse(name)
+        self.head().parse_path_param(name)
     }
 
     /// Leftmost `X-Forwarded-For` entry, **raw and unvalidated**.
-    ///
-    /// Only trustworthy when a reverse proxy **overwrites** the header, and even
-    /// then it is arbitrary client text. Use [`forwarded_ip`](Self::forwarded_ip)
-    /// (or [`client_ip`](Self::client_ip)) for anything that keys on the value.
     pub fn forwarded_for(&self) -> Option<&str> {
-        forwarded_for(self.headers)
+        self.head().forwarded_for()
     }
 
     /// Leftmost `X-Forwarded-For` entry parsed into a canonical [`IpAddr`].
-    ///
-    /// `None` when the header is absent, empty, or does not parse as an address
-    /// (see [`parse_forwarded_ip`]).
     pub fn forwarded_ip(&self) -> Option<IpAddr> {
-        forwarded_ip(self.headers)
+        self.head().forwarded_ip()
     }
 
     /// Transport peer IP (port dropped), if the server recorded it.
     pub fn peer_ip(&self) -> Option<IpAddr> {
-        self.peer_addr.map(|addr| addr.ip())
+        self.head().peer_ip()
     }
 
     /// The client IP: leftmost **parseable** `X-Forwarded-For` entry when
     /// present, else the transport peer IP. `None` when neither is available.
-    ///
-    /// A malformed `X-Forwarded-For` never suppresses the peer fallback.
-    /// See [`ClientIp`] for the trust model.
     pub fn client_ip(&self) -> Option<ClientIp> {
-        self.forwarded_ip()
-            .map(ClientIp::Forwarded)
-            .or_else(|| self.peer_ip().map(ClientIp::Peer))
+        self.head().client_ip()
     }
 
     /// Convenience accessor for the identity email.

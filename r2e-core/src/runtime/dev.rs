@@ -309,8 +309,35 @@ pub(crate) fn get_or_bind_quic_endpoint(
 
 // ── State cache for dev-reload ──────────────────────────────────────────────
 
+/// Single authoritative lock-protected state for dev-reload cycle caching:
+/// committed state/context/fingerprints, carried `LiveConfigRegistry`, and
+/// any staged-but-uncommitted cycle.
 #[cfg(feature = "dev-reload")]
-static STATE_CACHE: OnceLock<Mutex<Option<Box<dyn Any + Send + Sync>>>> = OnceLock::new();
+#[derive(Default)]
+struct DevCycleState {
+    state: Option<Box<dyn Any + Send + Sync>>,
+    ctx: Option<std::sync::Arc<crate::beans::BeanContext>>,
+    live_config_registry: Option<crate::config::LiveConfigRegistry>,
+    graph_fingerprint: Option<u64>,
+    per_bean_fingerprints: HashMap<std::any::TypeId, u64>,
+    staged: Option<StagedCycle>,
+}
+
+#[cfg(feature = "dev-reload")]
+struct StagedCycle {
+    state: Box<dyn Any + Send + Sync>,
+    ctx: std::sync::Arc<crate::beans::BeanContext>,
+    fingerprint: u64,
+    per_bean: crate::beans::BeanFingerprints,
+}
+
+#[cfg(feature = "dev-reload")]
+static CYCLE_STATE: OnceLock<Mutex<DevCycleState>> = OnceLock::new();
+
+#[cfg(feature = "dev-reload")]
+fn cycle_state() -> &'static Mutex<DevCycleState> {
+    CYCLE_STATE.get_or_init(|| Mutex::new(DevCycleState::default()))
+}
 
 #[cfg(feature = "dev-reload")]
 static LIFECYCLE_INITIALIZED: AtomicBool = AtomicBool::new(false);
@@ -321,33 +348,13 @@ static LIFECYCLE_INITIALIZED: AtomicBool = AtomicBool::new(false);
 /// are not re-resolved. Returns `None` on the very first run.
 #[cfg(feature = "dev-reload")]
 pub(crate) fn get_cached_state<T: Clone + Send + Sync + 'static>() -> Option<T> {
-    let store = STATE_CACHE.get_or_init(|| Mutex::new(None));
-    let guard = store.lock().ok()?;
+    let guard = cycle_state().lock().ok()?;
     guard
+        .state
         .as_ref()
         .and_then(|boxed| boxed.downcast_ref::<T>())
         .cloned()
 }
-
-// ── Live-config registry carrier ────────────────────────────────────────────
-
-/// The process-stable [`LiveConfigRegistry`](crate::config::LiveConfigRegistry)
-/// for the hot-patch loop.
-///
-/// A `LiveConfig<T>` handle binds **one slot of one registry** at construction
-/// and never looks the registry up again, so a fresh registry per hot-patch
-/// cycle would strand every handle built by an earlier cycle. Carrying the
-/// instance here gives the registry a single identity per process; each cycle's
-/// `load_config` re-seeds it (`LiveConfigRegistry::reseed`) instead of
-/// replacing it.
-///
-/// Single-slot like [`STATE_CACHE`]/[`CTX_CACHE`], and engaged only under
-/// [`hot_reload_loop_active`] — outside the loop (production, and any test that
-/// never marks the loop) `load_config` builds a fresh registry exactly as
-/// before.
-#[cfg(feature = "dev-reload")]
-static LIVE_CONFIG_REGISTRY: OnceLock<Mutex<Option<crate::config::LiveConfigRegistry>>> =
-    OnceLock::new();
 
 /// The registry carried over from an earlier hot-patch cycle, if any.
 ///
@@ -358,9 +365,7 @@ pub(crate) fn carried_live_config_registry() -> Option<crate::config::LiveConfig
     if !hot_reload_loop_active() {
         return None;
     }
-    let store = LIVE_CONFIG_REGISTRY.get_or_init(|| Mutex::new(None));
-    let guard = store.lock().ok()?;
-    guard.clone()
+    cycle_state().lock().ok()?.live_config_registry.clone()
 }
 
 /// Carry `registry` into the next hot-patch cycle. No-op outside the loop.
@@ -369,34 +374,14 @@ pub(crate) fn carry_live_config_registry(registry: &crate::config::LiveConfigReg
     if !hot_reload_loop_active() {
         return;
     }
-    let store = LIVE_CONFIG_REGISTRY.get_or_init(|| Mutex::new(None));
-    let mut guard = store.lock().expect("live config registry carrier poisoned");
-    *guard = Some(registry.clone());
+    let mut guard = cycle_state().lock().expect("dev cycle state poisoned");
+    guard.live_config_registry = Some(registry.clone());
 }
-
-/// The previous cycle's resolved [`BeanContext`](crate::beans::BeanContext),
-/// cached independently of the provision-list type `P` (unlike
-/// [`STATE_CACHE`], which is keyed by the monomorphized state tuple). This
-/// lets the partial rebuild reuse unchanged bean instances even when the
-/// provision list itself changed shape (e.g. a `.provide()` was added).
-#[cfg(feature = "dev-reload")]
-static CTX_CACHE: OnceLock<Mutex<Option<std::sync::Arc<crate::beans::BeanContext>>>> =
-    OnceLock::new();
 
 /// Retrieve the previous cycle's resolved bean context, if any.
 #[cfg(feature = "dev-reload")]
 pub(crate) fn get_cached_ctx() -> Option<std::sync::Arc<crate::beans::BeanContext>> {
-    let store = CTX_CACHE.get_or_init(|| Mutex::new(None));
-    let guard = store.lock().ok()?;
-    guard.clone()
-}
-
-/// Cache the resolved bean context for the next dev-reload cycle.
-#[cfg(feature = "dev-reload")]
-pub(crate) fn cache_ctx(ctx: &std::sync::Arc<crate::beans::BeanContext>) {
-    let store = CTX_CACHE.get_or_init(|| Mutex::new(None));
-    let mut guard = store.lock().expect("ctx cache poisoned");
-    *guard = Some(std::sync::Arc::clone(ctx));
+    cycle_state().lock().ok()?.ctx.clone()
 }
 
 /// Returns `true` if lifecycle hooks (consumers, serve hooks, startup hooks)
@@ -414,32 +399,6 @@ pub(crate) fn mark_lifecycle_initialized() {
     LIFECYCLE_INITIALIZED.store(true, Ordering::Release);
 }
 
-// ── Staged cycle (two-phase cache commit) ───────────────────────────────────
-
-/// The state/context/fingerprints a `try_build_state()` produced this cycle,
-/// held OUT of the live caches until the whole cycle is known to have
-/// assembled.
-///
-/// `try_build_state()` is only the first half of a hot-patch cycle: the
-/// enclosing `App::build` can still fail after it (a plugin, a controller, a
-/// `?` in the app's own assembly). Committing the caches inside
-/// `try_build_state` made a failed cycle leave its graph behind — the beans it
-/// built never dropped, and the *next* patch happily reused that failed graph
-/// while `LIFECYCLE_INITIALIZED` was still set, skipping its startup
-/// lifecycle. Staging makes the commit atomic with cycle success:
-/// [`commit_dev_cycle`] on `Ok`, [`rollback_dev_cycle`] on `Err` (which drops
-/// the staged `Arc<BeanContext>`, releasing the beans built this cycle).
-#[cfg(feature = "dev-reload")]
-struct StagedCycle {
-    state: Box<dyn Any + Send + Sync>,
-    ctx: std::sync::Arc<crate::beans::BeanContext>,
-    fingerprint: u64,
-    per_bean: crate::beans::BeanFingerprints,
-}
-
-#[cfg(feature = "dev-reload")]
-static STAGED_CYCLE: OnceLock<Mutex<Option<StagedCycle>>> = OnceLock::new();
-
 /// Stage this cycle's resolved graph. Visible to nothing until
 /// [`commit_dev_cycle`]; replaced wholesale if another `build_state()` runs
 /// in the same cycle.
@@ -450,155 +409,108 @@ pub(crate) fn stage_cycle<T: Clone + Send + Sync + 'static>(
     fingerprint: u64,
     per_bean: crate::beans::BeanFingerprints,
 ) {
-    let store = STAGED_CYCLE.get_or_init(|| Mutex::new(None));
-    let mut guard = store.lock().expect("staged cycle poisoned");
-    *guard = Some(StagedCycle {
-        state: Box::new(state.clone()),
-        ctx: std::sync::Arc::clone(ctx),
-        fingerprint,
-        per_bean,
-    });
+    let prev = {
+        let mut guard = cycle_state().lock().expect("dev cycle state poisoned");
+        guard.staged.replace(StagedCycle {
+            state: Box::new(state.clone()),
+            ctx: std::sync::Arc::clone(ctx),
+            fingerprint,
+            per_bean,
+        })
+    };
+    drop(prev);
 }
 
-/// Promote the staged cycle into the live dev-reload caches.
-///
-/// Called by `r2e::launch!` once the hot-patch cycle has assembled
-/// successfully (`App::build` returned `Ok`). No-op when nothing is staged —
-/// a cache-hit cycle reuses the committed graph and stages nothing.
+/// Promote the staged cycle into the live dev-reload caches atomically.
 #[cfg(feature = "dev-reload")]
 pub fn commit_dev_cycle() {
     // load_config runs even on graph cache hits and before staging can fail.
     if let Some(registry) = carried_live_config_registry() {
         registry.finish_reload(true);
     }
-    let Some(store) = STAGED_CYCLE.get() else {
+    let Some(store) = CYCLE_STATE.get() else {
         return;
     };
-    let staged = match store.lock() {
-        Ok(mut guard) => guard.take(),
-        Err(_) => return,
+    let (old_state, old_ctx) = {
+        let Ok(mut guard) = store.lock() else {
+            return;
+        };
+        let Some(staged) = guard.staged.take() else {
+            return;
+        };
+        let old_state = guard.state.replace(staged.state);
+        let old_ctx = guard.ctx.replace(staged.ctx);
+        guard.graph_fingerprint = Some(staged.fingerprint);
+        guard.per_bean_fingerprints.clear();
+        for (tid, _name, bean_fp) in staged.per_bean {
+            guard.per_bean_fingerprints.insert(tid, bean_fp);
+        }
+        (old_state, old_ctx)
     };
-    let Some(staged) = staged else { return };
-
-    if let Ok(mut guard) = STATE_CACHE.get_or_init(|| Mutex::new(None)).lock() {
-        *guard = Some(staged.state);
-    }
-    cache_ctx(&staged.ctx);
-    cache_graph_fingerprint(staged.fingerprint, staged.per_bean);
+    // Drop replaced state/context outside the lock so bean `Drop` impls
+    // cannot deadlock if they touch dev caches.
+    drop(old_state);
+    drop(old_ctx);
 }
 
 /// Discard the staged cycle: a hot-patch cycle that failed to assemble leaves
 /// the caches exactly as the last successful cycle left them, and the beans it
 /// built are dropped here with the staged context.
-///
-/// Called by `r2e::launch!` when `App::build` returns `Err`.
 #[cfg(feature = "dev-reload")]
 pub fn rollback_dev_cycle() {
-    // load_config runs even on graph cache hits and before staging can fail.
     if let Some(registry) = carried_live_config_registry() {
         registry.finish_reload(false);
     }
-    let Some(store) = STAGED_CYCLE.get() else {
+    let Some(store) = CYCLE_STATE.get() else {
         return;
     };
-    if let Ok(mut guard) = store.lock() {
-        // Dropped outside the lock: a bean `Drop` must not run while the
-        // staging mutex is held (it may itself touch the dev caches).
-        let staged = guard.take();
-        drop(guard);
-        drop(staged);
-    }
+    let staged = store.lock().ok().and_then(|mut guard| guard.staged.take());
+    drop(staged);
 }
 
 /// Whether a cycle is currently staged but not yet committed — **tests only**.
 #[cfg(feature = "dev-reload")]
 #[doc(hidden)]
 pub fn has_staged_dev_cycle() -> bool {
-    STAGED_CYCLE
+    CYCLE_STATE
         .get()
-        .and_then(|store| store.lock().ok().map(|g| g.is_some()))
+        .and_then(|store| store.lock().ok().map(|g| g.staged.is_some()))
         .unwrap_or(false)
 }
 
 /// Force the next dev-reload cycle to rebuild the application state from
 /// scratch (re-resolve all beans).
-///
-/// Call this when you've changed a bean's constructor or initial state and
-/// need the change to take effect without a full process restart.
 #[cfg(feature = "dev-reload")]
 pub fn invalidate_state_cache() {
-    if let Some(store) = STATE_CACHE.get()
-        && let Ok(mut guard) = store.lock() {
-            *guard = None;
-        }
-    if let Some(store) = CTX_CACHE.get()
-        && let Ok(mut guard) = store.lock() {
-            *guard = None;
-        }
-    // The carried registry is part of the cache group: "force a cold rebuild"
-    // must be cold for live config too, or the next cycle would keep pushing
-    // into slots seeded by a session that no longer exists.
-    if let Some(store) = LIVE_CONFIG_REGISTRY.get()
-        && let Ok(mut guard) = store.lock() {
-            *guard = None;
-        }
-    invalidate_graph_fingerprint();
-    // A staged-but-uncommitted cycle is part of the cache group too: "force a
-    // cold rebuild" must not leave one behind to be committed later.
-    rollback_dev_cycle();
+    let old = CYCLE_STATE.get().and_then(|store| {
+        store
+            .lock()
+            .ok()
+            .map(|mut guard| std::mem::take(&mut *guard))
+    });
+    if let Some(ref old) = old
+        && let Some(ref registry) = old.live_config_registry
+    {
+        registry.finish_reload(false);
+    }
+    drop(old);
     LIFECYCLE_INITIALIZED.store(false, Ordering::Release);
-    // A forced cold rebuild is a fresh application as far as the caches are
-    // concerned, so its `once` startup hooks are due again.
     ONCE_START_CONSUMED.store(false, Ordering::Release);
 }
-
-/// Clear the graph fingerprint cache (used by `invalidate_state_cache`).
-#[cfg(feature = "dev-reload")]
-fn invalidate_graph_fingerprint() {
-    if let Some(store) = GRAPH_FINGERPRINT.get()
-        && let Ok(mut guard) = store.lock() {
-            *guard = None;
-        }
-}
-
-// ── Graph fingerprint cache ─────────────────────────────────────────────────
-
-#[cfg(feature = "dev-reload")]
-static GRAPH_FINGERPRINT: OnceLock<Mutex<Option<u64>>> = OnceLock::new();
 
 /// Get the cached graph fingerprint from the previous dev-reload cycle.
 #[cfg(feature = "dev-reload")]
 pub(crate) fn get_cached_graph_fingerprint() -> Option<u64> {
-    let store = GRAPH_FINGERPRINT.get_or_init(|| Mutex::new(None));
-    let guard = store.lock().ok()?;
-    *guard
+    cycle_state().lock().ok()?.graph_fingerprint
 }
-
-/// Store the current graph fingerprint and per-bean fingerprints.
-#[cfg(feature = "dev-reload")]
-pub(crate) fn cache_graph_fingerprint(fp: u64, per_bean: crate::beans::BeanFingerprints) {
-    let store = GRAPH_FINGERPRINT.get_or_init(|| Mutex::new(None));
-    let mut guard = store.lock().expect("graph fingerprint cache poisoned");
-    *guard = Some(fp);
-
-    let bean_store = PER_BEAN_FINGERPRINTS.get_or_init(|| Mutex::new(HashMap::new()));
-    let mut bean_guard = bean_store
-        .lock()
-        .expect("per-bean fingerprint cache poisoned");
-    bean_guard.clear();
-    for (tid, _name, bean_fp) in per_bean {
-        bean_guard.insert(tid, bean_fp);
-    }
-}
-
-#[cfg(feature = "dev-reload")]
-static PER_BEAN_FINGERPRINTS: OnceLock<Mutex<HashMap<std::any::TypeId, u64>>> = OnceLock::new();
 
 /// Get the cached per-bean fingerprints from the previous cycle.
 #[cfg(feature = "dev-reload")]
 pub(crate) fn get_cached_per_bean_fingerprints() -> HashMap<std::any::TypeId, u64> {
-    let store = PER_BEAN_FINGERPRINTS.get_or_init(|| Mutex::new(HashMap::new()));
-    store.lock().map(|g| g.clone()).unwrap_or_default()
+    cycle_state()
+        .lock()
+        .map(|g| g.per_bean_fingerprints.clone())
+        .unwrap_or_default()
 }
 
 // ── Boot time ───────────────────────────────────────────────────────────────

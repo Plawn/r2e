@@ -87,14 +87,7 @@ impl std::error::Error for MultipartError {}
 
 impl IntoHttpResponse for MultipartError {
     fn into_http_response(self) -> Response {
-        let status = match &self {
-            Self::FieldTooLarge { .. } | Self::PayloadTooLarge { .. } => {
-                StatusCode::PAYLOAD_TOO_LARGE
-            }
-            _ => StatusCode::BAD_REQUEST,
-        };
-        let body = serde_json::json!({ "error": self.to_string() });
-        (status, Json(body)).into_response()
+        crate::error::Rejection::from(self).into_http_response()
     }
 }
 
@@ -211,15 +204,7 @@ impl MultipartFields {
 
     /// Take a single required text value for the given field name.
     pub fn take_text(&mut self, name: &str) -> Result<String, MultipartError> {
-        self.text
-            .get_mut(name)
-            .and_then(|v| {
-                if v.is_empty() {
-                    None
-                } else {
-                    Some(v.remove(0))
-                }
-            })
+        self.take_text_opt(name)
             .ok_or_else(|| MultipartError::MissingField(name.to_string()))
     }
 
@@ -236,15 +221,7 @@ impl MultipartFields {
 
     /// Take a single required file for the given field name.
     pub fn take_file(&mut self, name: &str) -> Result<UploadedFile, MultipartError> {
-        self.files
-            .get_mut(name)
-            .and_then(|v| {
-                if v.is_empty() {
-                    None
-                } else {
-                    Some(v.remove(0))
-                }
-            })
+        self.take_file_opt(name)
             .ok_or_else(|| MultipartError::MissingField(name.to_string()))
     }
 
