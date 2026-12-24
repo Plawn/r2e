@@ -141,7 +141,7 @@ modes are pinned by trybuild (`extractor_dual_route_probe.rs`,
 `extractor_dual_route_ambiguous.rs`).
 **Do NOT re-add a blanket `OptionalFromRequestPartsVia<_, ViaAxum>` bridge.**
 
-## Feature modules (`r2e-core/src/di/module.rs`)
+## Feature modules (`r2e-core/src/di/module/`)
 
 Spring/NestJS-style module bundles with **compile-time encapsulation** those
 frameworks cannot offer.
@@ -177,7 +177,7 @@ frameworks cannot offer.
   `#[module]` key (trybuild: `modules/fail/module_aggregate_mixed_keys`).
   `RegisterModules::register_modules::<A>()` (`builder/registration.rs`) folds
   over `A::Modules` through the recursive `ModuleGroup<P, R, Mods, Idx>` impl
-  (`di/module.rs`), whose recursive arm replicates `register_module_impl`'s
+  (`di/module/controllers.rs`), whose recursive arm replicates `register_module_impl`'s
   where-clauses verbatim and delegates to it — so encapsulation, plugin
   ownership, `requires_plugins` checking and registration order are exactly
   those of the hand-written chain, and members' `Exports` reach app-global `P`

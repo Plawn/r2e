@@ -950,11 +950,6 @@ present (the section `resolvable` oracle, `has_prefix`); map section → once
 per `sub_keys` entry. Manual `PropertyMeta` constructions may use `None` (no
 nested reporting).
 
-### Registry
-
-`register_section::<C: ConfigProperties>(prefix)` — global registry for introspection.
-`registered_sections()` → `Vec<RegisteredSection { prefix, properties }>`.
-
 ### Built-in ConfigProperties types
 
 `TracingConfig` (in `r2e-core::runtime::tracing_config`, re-exported at the root, `#[non_exhaustive]`, prefix `tracing`) — the process-global log subscriber. `build_state()` / `try_build_state()` / `with_state()` bind it from the loaded config (profile overlay and `R2E_*` env overlay included; defaults when the app loaded no config) and install the subscriber once, as their first step — there is no other install path (no plugin, no `init_tracing*`, no `tracing = …` macro argument; see `docs/migration/tracing-single-path.md`). `ObservabilityConfig` does not embed it: the `Observability` plugin contributes layers to the one subscriber configured here. `JsonLogConfig` (prefix `tracing.json`, `#[non_exhaustive]`) is its nested `json` field (`#[config(section, default)]`).

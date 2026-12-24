@@ -294,6 +294,6 @@ The application token is in addition to the built-in one, not instead of it: the
 - `r2e-core/src/builder/nostate.rs` — where `AppBuilder::new()` provides it (child of `shutdown_root`)
 - `r2e-core/src/beans/resolve.rs` — the cycle-scoped exemption under `r2e dev`
 - `r2e-core/src/web/sse.rs` — `until_shutdown` / `shutdown_token_of`, the generated `#[sse]` termination
-- `r2e-core/src/web/ws.rs` — `WsStream` shutdown observation + the `1001 Going Away` frame
+- `r2e-core/src/web/ws/` — `WsStream` shutdown observation + the `1001 Going Away` frame
 - `r2e-grpc/src/server.rs` — tracked gRPC drain
 - `r2e-core/tests/runtime/shutdown_budget.rs`, `r2e-core/tests/runtime/ws_shutdown.rs`, `examples/example-grpc/tests/grpc_serve.rs` — proof

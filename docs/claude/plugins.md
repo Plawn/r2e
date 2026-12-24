@@ -15,7 +15,7 @@ install site, and one factory method:
 Source of truth: `r2e-core/src/plugin/` (`pre_state.rs` = the trait +
 `PluginInstall` blanket impl, `contexts.rs` = the three effect contexts,
 `graph_handle.rs`, `deferred.rs`), `r2e-core/src/type_list.rs` (`PluginDeps` /
-`PluginProvisions`), `r2e-core/src/di/module.rs` (plugin controllers),
+`PluginProvisions`), `r2e-core/src/di/module/plugins.rs` (plugin controllers),
 `r2e-core/src/config/mod.rs` (`PluginConfig`), `r2e-core/src/builtins/`
 (the built-ins), `r2e-core/src/di/late.rs` (`Late<T>`, escape hatch only).
 
@@ -763,7 +763,7 @@ plugin that needs builder configuration still works
 At `register_module` the brought plugins are installed **first**, before the
 module's own providers are registered and scope-checked, by folding
 `M::plugins()` through the same `.plugin()` machinery
-(`ModulePlugins<P, R, Mods>`, `r2e-core/src/di/module.rs`). Consequences:
+(`ModulePlugins<P, R, Mods>`, `r2e-core/src/di/module/plugins.rs`). Consequences:
 
 - their `Provisions` join the **app-global** `P` and their `Deps` join `R`,
   exactly like an app-level `.plugin(..)` at that position;

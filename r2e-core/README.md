@@ -502,10 +502,8 @@ requests) — use it to flip readiness / deregister from a load balancer.
 for sharded serving) from config instead of a hard-coded address. A
 `StopHandle` (from `PreparedApp::stop_handle`, or created with `StopHandle::new`
 and `provide()`d as a bean) triggers programmatic shutdown via
-`StopHandle::stop()`. `#[pre_destroy]` on beans and controller impls provides
-disposal hooks that run during the async shutdown phase.
-
-`LifecycleController<T>` trait provides per-controller startup/shutdown hooks.
+`StopHandle::stop()`. `#[post_construct]`, `#[on_start]`, and `#[pre_destroy]` on beans and controller
+impls provide per-component startup and disposal hooks.
 
 ## Metadata
 

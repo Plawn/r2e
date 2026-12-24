@@ -312,9 +312,10 @@ pointed at the doomed instance (B3).
 `live_config_registry_for_cycle(&config, pinned_keys)`
 (`r2e-core/src/builder/mod.rs`):
 
-- **Under an active hot-reload loop** — get-or-create from a carrier in
-  `crate::runtime::dev` (`static LIVE_CONFIG_REGISTRY: OnceLock<Mutex<Option<…>>>`,
-  same single-slot shape as `CTX_CACHE`). If one is carried, **re-seed** it
+- **Under an active hot-reload loop** — get-or-create from the
+  `live_config_registry` slot of `DevCycleState` in `crate::runtime::dev`
+  (`static CYCLE_STATE: OnceLock<Mutex<DevCycleState>>`, alongside `state`,
+  `ctx`, fingerprints, and `staged`). If one is carried, **re-seed** it
   and return it; otherwise build a fresh one, carry it, and return it.
   `invalidate_state_cache()` drops it, so the documented cold-rebuild escape
   hatch stays cold for live config too.
