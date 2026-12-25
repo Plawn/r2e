@@ -8,6 +8,7 @@
 pub mod async_exec;
 pub mod consumer;
 pub mod duration;
+pub mod lifecycle;
 pub mod managed;
 pub mod plugins;
 pub mod route;

@@ -6,10 +6,7 @@ use syn::{parse_macro_input, FnArg, ItemFn, ReturnType};
 use crate::model::type_list_gen::build_tcons_type;
 use crate::util::crate_path::r2e_core_path;
 use crate::util::hash_tokens::hash_token_stream;
-use crate::util::type_utils::{
-    check_bean_inject_args, parse_config_field, parse_config_section_prefix,
-    parse_live_config_field, result_ok_err_types, to_pascal_case, NAMED_BEAN_MSG,
-};
+use crate::util::type_utils::{result_ok_err_types, to_pascal_case, NAMED_BEAN_MSG};
 
 /// Parsed `#[producer(...)]` arguments.
 struct ProducerArgs {
@@ -155,99 +152,27 @@ fn generate(item_fn: &ItemFn, args: &ProducerArgs) -> syn::Result<TokenStream2> 
     // Collect parameter info, stripping #[config] attrs
     let mut clean_params: Vec<TokenStream2> = Vec::new();
 
+    let owner = format!("producer `{struct_name}`");
+
     for (i, arg) in item_fn.sig.inputs.iter().enumerate() {
         match arg {
             FnArg::Receiver(_) => unreachable!(), // checked above
             FnArg::Typed(pat_type) => {
                 let ty = &*pat_type.ty;
-                let arg_name =
-                    syn::Ident::new(&format!("__arg_{}", i), proc_macro2::Span::call_site());
-
-                check_bean_inject_args(&pat_type.attrs)?;
-
-                // Check for #[config("key")] or #[config_section(prefix = "...")] attribute
-                let config_attr = pat_type.attrs.iter().find(|a| a.path().is_ident("config"));
-                let config_section_attr = pat_type
-                    .attrs
-                    .iter()
-                    .find(|a| a.path().is_ident("config_section"));
-                let live_config_attr = pat_type
-                    .attrs
-                    .iter()
-                    .find(|a| a.path().is_ident("live_config"));
-
-                crate::model::field_resolver::check_live_config_exclusive(&pat_type.attrs)?;
-
-                if let Some(attr) = config_section_attr {
-                    let prefix_str = parse_config_section_prefix(attr)?;
-                    let krate = r2e_core_path();
-                    // Declared as `Section`: the key is the PREFIX, so
-                    // dev-reload fingerprints the whole subtree under it.
-                    config_key_entries.push(
-                        crate::model::field_resolver::section_config_key_entry(
-                            &krate,
-                            &prefix_str,
-                            ty,
-                        ),
-                    );
-                    let owner = format!("producer `{struct_name}`");
-                    let expr = crate::model::field_resolver::config_section_resolve_expr(
-                        &quote! { __r2e_config },
-                        &prefix_str,
-                        ty,
-                        &krate,
-                        &owner,
-                    );
-                    build_args.push(quote! { let #arg_name: #ty = #expr; });
-                    has_config = true;
-                } else if let Some(attr) = config_attr {
-                    let (key_str, ty_name_str) = parse_config_field(attr, ty)?;
-                    let krate = r2e_core_path();
-                    let is_option = crate::util::type_utils::is_option_type(ty);
-                    // Emit a `config_keys()` entry for EVERY copied key
-                    // (required and optional) so dev-reload fingerprints the
-                    // value; the kind gates presence validation.
-                    config_key_entries.push(crate::model::field_resolver::copied_config_key_entry(
-                        &krate,
-                        &key_str,
-                        &ty_name_str,
-                        is_option,
-                    ));
-                    let owner = format!("producer `{struct_name}`");
-                    let expr = crate::model::field_resolver::config_resolve_expr(
-                        &quote! { __r2e_config },
-                        &key_str,
-                        Some(ty),
-                        &owner,
-                        is_option,
-                        &krate,
-                    );
-                    build_args.push(quote! { let #arg_name: #ty = #expr; });
-                    has_config = true;
-                } else if let Some(attr) = live_config_attr {
-                    let (key_str, ty_name_str) = parse_live_config_field(attr, ty)?;
-                    // Declared as `Live`: never presence-validated and never
-                    // fingerprinted — the value is pushed through the registry
-                    // slot, so editing it must NOT rebuild the producer.
-                    config_key_entries.push(crate::model::field_resolver::live_config_key_entry(
-                        &r2e_core_path(),
-                        &key_str,
-                        &ty_name_str,
-                    ));
-                    let expr = crate::model::field_resolver::live_config_resolve_expr(
-                        &quote! { __r2e_live },
-                        &key_str,
-                        Some(ty),
-                    );
-                    build_args.push(quote! { let #arg_name: #ty = #expr; });
-                    has_live_config = true;
-                } else {
-                    dep_type_ids.push(
-                        quote! { (std::any::TypeId::of::<#ty>(), std::any::type_name::<#ty>()) },
-                    );
-                    dep_types.push(quote! { #ty });
-                    build_args.push(quote! { let #arg_name: #ty = ctx.get::<#ty>(); });
+                let resolved =
+                    crate::model::field_resolver::resolve_fn_param(pat_type, i, &owner)?;
+                if let Some(id) = resolved.dep_type_id {
+                    dep_type_ids.push(id);
                 }
+                if let Some(dep_ty) = resolved.dep_type {
+                    dep_types.push(dep_ty);
+                }
+                if let Some(entry) = resolved.config_key_entry {
+                    config_key_entries.push(entry);
+                }
+                build_args.push(resolved.build_arg);
+                has_config |= resolved.uses_config;
+                has_live_config |= resolved.uses_live_config;
 
                 // Build clean param (without #[config] attr)
                 let pat = &pat_type.pat;

@@ -23,7 +23,7 @@
 
 use proc_macro2::TokenStream;
 use quote::quote;
-use syn::{FnArg, ImplItem, ItemImpl, ReturnType};
+use syn::{FnArg, ReturnType};
 
 use crate::codegen::decorators::{intercept_field_idents, wrap_with_interceptor_refs};
 use crate::codegen::scheduled::{overlap_policy_expr, schedule_config_expr, task_name, SkipCall};
@@ -32,7 +32,6 @@ use crate::model::types::{ConsumerKind, ScheduledConfig};
 use crate::util::crate_path::{
     r2e_core_path, r2e_events_path, r2e_executor_path, r2e_scheduler_path,
 };
-use crate::util::type_utils::is_result_like;
 
 /// Strip the transverse wiring attributes (`#[consumer]`, `#[post_construct]`,
 /// `#[pre_destroy]`, `#[on_start]`, `#[scheduled]`, `#[intercept]`) from a
@@ -702,130 +701,13 @@ pub(crate) fn async_exec_method(
     }
 }
 
-// ── PostConstruct / PreDestroy (shared lifecycle scan) ───────────────────
+// ── PostConstruct / PreDestroy / OnStart (re-exported from extract::lifecycle) ──
 
-/// One lifecycle (`#[post_construct]` / `#[pre_destroy]`) method's dispatch
-/// shape.
-pub(crate) struct LifecycleMethod {
-    pub fn_name: syn::Ident,
-    pub is_async: bool,
-    pub returns_result: bool,
-}
-
-/// Back-compat alias: `#[post_construct]` methods.
-pub(crate) type PostConstructMethod = LifecycleMethod;
-/// `#[pre_destroy]` methods (same shape/rules as post-construct).
-pub(crate) type PreDestroyMethod = LifecycleMethod;
-
-/// Scan all `&self` methods in an impl block for a lifecycle attribute
-/// (`attr` = `"post_construct"` or `"pre_destroy"`). Validates `&self`-only
-/// (no extra parameters). `human` names the attribute in the error message.
-fn scan_lifecycle_methods(
-    item_impl: &ItemImpl,
-    attr: &str,
-    human: &str,
-) -> syn::Result<Vec<LifecycleMethod>> {
-    Ok(scan_lifecycle_methods_with_attr(item_impl, attr, human)?
-        .into_iter()
-        .map(|(m, _)| m)
-        .collect())
-}
-
-/// [`scan_lifecycle_methods`], but also returning the matched attribute so a
-/// caller can parse its arguments (`#[on_start(order = N)]`).
-fn scan_lifecycle_methods_with_attr(
-    item_impl: &ItemImpl,
-    attr: &str,
-    human: &str,
-) -> syn::Result<Vec<(LifecycleMethod, syn::Attribute)>> {
-    let mut methods = Vec::new();
-
-    for item in &item_impl.items {
-        if let ImplItem::Fn(method) = item {
-            let has_self = method
-                .sig
-                .inputs
-                .iter()
-                .any(|arg| matches!(arg, FnArg::Receiver(_)));
-            if !has_self {
-                continue;
-            }
-
-            let Some(marker) = method.attrs.iter().find(|a| a.path().is_ident(attr)) else {
-                continue;
-            };
-
-            let param_count = method.sig.inputs.len();
-            if param_count > 1 {
-                return Err(syn::Error::new_spanned(
-                    &method.sig,
-                    format!("{human} method must take only `&self` — no additional parameters"),
-                ));
-            }
-
-            let is_async = method.sig.asyncness.is_some();
-            let returns_result = match &method.sig.output {
-                ReturnType::Default => false,
-                ReturnType::Type(_, ty) => is_result_like(ty),
-            };
-
-            methods.push((
-                LifecycleMethod {
-                    fn_name: method.sig.ident.clone(),
-                    is_async,
-                    returns_result,
-                },
-                marker.clone(),
-            ));
-        }
-    }
-
-    Ok(methods)
-}
-
-/// Scan all `&self` methods in an impl block for `#[post_construct]`.
-pub(crate) fn scan_post_construct_methods(
-    item_impl: &ItemImpl,
-) -> syn::Result<Vec<PostConstructMethod>> {
-    scan_lifecycle_methods(item_impl, "post_construct", "#[post_construct]")
-}
-
-/// Scan all `&self` methods in an impl block for `#[pre_destroy]`.
-pub(crate) fn scan_pre_destroy_methods(item_impl: &ItemImpl) -> syn::Result<Vec<PreDestroyMethod>> {
-    scan_lifecycle_methods(item_impl, "pre_destroy", "#[pre_destroy]")
-}
-
-/// Enforce the `#[pre_destroy]` side of the lifecycle conflict matrix on a
-/// `#[bean]` impl: a single method must not be both a disposal hook and a
-/// transverse marker or the `#[post_construct]` lifecycle hook. Co-located with
-/// the pre_destroy scan so the bean host's forbidden-marker list lives in one
-/// place (the controller host uses `classify_lifecycle_hook`, which is
-/// route-aware). Behaviour matches the former hand-rolled loop in `bean_attr`.
-pub(crate) fn reject_bean_pre_destroy_clash(item_impl: &ItemImpl) -> syn::Result<()> {
-    for item in &item_impl.items {
-        if let ImplItem::Fn(m) = item {
-            if !m.attrs.iter().any(|a| a.path().is_ident("pre_destroy")) {
-                continue;
-            }
-            let clash = m.attrs.iter().any(|a| {
-                a.path().is_ident("post_construct")
-                    || a.path().is_ident("scheduled")
-                    || a.path().is_ident("consumer")
-                    || a.path().is_ident("async_exec")
-                    || a.path().is_ident("intercept")
-            });
-            if clash {
-                return Err(syn::Error::new_spanned(
-                    &m.sig,
-                    "#[pre_destroy] cannot be combined with #[post_construct], #[scheduled], \
-                     #[consumer], #[async_exec], or #[intercept] on the same method — it is a \
-                     plain disposal hook that runs once at shutdown",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
+pub(crate) use crate::extract::lifecycle::{
+    reject_bean_on_start_clash, reject_bean_pre_destroy_clash, scan_on_start_methods,
+    scan_post_construct_methods, scan_pre_destroy_methods, OnStartMethod, PostConstructMethod,
+    PreDestroyMethod,
+};
 
 /// The per-method disposal call statements shared by the bean `PreDestroy`
 /// trait impl and the controller-core inline override. An `Err` is **logged
@@ -889,98 +771,6 @@ pub(crate) fn pre_destroy_impl(
 }
 
 // ── OnStart (startup observers) ──────────────────────────────────────────
-
-/// One `#[on_start]` method: the shared lifecycle dispatch shape plus the
-/// declared `order` (ascending, default `0`) and the `once` flag.
-pub(crate) struct OnStartMethod {
-    pub method: LifecycleMethod,
-    pub order: i32,
-    /// `#[on_start(once)]` — run on the first startup of the PROCESS only.
-    /// Composes with `order`: a once-hook keeps its place in the ordering, it
-    /// simply returns early on later hot-patch cycles.
-    pub once: bool,
-}
-
-/// Parse `#[on_start]` / `#[on_start(order = N)]` / `#[on_start(once)]` /
-/// `#[on_start(once, order = N)]`. `N` is an `i32` literal, optionally
-/// negative; the bare form means `order = 0` and `once = false`.
-fn parse_on_start_args(attr: &syn::Attribute) -> syn::Result<(i32, bool)> {
-    if matches!(attr.meta, syn::Meta::Path(_)) {
-        return Ok((0, false));
-    }
-    let mut order = 0i32;
-    let mut once = false;
-    attr.parse_nested_meta(|meta| {
-        if meta.path.is_ident("once") {
-            if once {
-                return Err(meta.error("duplicate `once` in #[on_start(...)]"));
-            }
-            once = true;
-            return Ok(());
-        }
-        if !meta.path.is_ident("order") {
-            return Err(meta.error(
-                "unsupported #[on_start] argument — expected `order = <int>` and/or `once`",
-            ));
-        }
-        let value = meta.value()?;
-        let negative = value.peek(syn::Token![-]);
-        if negative {
-            value.parse::<syn::Token![-]>()?;
-        }
-        let lit: syn::LitInt = value.parse()?;
-        let magnitude: i32 = lit.base10_parse()?;
-        order = if negative { -magnitude } else { magnitude };
-        Ok(())
-    })?;
-    Ok((order, once))
-}
-
-/// Scan all `&self` methods in an impl block for `#[on_start]`.
-pub(crate) fn scan_on_start_methods(item_impl: &ItemImpl) -> syn::Result<Vec<OnStartMethod>> {
-    scan_lifecycle_methods_with_attr(item_impl, "on_start", "#[on_start]")?
-        .into_iter()
-        .map(|(method, attr)| {
-            let (order, once) = parse_on_start_args(&attr)?;
-            Ok(OnStartMethod {
-                method,
-                order,
-                once,
-            })
-        })
-        .collect()
-}
-
-/// Enforce the `#[on_start]` side of the lifecycle conflict matrix on a
-/// `#[bean]` impl: a startup observer must not double as a transverse marker
-/// or another lifecycle hook. The controller host uses
-/// `classify_lifecycle_hook`, which is route-aware.
-pub(crate) fn reject_bean_on_start_clash(item_impl: &ItemImpl) -> syn::Result<()> {
-    for item in &item_impl.items {
-        if let ImplItem::Fn(m) = item {
-            if !m.attrs.iter().any(|a| a.path().is_ident("on_start")) {
-                continue;
-            }
-            let clash = m.attrs.iter().any(|a| {
-                a.path().is_ident("post_construct")
-                    || a.path().is_ident("pre_destroy")
-                    || a.path().is_ident("scheduled")
-                    || a.path().is_ident("consumer")
-                    || a.path().is_ident("async_exec")
-                    || a.path().is_ident("intercept")
-            });
-            if clash {
-                return Err(syn::Error::new_spanned(
-                    &m.sig,
-                    "#[on_start] cannot be combined with #[post_construct], #[pre_destroy], \
-                     #[scheduled], #[consumer], #[async_exec], or #[intercept] on the same \
-                     method — it is a plain startup observer that runs once at boot",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
 
 /// The per-method `(order, hook)` pushes shared by the bean `OnStart` trait
 /// impl and the controller-core `Controller::on_start` override.

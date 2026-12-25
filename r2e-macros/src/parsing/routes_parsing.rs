@@ -30,13 +30,13 @@ pub struct RoutesImplDef {
     pub async_exec_methods: Vec<AsyncExecMethod>,
     /// `#[post_construct]` lifecycle methods (bodies stay on the core impl,
     /// recorded here to drive the `PostConstruct` impl codegen).
-    pub post_construct_methods: Vec<crate::codegen::transverse::PostConstructMethod>,
+    pub post_construct_methods: Vec<crate::extract::lifecycle::PostConstructMethod>,
     /// `#[pre_destroy]` disposal methods (bodies stay on the core impl,
     /// recorded here to drive the `Controller::pre_destroy` override codegen).
-    pub pre_destroy_methods: Vec<crate::codegen::transverse::PreDestroyMethod>,
+    pub pre_destroy_methods: Vec<crate::extract::lifecycle::PreDestroyMethod>,
     /// `#[on_start]` startup observers (bodies stay on the core impl, recorded
     /// here to drive the `Controller::on_start` override codegen).
-    pub on_start_methods: Vec<crate::codegen::transverse::OnStartMethod>,
+    pub on_start_methods: Vec<crate::extract::lifecycle::OnStartMethod>,
     /// `#[request_helper]` methods — emitted verbatim on the request façade
     /// (`impl __R2eRequest_<Name>`), so they can read the request-scoped identity
     /// / `#[inject(request)]` fields directly and reach core fields via `Deref`.
@@ -419,9 +419,9 @@ pub fn parse(item: syn::ItemImpl) -> syn::Result<RoutesImplDef> {
     // impl below; this drives the generated `PostConstruct` impl. Done before
     // the `item.items` loop, whose `other_methods` catch-all would otherwise
     // swallow them silently.
-    let post_construct_methods = crate::codegen::transverse::scan_post_construct_methods(&item)?;
-    let pre_destroy_methods = crate::codegen::transverse::scan_pre_destroy_methods(&item)?;
-    let on_start_methods = crate::codegen::transverse::scan_on_start_methods(&item)?;
+    let post_construct_methods = crate::extract::lifecycle::scan_post_construct_methods(&item)?;
+    let pre_destroy_methods = crate::extract::lifecycle::scan_pre_destroy_methods(&item)?;
+    let on_start_methods = crate::extract::lifecycle::scan_on_start_methods(&item)?;
 
     // Classify methods
     let mut route_methods = Vec::new();
