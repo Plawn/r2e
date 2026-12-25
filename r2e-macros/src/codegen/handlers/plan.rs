@@ -491,7 +491,7 @@ fn path_extractor_info(sig: &syn::Signature) -> Option<(Vec<String>, Vec<syn::Ty
     None
 }
 
-pub(super) fn infer_path_param_symbols(path: &str, sig: &syn::Signature) -> Vec<PathParamSymbol> {
+fn infer_path_param_symbols(path: &str, sig: &syn::Signature) -> Vec<PathParamSymbol> {
     let route_names = extract_route_path_param_names(path);
     let (pat_names, path_types) = path_extractor_info(sig).unwrap_or_default();
 
@@ -528,7 +528,7 @@ pub(super) fn infer_path_param_symbols(path: &str, sig: &syn::Signature) -> Vec<
     symbols
 }
 
-pub(super) fn generate_path_param_module(
+fn generate_path_param_module(
     path: &str,
     sig: &syn::Signature,
     krate: &TokenStream,
