@@ -92,104 +92,12 @@ impl BeanRegistry {
         // Only needed when carrying instances over from a previous cycle;
         // normal production boots (`reuse.is_none()`) skip the closure entirely.
         if reuse.is_some() {
-            // Beans targeted by a decorator fill are excluded from reuse: their
-            // `DecoSlot` is a `OnceLock` already set on the old instance, so a
-            // refill against the new graph would silently no-op and leave stale
-            // interceptor sets. They rebuild (fresh slot, fresh fill) instead.
-            forced_rebuild.extend(self.deco_fills.iter().map(|(t, _)| *t));
-            // A decorator target cannot keep its old OnceLock-backed slot. Any
-            // bean that captured that target (directly or transitively) must also
-            // rebuild, otherwise the new context would expose a fresh target while
-            // a reused dependent still held a clone of the previous instance.
-            // Same argument for volatile registrations (the plugin group node and
-            // its per-provision projections): their factories re-run every cycle by
-            // design, so the new context exposes a FRESH plugin bean while any
-            // dependent reused from cycle N-1 still holds a clone of the previous
-            // one — split-brain, e.g. a service holding a `Tenanted<T>` whose
-            // `GraphHandle` points at the dropped cycle-N-1 graph (`NoSource` at
-            // request time). Seeding them here lets the closure loop below carry
-            // the rebuild to every transitive dependent. Cost: those dependents lose
-            // their in-memory state on each hot patch, which is the same trade the
-            // deco-target rule already makes, and dev-only.
-            forced_rebuild.extend(
-                self.beans
-                    .iter()
-                    .filter(|reg| reg.volatile)
-                    .map(|reg| reg.type_id),
-            );
-            // The injectable app shutdown signal is **cycle-scoped**. Every hot
-            // patch builds a fresh `AppBuilder`, hence a fresh shutdown root, and
-            // the cycle it replaces has already cancelled its own. Carrying the
-            // provided value over would hand cycle N a token that reads
-            // `is_cancelled() == true` from its first request on — every `#[sse]`
-            // stream would close immediately and every task waiting on it would
-            // exit at once. Seeding it here both keeps it out of the
-            // provided-pinning loop below and rebuilds every bean that captured a
-            // clone of it, so no dependent is left holding the dead token.
-            forced_rebuild.insert(TypeId::of::<crate::rt::ShutdownToken>());
-            loop {
-                let mut grew = false;
-                for (type_id, dependencies) in self
-                    .beans
-                    .iter()
-                    .map(|reg| (reg.type_id, &reg.dependencies))
-                    .chain(
-                        self.lazy_beans
-                            .iter()
-                            .map(|reg| (reg.eager.type_id, &reg.eager.dependencies)),
-                    )
-                {
-                    if !forced_rebuild.contains(&type_id)
-                        && dependencies
-                            .iter()
-                            .any(|(dep_id, _)| forced_rebuild.contains(dep_id))
-                    {
-                        forced_rebuild.insert(type_id);
-                        grew = true;
-                    }
-                }
-                if !grew {
-                    break;
-                }
-            }
+            self.compute_forced_rebuild(&mut forced_rebuild);
         }
-        let mut reused_instances: HashMap<TypeId, Box<dyn Any + Send + Sync>> = HashMap::new();
-        let mut pinned_provided: HashSet<TypeId> = HashSet::new();
-        if let Some(plan) = &reuse {
-            for reg in &self.beans {
-                // Volatile registrations (plugin nodes) are never carried
-                // over: their factories re-run every cycle by design.
-                if plan.unchanged.contains(&reg.type_id)
-                    && !forced_rebuild.contains(&reg.type_id)
-                    && !reg.volatile
-                    && let Some(inst) = (reg.reuse_clone)(&plan.old_ctx) {
-                        reused_instances.insert(reg.type_id, inst);
-                    }
-            }
-            // Pin provided values from the previous cycle so reused and
-            // rebuilt beans keep sharing one instance (no split-brain).
-            // **Config-derived** values stay fresh: `R2eConfig`, the
-            // `LiveConfigRegistry` and every typed `ConfigProperties` /
-            // `#[config(section)]` bean are recomputed from the freshly loaded
-            // config by this cycle's `load_config`, so the per-patch YAML
-            // re-read is deliberate — config edits must apply on the next
-            // patch, whatever shape they are read in.
-            for (tid, value) in self.provided.iter_mut() {
-                if self.config_derived.contains(tid) || forced_rebuild.contains(tid) {
-                    continue;
-                }
-                if let Some(clone_fn) = self.provided_reuse_clones.get(tid)
-                    && let Some(old) = clone_fn(&plan.old_ctx) {
-                        *value = old;
-                        pinned_provided.insert(*tid);
-                    }
-            }
-            tracing::debug!(
-                reused_beans = reused_instances.len(),
-                pinned_provided = pinned_provided.len(),
-                "dev-reload: partial rebuild — carrying unchanged instances over"
-            );
-        }
+        let (reused_instances, pinned_provided) = match &reuse {
+            Some(plan) => self.harvest_dev_reuse(plan, &forced_rebuild),
+            None => (HashMap::new(), HashSet::new()),
+        };
 
         let mut entries: HashMap<TypeId, Box<dyn Any + Send + Sync>> = HashMap::new();
 
@@ -289,53 +197,13 @@ impl BeanRegistry {
 
         // ── Lazy beans ──────────────────────────────────────────────────
         if !self.lazy_beans.is_empty() {
-            // Validate lazy bean dependencies: all deps must exist in the
-            // eagerly-resolved set, provided instances, or other lazy beans.
-            let eager_ids: HashSet<TypeId> =
-                ctx.base.keys().chain(ctx.overlay.keys()).copied().collect();
-
-            for lazy_reg in self.lazy_beans.iter().map(|lazy| &lazy.eager) {
-                for (dep_id, dep_name) in &lazy_reg.dependencies {
-                    if !eager_ids.contains(dep_id) && !lazy_type_ids.contains(dep_id) {
-                        return Err(BeanError::MissingDependency {
-                            bean: lazy_reg.type_name.to_string(),
-                            dependency: dep_name.to_string(),
-                        });
-                    }
-                }
-            }
-
-            // Validate lazy bean config keys
-            let lazy_keys: Vec<_> = self
-                .lazy_beans
-                .iter()
-                .map(|lazy| &lazy.eager)
-                .flat_map(|reg| {
-                    // Only `Required` keys are presence-validated.
-                    reg.config_keys
-                        .iter()
-                        .filter(|(_, _, kind)| kind.is_required())
-                        .map(move |(key, ty_name, _)| (reg.type_name, *key, *ty_name))
-                })
-                .collect();
-            Self::do_validate_config_keys(
-                &lazy_keys,
-                ctx.try_get::<crate::config::R2eConfig>().as_ref(),
+            ctx = Self::install_lazy_slots(
+                self.lazy_beans,
+                ctx,
+                &lazy_type_ids,
+                reuse.as_ref(),
+                &forced_rebuild,
             )?;
-
-            // Slots receive the current context on first use. Unused factories
-            // hold no reference back to this map or a previous reload cycle.
-            let mut slots = HashMap::with_capacity(self.lazy_beans.len());
-            for lazy in self.lazy_beans {
-                let tid = lazy.eager.type_id;
-                let slot = reuse
-                    .as_ref()
-                    .filter(|plan| plan.unchanged.contains(&tid) && !forced_rebuild.contains(&tid))
-                    .and_then(|plan| plan.old_ctx.lazy_slot(tid))
-                    .unwrap_or_else(lazy.slot_factory);
-                slots.insert(tid, slot);
-            }
-            ctx = ctx.with_lazy_slots(Arc::new(slots));
         }
 
         // Materialize pre-destroy disposers against the fully resolved graph and
@@ -349,6 +217,132 @@ impl BeanRegistry {
         }
 
         Ok(ctx)
+    }
+
+    /// Compute the transitive closure of beans that must rebuild on a
+    /// dev-reload partial rebuild (decorator targets, volatile plugin nodes,
+    /// cycle-scoped `ShutdownToken`, and their transitive dependents).
+    fn compute_forced_rebuild(&self, forced_rebuild: &mut HashSet<TypeId>) {
+        forced_rebuild.extend(self.deco_fills.iter().map(|(t, _)| *t));
+        forced_rebuild.extend(
+            self.beans
+                .iter()
+                .filter(|reg| reg.volatile)
+                .map(|reg| reg.type_id),
+        );
+        forced_rebuild.insert(TypeId::of::<crate::rt::ShutdownToken>());
+        loop {
+            let mut grew = false;
+            for (type_id, dependencies) in self
+                .beans
+                .iter()
+                .map(|reg| (reg.type_id, &reg.dependencies))
+                .chain(
+                    self.lazy_beans
+                        .iter()
+                        .map(|reg| (reg.eager.type_id, &reg.eager.dependencies)),
+                )
+            {
+                if !forced_rebuild.contains(&type_id)
+                    && dependencies
+                        .iter()
+                        .any(|(dep_id, _)| forced_rebuild.contains(dep_id))
+                {
+                    forced_rebuild.insert(type_id);
+                    grew = true;
+                }
+            }
+            if !grew {
+                break;
+            }
+        }
+    }
+
+    /// Carry unchanged bean instances and non-config-derived provided values
+    /// over from the previous dev-reload cycle.
+    fn harvest_dev_reuse(
+        &mut self,
+        plan: &ReusePlan,
+        forced_rebuild: &HashSet<TypeId>,
+    ) -> (HashMap<TypeId, Box<dyn Any + Send + Sync>>, HashSet<TypeId>) {
+        let mut reused_instances = HashMap::new();
+        let mut pinned_provided = HashSet::new();
+        for reg in &self.beans {
+            if plan.unchanged.contains(&reg.type_id)
+                && !forced_rebuild.contains(&reg.type_id)
+                && !reg.volatile
+                && let Some(inst) = (reg.reuse_clone)(&plan.old_ctx)
+            {
+                reused_instances.insert(reg.type_id, inst);
+            }
+        }
+        for (tid, value) in self.provided.iter_mut() {
+            if self.config_derived.contains(tid) || forced_rebuild.contains(tid) {
+                continue;
+            }
+            if let Some(clone_fn) = self.provided_reuse_clones.get(tid)
+                && let Some(old) = clone_fn(&plan.old_ctx)
+            {
+                *value = old;
+                pinned_provided.insert(*tid);
+            }
+        }
+        tracing::debug!(
+            reused_beans = reused_instances.len(),
+            pinned_provided = pinned_provided.len(),
+            "dev-reload: partial rebuild — carrying unchanged instances over"
+        );
+        (reused_instances, pinned_provided)
+    }
+
+    /// Validate lazy-bean dependencies and config keys, then install their
+    /// resolution slots (reusing unchanged slots across dev-reload cycles).
+    fn install_lazy_slots(
+        lazy_beans: Vec<super::LazyBeanRegistration>,
+        ctx: BeanContext,
+        lazy_type_ids: &HashSet<TypeId>,
+        reuse: Option<&ReusePlan>,
+        forced_rebuild: &HashSet<TypeId>,
+    ) -> Result<BeanContext, BeanError> {
+        let eager_ids: HashSet<TypeId> =
+            ctx.base.keys().chain(ctx.overlay.keys()).copied().collect();
+
+        for lazy_reg in lazy_beans.iter().map(|lazy| &lazy.eager) {
+            for (dep_id, dep_name) in &lazy_reg.dependencies {
+                if !eager_ids.contains(dep_id) && !lazy_type_ids.contains(dep_id) {
+                    return Err(BeanError::MissingDependency {
+                        bean: lazy_reg.type_name.to_string(),
+                        dependency: dep_name.to_string(),
+                    });
+                }
+            }
+        }
+
+        let lazy_keys: Vec<_> = lazy_beans
+            .iter()
+            .map(|lazy| &lazy.eager)
+            .flat_map(|reg| {
+                reg.config_keys
+                    .iter()
+                    .filter(|(_, _, kind)| kind.is_required())
+                    .map(move |(key, ty_name, _)| (reg.type_name, *key, *ty_name))
+            })
+            .collect();
+        Self::do_validate_config_keys(
+            &lazy_keys,
+            ctx.try_get::<crate::config::R2eConfig>().as_ref(),
+        )?;
+
+        let mut slots = HashMap::with_capacity(lazy_beans.len());
+        for lazy in lazy_beans {
+            let tid = lazy.eager.type_id;
+            let slot = reuse
+                .filter(|plan| plan.unchanged.contains(&tid) && !forced_rebuild.contains(&tid))
+                .and_then(|plan| plan.old_ctx.lazy_slot(tid))
+                .unwrap_or_else(lazy.slot_factory);
+            slots.insert(tid, slot);
+        }
+        Ok(ctx.with_lazy_slots(Arc::new(slots)))
     }
 
     /// Construct beans in topological order (async).

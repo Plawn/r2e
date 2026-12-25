@@ -1,13 +1,15 @@
 //! The `HttpTrace` plugin — one span + one summary line per HTTP request.
 //!
-//! The layer itself lives in [`crate::runtime::http_trace`]; this module owns
-//! the plugin, its builder, and the typed `trace:` config section.
+//! Owns the plugin, its builder, the typed `trace:` config section, and the
+//! HTTP tracing layer ([`layer`]).
+
+pub mod layer;
 
 use std::sync::Arc;
 
 use crate::config::Layered;
 use crate::plugin::{Plugin, PluginBuildContext, PluginBuildError};
-use crate::runtime::http_trace::{HttpTraceLayer, HttpTraceSettings, MakeRequestSpan};
+use layer::{HttpTraceLayer, HttpTraceSettings, MakeRequestSpan};
 
 /// Typed configuration for the [`HttpTrace`] plugin, read from the `trace.*`
 /// YAML section.
