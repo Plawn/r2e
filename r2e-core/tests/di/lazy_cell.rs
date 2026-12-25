@@ -1,9 +1,7 @@
 use std::any::TypeId;
-use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use r2e_core::beans::{Bean, BeanContext, BeanRegistry};
-use r2e_core::di::lazy::Lazy;
 use r2e_core::type_list::TNil;
 
 fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
@@ -12,43 +10,6 @@ fn panic_message(payload: Box<dyn std::any::Any + Send>) -> String {
         .map(|s| s.to_string())
         .or_else(|| payload.downcast_ref::<String>().cloned())
         .unwrap_or_else(|| "<non-string panic payload>".into())
-}
-
-// ── Lazy<T> (deprecated wrapper) ────────────────────────────────────────────
-
-#[r2e_core::test]
-async fn lazy_resolves_once() {
-    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    let c = Arc::clone(&calls);
-    let lazy: Lazy<u32> = Lazy::new(move || {
-        let c = Arc::clone(&c);
-        Box::pin(async move {
-            c.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-            42
-        })
-    });
-
-    assert_eq!(*lazy.get().await, 42);
-    assert_eq!(*lazy.get().await, 42);
-    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
-}
-
-#[r2e_core::test]
-async fn lazy_clone_shares_cell() {
-    let calls = Arc::new(AtomicUsize::new(0));
-    let c = Arc::clone(&calls);
-    let lazy: Lazy<u32> = Lazy::new(move || {
-        let c = Arc::clone(&c);
-        Box::pin(async move {
-            c.fetch_add(1, Ordering::SeqCst);
-            7
-        })
-    });
-
-    let clone = lazy.clone();
-    assert_eq!(*clone.get().await, 7);
-    assert_eq!(*lazy.get().await, 7);
-    assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
 
 // ── resolve_lazy_factory paths ──────────────────────────────────────────────

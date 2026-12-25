@@ -83,6 +83,42 @@ impl<'a> RequestHead<'a> {
         self.path_params.get(name)
     }
 
+    /// Parse a path parameter into a strongly typed value.
+    pub fn parse_path_param<T>(&self, name: &str) -> Result<T, crate::decorators::guards::GuardError>
+    where
+        T: std::str::FromStr,
+        T::Err: std::fmt::Display,
+    {
+        self.path_params.parse(name)
+    }
+
+    /// Leftmost `X-Forwarded-For` entry, **raw and unvalidated**.
+    #[must_use]
+    pub fn forwarded_for(&self) -> Option<&'a str> {
+        crate::decorators::guards::forwarded_for(self.headers)
+    }
+
+    /// Leftmost `X-Forwarded-For` entry parsed into a canonical [`std::net::IpAddr`].
+    #[must_use]
+    pub fn forwarded_ip(&self) -> Option<std::net::IpAddr> {
+        crate::decorators::guards::forwarded_ip(self.headers)
+    }
+
+    /// Transport peer IP (port dropped), if the server recorded it.
+    #[must_use]
+    pub fn peer_ip(&self) -> Option<std::net::IpAddr> {
+        self.peer_addr.map(|addr| addr.ip())
+    }
+
+    /// The client IP: leftmost **parseable** `X-Forwarded-For` entry when
+    /// present, else the transport peer IP. `None` when neither is available.
+    #[must_use]
+    pub fn client_ip(&self) -> Option<crate::decorators::guards::ClientIp> {
+        self.forwarded_ip()
+            .map(crate::decorators::guards::ClientIp::Forwarded)
+            .or_else(|| self.peer_ip().map(crate::decorators::guards::ClientIp::Peer))
+    }
+
     /// The request host: the `Host` header when present, falling back to the
     /// URI authority (set for absolute-form request targets and HTTP/2
     /// `:authority`).

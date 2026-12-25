@@ -141,40 +141,6 @@ pub trait App {
 /// [`try_build_state`](AppBuilder::try_build_state)) or serving itself. The
 /// caller decides the exit status; `app_main!` prints one line and exits `1`.
 pub async fn launch<A: App>() -> Result<(), BootError> {
-    launch_with::<A>(LaunchOptions::default()).await
-}
-
-/// Options for [`launch_with`].
-///
-/// Constructed with `LaunchOptions::default()` and adjusted field by field;
-/// new options are added as fields, so a struct literal is deliberately not
-/// the supported spelling. It has no field today: the `tracing` switch was
-/// removed (the subscriber is configured by the `tracing:` section — see
-/// `docs/migration/tracing-single-path.md`).
-#[derive(Debug, Clone, Copy, Default)]
-#[non_exhaustive]
-pub struct LaunchOptions {}
-
-/// [`launch`] with explicit [`LaunchOptions`].
-///
-/// # Tracing ordering
-///
-/// 1. [`r2e_tracing::capture_boot_logs`] first: from here on, everything
-///    logged through `tracing` (or `log`) is buffered — [`App::setup`],
-///    config loading, plugins' `setup`.
-/// 2. [`App::build`] → [`build_state()`](AppBuilder::build_state) installs the
-///    subscriber, **once**, from the app's `tracing:` section (the profile
-///    overlay and `R2E_*` env overlay included) plus every layer contributed
-///    with `.tracing_layer(..)`; the buffered lines are replayed through it,
-///    then plugins' `build`, the bean graph and `#[post_construct]` log live.
-/// 3. When the boot fails before step 2 installed anything (configuration
-///    unreadable, `setup` error), the buffered lines are written to stderr
-///    — before the boot error report `app_main!` prints.
-///
-/// `tracing.enabled: false` drops the buffer and installs nothing; a global
-/// subscriber the application set before calling `launch` wins (nothing is
-/// buffered, the contributed layers are ignored with one WARN).
-pub async fn launch_with<A: App>(_options: LaunchOptions) -> Result<(), BootError> {
     let boot = r2e_tracing::capture_boot_logs();
     let env = A::setup().await?;
     let app = A::build(AppBuilder::new(), env).await?;

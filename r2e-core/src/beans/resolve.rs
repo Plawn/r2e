@@ -89,64 +89,68 @@ impl BeanRegistry {
         }
 
         // ── Dev-reload partial rebuild: harvest reusable material ───────
-        // Beans targeted by a decorator fill are excluded from reuse: their
-        // `DecoSlot` is a `OnceLock` already set on the old instance, so a
-        // refill against the new graph would silently no-op and leave stale
-        // interceptor sets. They rebuild (fresh slot, fresh fill) instead.
-        forced_rebuild.extend(self.deco_fills.iter().map(|(t, _)| *t));
-        // A decorator target cannot keep its old OnceLock-backed slot. Any
-        // bean that captured that target (directly or transitively) must also
-        // rebuild, otherwise the new context would expose a fresh target while
-        // a reused dependent still held a clone of the previous instance.
-        // Same argument for volatile registrations (the plugin group node and
-        // its per-provision projections): their factories re-run every cycle by
-        // design, so the new context exposes a FRESH plugin bean while any
-        // dependent reused from cycle N-1 still holds a clone of the previous
-        // one — split-brain, e.g. a service holding a `Tenanted<T>` whose
-        // `GraphHandle` points at the dropped cycle-N-1 graph (`NoSource` at
-        // request time). Seeding them here lets the closure loop below carry
-        // the rebuild to every transitive dependent. Cost: those dependents lose
-        // their in-memory state on each hot patch, which is the same trade the
-        // deco-target rule already makes, and dev-only.
-        forced_rebuild.extend(
-            self.beans
-                .iter()
-                .filter(|reg| reg.volatile)
-                .map(|reg| reg.type_id),
-        );
-        // The injectable app shutdown signal is **cycle-scoped**. Every hot
-        // patch builds a fresh `AppBuilder`, hence a fresh shutdown root, and
-        // the cycle it replaces has already cancelled its own. Carrying the
-        // provided value over would hand cycle N a token that reads
-        // `is_cancelled() == true` from its first request on — every `#[sse]`
-        // stream would close immediately and every task waiting on it would
-        // exit at once. Seeding it here both keeps it out of the
-        // provided-pinning loop below and rebuilds every bean that captured a
-        // clone of it, so no dependent is left holding the dead token.
-        forced_rebuild.insert(TypeId::of::<crate::rt::ShutdownToken>());
-        loop {
-            let mut grew = false;
-            for (type_id, dependencies) in self
-                .beans
-                .iter()
-                .map(|reg| (reg.type_id, &reg.dependencies))
-                .chain(
-                    self.lazy_beans
-                        .iter()
-                        .map(|reg| (reg.eager.type_id, &reg.eager.dependencies)),
-                )
-            {
-                if !forced_rebuild.contains(&type_id)
-                    && dependencies
-                        .iter()
-                        .any(|(dep_id, _)| forced_rebuild.contains(dep_id))
+        // Only needed when carrying instances over from a previous cycle;
+        // normal production boots (`reuse.is_none()`) skip the closure entirely.
+        if reuse.is_some() {
+            // Beans targeted by a decorator fill are excluded from reuse: their
+            // `DecoSlot` is a `OnceLock` already set on the old instance, so a
+            // refill against the new graph would silently no-op and leave stale
+            // interceptor sets. They rebuild (fresh slot, fresh fill) instead.
+            forced_rebuild.extend(self.deco_fills.iter().map(|(t, _)| *t));
+            // A decorator target cannot keep its old OnceLock-backed slot. Any
+            // bean that captured that target (directly or transitively) must also
+            // rebuild, otherwise the new context would expose a fresh target while
+            // a reused dependent still held a clone of the previous instance.
+            // Same argument for volatile registrations (the plugin group node and
+            // its per-provision projections): their factories re-run every cycle by
+            // design, so the new context exposes a FRESH plugin bean while any
+            // dependent reused from cycle N-1 still holds a clone of the previous
+            // one — split-brain, e.g. a service holding a `Tenanted<T>` whose
+            // `GraphHandle` points at the dropped cycle-N-1 graph (`NoSource` at
+            // request time). Seeding them here lets the closure loop below carry
+            // the rebuild to every transitive dependent. Cost: those dependents lose
+            // their in-memory state on each hot patch, which is the same trade the
+            // deco-target rule already makes, and dev-only.
+            forced_rebuild.extend(
+                self.beans
+                    .iter()
+                    .filter(|reg| reg.volatile)
+                    .map(|reg| reg.type_id),
+            );
+            // The injectable app shutdown signal is **cycle-scoped**. Every hot
+            // patch builds a fresh `AppBuilder`, hence a fresh shutdown root, and
+            // the cycle it replaces has already cancelled its own. Carrying the
+            // provided value over would hand cycle N a token that reads
+            // `is_cancelled() == true` from its first request on — every `#[sse]`
+            // stream would close immediately and every task waiting on it would
+            // exit at once. Seeding it here both keeps it out of the
+            // provided-pinning loop below and rebuilds every bean that captured a
+            // clone of it, so no dependent is left holding the dead token.
+            forced_rebuild.insert(TypeId::of::<crate::rt::ShutdownToken>());
+            loop {
+                let mut grew = false;
+                for (type_id, dependencies) in self
+                    .beans
+                    .iter()
+                    .map(|reg| (reg.type_id, &reg.dependencies))
+                    .chain(
+                        self.lazy_beans
+                            .iter()
+                            .map(|reg| (reg.eager.type_id, &reg.eager.dependencies)),
+                    )
                 {
-                    forced_rebuild.insert(type_id);
-                    grew = true;
+                    if !forced_rebuild.contains(&type_id)
+                        && dependencies
+                            .iter()
+                            .any(|(dep_id, _)| forced_rebuild.contains(dep_id))
+                    {
+                        forced_rebuild.insert(type_id);
+                        grew = true;
+                    }
                 }
-            }
-            if !grew {
-                break;
+                if !grew {
+                    break;
+                }
             }
         }
         let mut reused_instances: HashMap<TypeId, Box<dyn Any + Send + Sync>> = HashMap::new();

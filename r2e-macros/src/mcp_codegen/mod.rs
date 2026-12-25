@@ -30,32 +30,16 @@ use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
 use syn::spanned::Spanned;
 
-use crate::codegen::decorators::MemberDecoSets;
+use crate::codegen::decorators::{spec_type_of, MemberDecoSets};
 use crate::parsing::mcp_routes_parsing::{McpMemberKind, McpRoutesImplDef, McpTool};
+use crate::util::crate_path::r2e_core_path;
 
 /// The hidden wrapper struct ident for a service.
 pub(crate) fn wrapper_ident(controller_name: &syn::Ident) -> syn::Ident {
     format_ident!("__R2eMcp{}", controller_name)
 }
 
-/// The `#[controller]`-generated items a service is wired through: the meta
-/// module, the request-data type and its marker generic, the façade.
-pub(crate) struct ControllerItems {
-    pub meta_mod: syn::Ident,
-    pub data_name: syn::Ident,
-    pub data_marker: syn::Ident,
-    pub facade_name: syn::Ident,
-}
-
-pub(crate) fn controller_items(controller_name: &syn::Ident) -> ControllerItems {
-    ControllerItems {
-        meta_mod: format_ident!("__r2e_meta_{}", controller_name),
-        data_name: format_ident!("__R2eRequestData_{}", controller_name),
-        // The same spelling `#[routes]` uses (`handlers::data_marker`).
-        data_marker: format_ident!("__R2eMd"),
-        facade_name: format_ident!("__R2eRequest_{}", controller_name),
-    }
-}
+pub(crate) use crate::codegen::controller_codegen::{controller_items, ControllerItems};
 
 /// The hidden per-member invocation method ident on the wrapper, prefixed by
 /// family so a method name can never collide across kinds.
@@ -138,9 +122,48 @@ fn build_deco_sets(def: &McpRoutesImplDef) -> MemberDecoSets {
     )
 }
 
+/// Compile-time identity checks: per guard site,
+/// `DecoratorSpec::REQUIRES_IDENTITY` must be satisfiable — a guard that
+/// needs a `Some` identity on a member that has neither an
+/// `#[inject(identity)]` parameter nor a struct-level `#[inject(identity)]`
+/// field can never pass. Non-inferable specs are skipped (their spec-type
+/// error already fails the build).
+fn generate_identity_asserts(def: &McpRoutesImplDef) -> TokenStream {
+    let krate = r2e_core_path();
+    let meta_mod = controller_items(&def.controller_name).meta_mod;
+    let mut asserts = Vec::new();
+    for member in &def.members {
+        let cond = if member.identity_param().is_some() {
+            quote! { true }
+        } else {
+            quote! { #meta_mod::HAS_STRUCT_IDENTITY }
+        };
+        for expr in def
+            .controller_guards
+            .iter()
+            .chain(member.member.decorators.guard_fns.iter())
+        {
+            let Ok((spec_ty, _)) = spec_type_of(expr) else {
+                continue;
+            };
+            let span = expr.span();
+            asserts.push(quote_spanned! { span =>
+                const _: () = ::core::assert!(
+                    !<#spec_ty as #krate::DecoratorSpec>::REQUIRES_IDENTITY || #cond,
+                    "this #[guard] requires an authenticated identity, but the MCP member can \
+                     never provide one: add a struct-level `#[inject(identity)]` field on the \
+                     #[controller] struct or an `#[inject(identity)]` parameter on the member"
+                );
+            });
+        }
+    }
+    quote! { #(#asserts)* }
+}
+
 /// Main entry point: generate the MCP code of a `#[routes]` impl block.
 pub fn generate(def: &McpRoutesImplDef) -> TokenStream {
     let deco = build_deco_sets(def);
+    let identity_asserts = generate_identity_asserts(def);
     let impl_block = generate_impl_block(def);
     let wrapper = generate_wrapper_struct(def, &deco);
     let invoke_impl = tool_impl::generate_invoke_impl(def, &deco);
@@ -151,6 +174,7 @@ pub fn generate(def: &McpRoutesImplDef) -> TokenStream {
     quote! {
         #impl_block
         #deco_items
+        #identity_asserts
         #wrapper
         #invoke_impl
         #mcp_service_impl

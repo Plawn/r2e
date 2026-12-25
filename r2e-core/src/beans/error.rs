@@ -297,6 +297,7 @@ impl std::error::Error for BeanError {
             BeanError::BeanBuild { source, .. } => Some(source.as_ref()),
             BeanError::PluginBuild { source, .. } => Some(source.as_ref()),
             BeanError::ConfigLoad { source, .. } => Some(source.as_ref()),
+            BeanError::MissingConfigKeys(err) => Some(err),
             BeanError::ControllerConfig { source, .. } => Some(source),
             BeanError::EndpointConfig { source, .. } => Some(source),
             _ => None,

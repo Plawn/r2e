@@ -225,27 +225,6 @@ If an `on_start` hook returns `Err`, execution stops immediately:
 | Notification | Notify a monitoring system of the shutdown |
 | State persistence | Persist in-memory state to disk |
 
-## LifecycleController Trait
-
-For more advanced cases, the `LifecycleController` trait allows defining hooks directly on a controller. The state type is inferred (HList), so the impl is **generic over the state** — bound it with `BeanLookup` if the hook reads beans:
-
-```rust
-impl<S: BeanLookup + Clone + Send + Sync + 'static> LifecycleController<S> for MyController {
-    fn on_start(state: &S) -> Pin<Box<dyn Future<Output = Result<...>> + Send + '_>> {
-        Box::pin(async move {
-            tracing::info!("MyController starting");
-            Ok(())
-        })
-    }
-
-    fn on_stop(_state: &S) -> Pin<Box<dyn Future<Output = ()> + Send + '_>> {
-        Box::pin(async {
-            tracing::info!("MyController stopping");
-        })
-    }
-}
-```
-
 ## Bean & Controller Hooks: `#[post_construct]` / `#[on_start]` / `#[pre_destroy]`
 
 Besides the app-level `on_start`/`on_stop` closures, R2E provides per-bean and

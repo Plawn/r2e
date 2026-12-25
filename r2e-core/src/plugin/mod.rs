@@ -49,13 +49,10 @@ mod install;
 pub use contexts::{PluginBuildContext, PluginSetupContext, RoutesContext};
 pub use deferred::{AsyncShutdownHook, DeferredAction, DeferredContext, LayerSlot};
 pub use graph_handle::GraphHandle;
-pub use install::{plugin_action_name, Plugin, PluginBuildError, PluginInstall, PluginOut};
+pub use install::{plugin_action_name, Plugin, PluginBuildError, PluginInstall};
 
 #[doc(hidden)]
 pub use contexts::{GraphEffect, RouterWrap, RoutesEffect};
 
-// Crate-internal effect plumbing, re-exported to keep the `crate::plugin::*`
-// paths the module split inherited.
-#[allow(unused_imports)]
-pub(crate) use contexts::{BuiltEffects, EffectSet, EffectsSlot};
-pub(crate) use install::{load_plugin_config_from, plugin_config_enabled};
+pub(crate) use contexts::EffectsSlot;
+pub(crate) use install::{load_plugin_config_from, plugin_config_enabled, PluginOut};

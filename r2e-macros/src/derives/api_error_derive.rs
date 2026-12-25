@@ -858,13 +858,7 @@ fn single_field_type(fields: &VariantFields) -> Option<&Type> {
     }
 }
 
-fn type_last_segment_is(ty: &Type, name: &str) -> bool {
-    if let Type::Path(tp) = ty
-        && let Some(seg) = tp.path.segments.last() {
-            return seg.ident == name;
-        }
-    false
-}
+use crate::util::type_utils::type_last_segment_is;
 
 fn status_to_tokens(status: &StatusExpr, krate: &TokenStream2) -> TokenStream2 {
     match status {

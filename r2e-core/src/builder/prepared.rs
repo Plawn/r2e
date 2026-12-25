@@ -112,11 +112,11 @@ enum ServeStrategy {
     /// candidate from `addrs` that binds).
     // Under dev-reload the constructing path (`run_sharded`) is compiled out
     // (sharding + hot-reload is unsupported), so the variant is never built.
-    #[cfg_attr(feature = "dev-reload", allow(dead_code))]
+    #[cfg_attr(any(feature = "dev-reload", not(unix)), allow(dead_code))]
     Sharded {
-        #[allow(dead_code)]
+        #[cfg_attr(any(feature = "dev-reload", not(unix)), allow(dead_code))]
         addrs: Vec<std::net::SocketAddr>,
-        #[allow(dead_code)]
+        #[cfg_attr(any(feature = "dev-reload", not(unix)), allow(dead_code))]
         workers: usize,
     },
 }
@@ -503,13 +503,8 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
         // hooks run: hooks `track()` into it via `ServeContext`, and it must
         // be the same instance the shutdown phase drains (spawn_service
         // inserts it at registration time, but only when used).
-        let service_handles = self
-            .plugin_data
-            .entry(TypeId::of::<ServiceHandles>())
-            .or_insert_with(|| Box::new(ServiceHandles::default()))
-            .downcast_ref::<ServiceHandles>()
-            .expect("ServiceHandles type mismatch in plugin_data")
-            .clone();
+        let service_handles: ServiceHandles =
+            super::plugin_data_or_default(&mut self.plugin_data);
 
         // The after-drain lane: its own root (NOT a child of the app root —
         // step 3 must not reach it) with its own cancel-on-any-exit guard,
@@ -518,13 +513,8 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
         // path, and must still be reached by a panic or a dropped `run()`.
         let post_drain_root = post_drain_root(&mut self.plugin_data);
         let post_drain_guard = post_drain_root.clone().drop_guard();
-        let post_drain_services = self
-            .plugin_data
-            .entry(TypeId::of::<PostDrainServices>())
-            .or_insert_with(|| Box::new(PostDrainServices::default()))
-            .downcast_ref::<PostDrainServices>()
-            .expect("PostDrainServices type mismatch in plugin_data")
-            .clone();
+        let post_drain_services: PostDrainServices =
+            super::plugin_data_or_default(&mut self.plugin_data);
 
         // Claim the WebSocket session registry for this run, BEFORE anything
         // can accept a connection. Until this line every `#[ws]` route runs
@@ -1231,6 +1221,40 @@ fn disarm_ws_sessions(graph: &Arc<crate::beans::BeanContext>) {
 /// its `Arc<BeanContext>`, so it stays sound if it eventually finishes.
 ///
 /// `grace = None` waits indefinitely, the default.
+/// Await one `JobHandle` under an optional grace period, logging panics, join
+/// errors, or grace-period overflows uniformly across shutdown lanes.
+async fn join_bounded(
+    handle: crate::rt::JobHandle<()>,
+    grace: Option<Duration>,
+    phase: &'static str,
+    kind: &'static str,
+    label: &'static str,
+    order: Option<i32>,
+) {
+    let joined = match grace {
+        Some(g) => crate::rt::timeout(g, handle).await.ok(),
+        None => Some(handle.await),
+    };
+    match joined {
+        Some(Ok(())) => {}
+        Some(Err(e)) if e.is_panic() => {
+            tracing::warn!(service = label, ?order, error = %e, "{kind} panicked");
+        }
+        Some(Err(e)) if e.is_cancelled() => {}
+        Some(Err(e)) => {
+            tracing::warn!(service = label, ?order, error = %e, "{kind} join error");
+        }
+        None => tracing::warn!(
+            phase,
+            service = label,
+            ?order,
+            grace_ms = grace.map(|g| g.as_millis() as u64),
+            "shutdown_grace_period elapsed before this {kind} \
+             finished; abandoning it and continuing shutdown"
+        ),
+    }
+}
+
 pub(super) async fn drain_tracked_handles(handles: &ServiceHandles, grace: Option<Duration>) {
     let handles = handles.drain();
     if handles.is_empty() {
@@ -1239,29 +1263,14 @@ pub(super) async fn drain_tracked_handles(handles: &ServiceHandles, grace: Optio
     tracing::info!(count = handles.len(), "Awaiting background tasks to finish");
     let mut set = crate::rt::JoinSet::new();
     for crate::builder::TrackedHandle { label, handle } in handles {
-        set.spawn(async move {
-            let joined = match grace {
-                Some(g) => crate::rt::timeout(g, handle).await.ok(),
-                None => Some(handle.await),
-            };
-            match joined {
-                Some(Ok(())) => {}
-                Some(Err(e)) if e.is_panic() => {
-                    tracing::warn!(service = label, error = %e, "background task panicked");
-                }
-                Some(Err(e)) if e.is_cancelled() => {}
-                Some(Err(e)) => {
-                    tracing::warn!(service = label, error = %e, "background task join error");
-                }
-                None => tracing::warn!(
-                    phase = "tracked-handle join",
-                    service = label,
-                    grace_ms = grace.map(|g| g.as_millis() as u64),
-                    "shutdown_grace_period elapsed before this background task \
-                     finished; abandoning it and continuing shutdown"
-                ),
-            }
-        });
+        set.spawn(join_bounded(
+            handle,
+            grace,
+            "tracked-handle join",
+            "background task",
+            label,
+            None,
+        ));
     }
     // Every spawned wrapper is itself bounded by `grace`, so this join is too.
     while set.join_next().await.is_some() {}
@@ -1297,28 +1306,15 @@ pub(super) async fn stop_post_drain_services(
     } in entries
     {
         token.cancel();
-        let joined = match grace {
-            Some(g) => crate::rt::timeout(g, handle).await.ok(),
-            None => Some(handle.await),
-        };
-        match joined {
-            Some(Ok(())) => {}
-            Some(Err(e)) if e.is_panic() => {
-                tracing::warn!(service = label, order, error = %e, "after-drain service panicked");
-            }
-            Some(Err(e)) if e.is_cancelled() => {}
-            Some(Err(e)) => {
-                tracing::warn!(service = label, order, error = %e, "after-drain service join error");
-            }
-            None => tracing::warn!(
-                phase = "after-drain service stop",
-                service = label,
-                order,
-                grace_ms = grace.map(|g| g.as_millis() as u64),
-                "shutdown_grace_period elapsed before this after-drain service \
-                 finished; abandoning it and continuing shutdown"
-            ),
-        }
+        join_bounded(
+            handle,
+            grace,
+            "after-drain service stop",
+            "after-drain service",
+            label,
+            Some(order),
+        )
+        .await;
     }
     root.cancel();
 }

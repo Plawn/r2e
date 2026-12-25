@@ -37,8 +37,7 @@ use super::worker::{
     shutdown_services, start_services, LocalBoxFuture, PerWorkerServiceFactory, WorkerContext,
     WorkerInfo, WorkerRole,
 };
-use super::worker_local::WorkerLocal;
-use super::worker_set::{WorkerSet, WorkerState};
+use super::worker_set::{WorkerSet, WorkerSlot, WorkerState};
 use crate::rt::sync::{mpsc, oneshot};
 use crate::rt::CancelToken;
 
@@ -111,6 +110,20 @@ impl WorkerHarness {
             let handle = std::thread::Builder::new()
                 .name(format!("r2e-worker-{i}"))
                 .spawn(move || {
+                    struct ExitGuard(Arc<WorkerSlot>);
+                    impl Drop for ExitGuard {
+                        fn drop(&mut self) {
+                            if std::thread::panicking() {
+                                self.0.fail("worker thread panicked");
+                            } else if self.0.state() != WorkerState::Failed {
+                                self.0.set_state(WorkerState::Exited);
+                            }
+                            WorkerInfo::uninstall();
+                        }
+                    }
+
+                    let _span = tracing::info_span!("r2e_worker", worker = i).entered();
+                    let _exit = ExitGuard(Arc::clone(&slot));
                     WorkerInfo::new(i, workers, None, WorkerRole::DataPlane).install();
                     crate::rt::set_control_plane(control_plane);
                     slot.set_state(WorkerState::Starting);
@@ -149,7 +162,7 @@ impl WorkerHarness {
                         };
                         if !released {
                             shutdown_services(i, services).await;
-                            slot2.set_state(WorkerState::Exited);
+                            slot2.set_state(WorkerState::ServicesDown);
                             return;
                         }
                         slot2.set_state(WorkerState::Serving);
@@ -169,10 +182,6 @@ impl WorkerHarness {
                     }));
                     drop(local);
                     drop(rt);
-                    if slot.state() != WorkerState::Failed {
-                        slot.set_state(WorkerState::Exited);
-                    }
-                    WorkerInfo::uninstall();
                 })
                 .map_err(|e| format!("failed to spawn worker thread {i}: {e}"))?;
             threads.push(handle);
@@ -296,17 +305,5 @@ impl Drop for WorkerHarness {
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
-    }
-}
-
-impl<T: 'static> WorkerLocal<T> {
-    /// The per-worker service factory that installs this slot — what
-    /// [`AppBuilder::worker_local`](crate::builder::AppBuilder::worker_local)
-    /// registers, exposed for [`WorkerHarness::start`].
-    pub fn into_factory(self) -> PerWorkerServiceFactory {
-        PerWorkerServiceFactory::new(move |ctx| {
-            let local = self.clone();
-            async move { local.install(ctx).await }
-        })
     }
 }

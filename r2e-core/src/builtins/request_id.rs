@@ -32,7 +32,32 @@ use crate::http::{HeaderName, HeaderValue};
 
 use crate::plugin::Plugin;
 
-static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+pub(crate) static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-id");
+
+/// Resolve the request id from an existing [`RequestId`] extension, the
+/// incoming `x-request-id` header, or by minting a fresh UUID v4.
+pub(crate) fn resolve_request_id_from<B>(
+    req: &mut crate::http::Request<B>,
+    write_req_header: bool,
+) -> (String, HeaderValue) {
+    let resolved = req
+        .extensions()
+        .get::<RequestId>()
+        .and_then(|id| HeaderValue::from_str(&id.0).ok().map(|h| (id.0.clone(), h)))
+        .or_else(|| {
+            req.headers()
+                .get(&X_REQUEST_ID)
+                .and_then(|value| value.to_str().ok().map(|s| (s.to_owned(), value.clone())))
+        });
+
+    let (id, header) = resolved.unwrap_or_else(fresh_request_id);
+    req.extensions_mut().insert(RequestId(id.clone()));
+    if write_req_header {
+        req.headers_mut()
+            .insert(X_REQUEST_ID.clone(), header.clone());
+    }
+    (id, header)
+}
 
 /// A request identifier — either propagated from the incoming `X-Request-Id` header
 /// or generated as a UUID v4.
@@ -77,18 +102,7 @@ async fn request_id_middleware(
     mut req: crate::http::Request,
     next: crate::http::middleware::Next,
 ) -> Response {
-    // Build (id_string, header_value) once per request, avoiding the
-    // double alloc (String + HeaderValue) of the naive path.
-    let (id, header_val) = if let Some(v) = req.headers().get(&X_REQUEST_ID) {
-        match v.to_str() {
-            Ok(s) => (s.to_string(), v.clone()),
-            Err(_) => fresh_request_id(),
-        }
-    } else {
-        fresh_request_id()
-    };
-
-    req.extensions_mut().insert(RequestId(id));
+    let (_, header_val) = resolve_request_id_from(&mut req, false);
 
     let mut response = next.run(req).await;
     response

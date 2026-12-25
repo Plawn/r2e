@@ -389,20 +389,6 @@ impl<L: BeanLookup> BeanLookup for BeanState<L> {
     }
 }
 
-// `Arc<S>` delegates — generated gRPC wrappers hand interceptors an
-// `Arc<BeanContext>` as their state, so the same `BeanLookup`-bounded
-// interceptors work on both HTTP (HList state) and gRPC.
-impl<S: BeanLookup> BeanLookup for std::sync::Arc<S> {
-    #[inline(always)]
-    fn lookup_bean(&self, tid: std::any::TypeId) -> Option<&(dyn std::any::Any + Send + Sync)> {
-        (**self).lookup_bean(tid)
-    }
-
-    fn bean<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
-        (**self).bean()
-    }
-}
-
 /// Materialize a type-level provision list into a value-level HList state by
 /// pulling each slot from the resolved [`BeanContext`](crate::beans::BeanContext).
 ///

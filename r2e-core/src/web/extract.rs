@@ -75,6 +75,8 @@
 //! | [`PeerAddr`] (this file) | usable as a route-method parameter. |
 //! | [`BeanExtract<T, I>`](BeanExtract) (this file) | exists *for* hand-written backend handlers merged via `merge_router` (see `crate::http::axum_compat`). |
 //! | `RequestId` (`crate::builtins::request_id`) | documented route-method parameter. |
+//! | `RequestSpan` (`crate::runtime::http_trace`) | documented route-method parameter. |
+//! | `WorkerInfo` (`crate::runtime::worker`) | documented route-method parameter. |
 //! | `SchedulerHandle` (`r2e-scheduler`) | documented route-method parameter. |
 //! | `#[derive(Params)]` (emitted by `r2e-macros`) | user parameter structs used as route-method parameters. |
 //!

@@ -59,7 +59,12 @@ impl BeanRegistry {
                     let config = ctx.try_get::<crate::config::R2eConfig>();
                     let enabled =
                         crate::plugin::plugin_config_enabled(config.as_ref(), Pl::CONFIG_PREFIX);
-                    let typed = crate::plugin::load_plugin_config_from::<Pl>(config.as_ref(), name);
+                    let typed =
+                        crate::plugin::load_plugin_config_from::<Pl>(config.as_ref(), name)
+                            .map_err(|source| BeanError::PluginBuild {
+                                plugin: name,
+                                source,
+                            })?;
                     let deps = <Pl::Deps as PluginDeps>::resolve_from_context(&ctx);
                     let mut bctx = crate::plugin::PluginBuildContext::new(
                         enabled,

@@ -852,27 +852,8 @@ fn parse_name_attr(attr: &syn::Attribute) -> syn::Result<Option<String>> {
     }
 }
 
+use crate::codegen::controller_impl::type_to_openapi_str;
 use crate::util::type_utils::{is_option_type, unwrap_option_type};
-
-/// Map a Rust type to an OpenAPI type string, by name. This is the fallback
-/// `ParamInfo::param_type`; a type implementing `JsonSchema` publishes its
-/// own schema instead (see `generate_param_infos`).
-fn rust_type_to_openapi_str(ty: &Type) -> &'static str {
-    let inner = unwrap_option_type(ty).unwrap_or(ty);
-    if let Type::Path(type_path) = inner
-        && let Some(segment) = type_path.path.segments.last() {
-            return match segment.ident.to_string().as_str() {
-                "String" | "str" => "string",
-                "u8" | "u16" | "u32" | "u64" | "usize" | "i8" | "i16" | "i32" | "i64" | "isize" => {
-                    "integer"
-                }
-                "f32" | "f64" => "number",
-                "bool" => "boolean",
-                _ => "string",
-            };
-        }
-    "string"
-}
 
 /// Generate `ParamInfo` literal tokens for each parsed field.
 fn generate_param_infos(
@@ -896,11 +877,9 @@ fn generate_param_infos(
                     quote! { #krate::di::meta::ParamLocation::Header },
                 ),
             };
-            let param_type = rust_type_to_openapi_str(&f.ty);
-            let required = !f.is_optional && f.default_value.is_none();
-            // The schema describes the value, not its absence: `Option<T>`
-            // publishes `T` (optionality is `required`).
             let schema_ty = unwrap_option_type(&f.ty).unwrap_or(&f.ty);
+            let param_type = type_to_openapi_str(schema_ty);
+            let required = !f.is_optional && f.default_value.is_none();
 
             quote! {
                 #krate::di::meta::ParamInfo::new(

@@ -185,7 +185,7 @@ fallible, so a later boot error is logged through the real subscriber:
 
 ### Boot sequence (entry points)
 
-`launch` / `launch_with` / `app_main!` / `launch!` (incl. the dev-reload arm)
+`launch` / `app_main!` / `launch!` (incl. the dev-reload arm)
 and `TestApp::boot*` (`r2e-test/src/boot.rs`) all run:
 
 ```text
@@ -264,8 +264,6 @@ a thread-local `set_default` guard held across awaits.
 | second `build_state()` in a process R2E already installed in | first subscriber kept; layers dropped (one DEBUG); the OTel layer still exports through the latest provider |
 | test without an app that wants logs | `let _ = r2e::r2e_tracing::install(&TracingOptions::default(), vec![]);` |
 | `#[r2e::main]` / `#[r2e::test]` / `#[r2e::test_suite]` | runtime only, install nothing (`tracing = …` is a compile error naming the migration page) |
-
-`LaunchOptions` has no field left (`#[non_exhaustive]`, `Default`).
 
 ### An application that keeps its own subscriber (#1493)
 

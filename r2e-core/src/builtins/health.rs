@@ -1,7 +1,7 @@
 //! Advanced health check system with liveness/readiness probes.
 //!
 //! Provides a [`HealthIndicator`] trait for custom health checks and a builder
-//! pattern for assembling multiple checks into the [`Health`](super::plugins::Health) plugin.
+//! pattern for assembling multiple checks into the [`Health`] plugin.
 //!
 //! # Endpoints
 //!
@@ -318,39 +318,7 @@ impl HealthState {
                 }
         }
 
-        let mut checks = Vec::with_capacity(self.checks.len());
-        let mut all_up = true;
-
-        for indicator in &self.checks {
-            let start = Instant::now();
-            let status = indicator.check().await;
-            let duration_ms = start.elapsed().as_millis() as u64;
-
-            let (check_status, reason) = match &status {
-                HealthStatus::Up => (HealthCheckStatus::Up, None),
-                HealthStatus::Down(r) => {
-                    all_up = false;
-                    (HealthCheckStatus::Down, Some(r.clone()))
-                }
-            };
-            checks.push(HealthCheck {
-                name: indicator.name().to_string(),
-                status: check_status,
-                reason,
-                duration_ms: Some(duration_ms),
-                details: None,
-            });
-        }
-
-        let response = HealthResponse {
-            status: if all_up {
-                HealthCheckStatus::Up
-            } else {
-                HealthCheckStatus::Down
-            },
-            checks,
-            uptime_seconds: Some(self.start_time.elapsed().as_secs()),
-        };
+        let response = self.run_checks(false).await;
 
         // Update cache
         if self.cache_ttl.is_some() {
@@ -392,11 +360,15 @@ impl HealthState {
                 }
         }
 
-        let mut checks = Vec::new();
+        self.run_checks(true).await
+    }
+
+    async fn run_checks(&self, readiness_only: bool) -> HealthResponse {
+        let mut checks = Vec::with_capacity(self.checks.len());
         let mut all_up = true;
 
         for indicator in &self.checks {
-            if !indicator.affects_readiness() {
+            if readiness_only && !indicator.affects_readiness() {
                 continue;
             }
             let start = Instant::now();
@@ -431,18 +403,21 @@ impl HealthState {
     }
 }
 
-/// Handler: GET /health — aggregated status.
-pub(crate) async fn health_handler(
-    state: Arc<HealthState>,
-    _req: crate::http::Request,
-) -> impl IntoResponse {
-    let response = state.aggregate().await;
+fn health_http_response(response: HealthResponse) -> impl IntoResponse {
     let status_code = if matches!(response.status, HealthCheckStatus::Up) {
         crate::http::StatusCode::OK
     } else {
         crate::http::StatusCode::SERVICE_UNAVAILABLE
     };
     (status_code, crate::http::Json(response))
+}
+
+/// Handler: GET /health — aggregated status.
+pub(crate) async fn health_handler(
+    state: Arc<HealthState>,
+    _req: crate::http::Request,
+) -> impl IntoResponse {
+    health_http_response(state.aggregate().await)
 }
 
 /// Handler: GET /health/live — always 200.
@@ -458,11 +433,5 @@ pub(crate) async fn readiness_handler(
     state: Arc<HealthState>,
     _req: crate::http::Request,
 ) -> impl IntoResponse {
-    let response = state.aggregate_readiness().await;
-    let status_code = if matches!(response.status, HealthCheckStatus::Up) {
-        crate::http::StatusCode::OK
-    } else {
-        crate::http::StatusCode::SERVICE_UNAVAILABLE
-    };
-    (status_code, crate::http::Json(response))
+    health_http_response(state.aggregate_readiness().await)
 }

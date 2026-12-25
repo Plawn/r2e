@@ -758,3 +758,10 @@ async fn unchanged_graph_after_shutdown_has_a_live_signal_for_the_new_cycle() {
         assert!(signal.is_cancelled(), "cycle {cycle} missed shutdown");
     }
 }
+
+#[test]
+fn eager_and_lazy_registration_modes_have_distinct_fingerprints() {
+    let eager_fp = BeanRegistry::__fingerprint_for_mode(TypeId::of::<u32>(), "u32", false);
+    let lazy_fp = BeanRegistry::__fingerprint_for_mode(TypeId::of::<u32>(), "u32", true);
+    assert_ne!(eager_fp, lazy_fp);
+}

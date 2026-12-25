@@ -8,8 +8,7 @@ use std::time::Duration;
 
 use http_body_util::BodyExt;
 use r2e_core::builder::{
-    boot_error_report, exit_on_boot_error, launch, launch_with, App, BootableApp, LaunchOptions,
-    TaskRegistryHandle,
+    boot_error_report, exit_on_boot_error, launch, App, BootableApp, TaskRegistryHandle,
 };
 use r2e_core::beans::BootError;
 use r2e_core::prelude::*;
@@ -145,14 +144,6 @@ impl App for FailingSetup {
 #[r2e_core::test]
 async fn launch_returns_the_setup_error() {
     let err = launch::<FailingSetup>().await.unwrap_err();
-    assert_eq!(err.to_string(), "setup refused");
-}
-
-#[r2e_core::test]
-async fn launch_with_returns_the_setup_error() {
-    let err = launch_with::<FailingSetup>(LaunchOptions::default())
-        .await
-        .unwrap_err();
     assert_eq!(err.to_string(), "setup refused");
 }
 

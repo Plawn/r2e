@@ -205,18 +205,24 @@ impl FromConfigValue for f64 {
     }
 }
 
+/// Shared string-to-bool coercion used by both [`FromConfigValue`] and the
+/// serde [`ValueDeserializer`](super::de).
+pub(crate) fn parse_bool_str(s: &str) -> Option<bool> {
+    match s.to_ascii_lowercase().as_str() {
+        "true" | "1" | "yes" => Some(true),
+        "false" | "0" | "no" => Some(false),
+        _ => None,
+    }
+}
+
 impl FromConfigValue for bool {
     fn from_config_value(value: &ConfigValue, key: &str) -> Result<Self, ConfigError> {
         match value {
             ConfigValue::Bool(b) => Ok(*b),
-            ConfigValue::String(s) => match s.to_lowercase().as_str() {
-                "true" | "1" | "yes" => Ok(true),
-                "false" | "0" | "no" => Ok(false),
-                _ => Err(ConfigError::TypeMismatch {
-                    key: key.to_string(),
-                    expected: "bool",
-                }),
-            },
+            ConfigValue::String(s) => parse_bool_str(s).ok_or_else(|| ConfigError::TypeMismatch {
+                key: key.to_string(),
+                expected: "bool",
+            }),
             _ => Err(ConfigError::TypeMismatch {
                 key: key.to_string(),
                 expected: "bool",
@@ -266,7 +272,26 @@ macro_rules! impl_from_config_int {
     };
 }
 
-impl_from_config_int!(u8, u16, u32, u64, i8, i16, i32, usize);
+impl_from_config_int!(u8, u16, u32, i8, i16, i32, usize);
+
+impl FromConfigValue for u64 {
+    fn from_config_value(value: &ConfigValue, key: &str) -> Result<Self, ConfigError> {
+        match value {
+            ConfigValue::Integer(i) => u64::try_from(*i).map_err(|_| ConfigError::TypeMismatch {
+                key: key.to_string(),
+                expected: "u64",
+            }),
+            ConfigValue::String(s) => s.parse::<u64>().map_err(|_| ConfigError::TypeMismatch {
+                key: key.to_string(),
+                expected: "u64",
+            }),
+            _ => Err(ConfigError::TypeMismatch {
+                key: key.to_string(),
+                expected: "u64",
+            }),
+        }
+    }
+}
 
 impl FromConfigValue for f32 {
     fn from_config_value(value: &ConfigValue, key: &str) -> Result<Self, ConfigError> {

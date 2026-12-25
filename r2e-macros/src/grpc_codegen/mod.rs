@@ -64,11 +64,12 @@ pub(crate) struct ControllerItems {
 }
 
 pub(crate) fn controller_items(controller_name: &syn::Ident) -> ControllerItems {
+    let base = crate::codegen::controller_codegen::controller_items(controller_name);
     ControllerItems {
-        meta_mod: format_ident!("__r2e_meta_{}", controller_name),
-        data_name: format_ident!("__R2eRequestData_{}", controller_name),
-        data_marker: crate::codegen::handlers::data_marker(),
-        facade_name: format_ident!("__R2eRequest_{}", controller_name),
+        meta_mod: base.meta_mod,
+        data_name: base.data_name,
+        data_marker: base.data_marker,
+        facade_name: base.facade_name,
         wrapper_name: format_ident!("__R2eGrpc{}", controller_name),
     }
 }

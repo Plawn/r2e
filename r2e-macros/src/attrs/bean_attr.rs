@@ -13,7 +13,7 @@ use crate::extract::async_exec::{
     ASYNC_EXEC_INTERCEPT_MSG,
 };
 use crate::extract::consumer::{
-    classify_consumer_return, extract_consumer, extract_event_type_from_arc, strip_consumer_attrs,
+    classify_consumer_return, extract_consumer, extract_event_type_from_arc,
 };
 use crate::extract::route::extract_intercept_fns;
 use crate::extract::scheduled::extract_scheduled;
@@ -1235,16 +1235,8 @@ fn emit_cleaned_impl(item_impl: &ItemImpl, generated: &GeneratedBean) -> TokenSt
             } else {
                 // Ordinary method (possibly a non-intercepted scheduled/consumer,
                 // or a helper): strip wiring attrs and rewrite any literals.
-                let cleaned_attrs: Vec<_> = strip_consumer_attrs(method.attrs.clone())
-                    .into_iter()
-                    .filter(|a| {
-                        !a.path().is_ident("post_construct")
-                            && !a.path().is_ident("pre_destroy")
-                            && !a.path().is_ident("on_start")
-                            && !a.path().is_ident("scheduled")
-                            && !a.path().is_ident("intercept")
-                    })
-                    .collect();
+                let cleaned_attrs =
+                    crate::codegen::transverse::strip_transverse_attrs(method.attrs.clone());
                 let vis = &method.vis;
                 let sig = &method.sig;
                 let mut body = method.block.clone();

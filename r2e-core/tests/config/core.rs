@@ -152,3 +152,23 @@ upstreams:
     assert_eq!(config.sub_keys("upstreams.docker"), vec!["auth", "url"]);
     assert!(config.sub_keys("missing").is_empty());
 }
+
+#[test]
+fn clone_shares_values_backing_store() {
+    let config = R2eConfig::from_yaml_str("app:\n  name: original\n").unwrap();
+    let cloned = config.clone();
+
+    assert!(config.shares_backing_store(&cloned));
+}
+
+#[test]
+fn set_on_clone_uses_copy_on_write() {
+    let config = R2eConfig::from_yaml_str("app:\n  name: original\n").unwrap();
+    let mut cloned = config.clone();
+
+    cloned.set("app.name", ConfigValue::String("updated".into()));
+
+    assert!(!config.shares_backing_store(&cloned));
+    assert_eq!(config.get::<String>("app.name").unwrap(), "original");
+    assert_eq!(cloned.get::<String>("app.name").unwrap(), "updated");
+}

@@ -62,14 +62,8 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
             // drop guard (armed in `start_lifecycle`) is what still reaches it
             // on the uncontrolled exits (a panic, a dropped `run()` future).
             let token = post_drain_root(&mut self.shared.plugin_data).child_token();
-            let lane = self
-                .shared
-                .plugin_data
-                .entry(TypeId::of::<PostDrainServices>())
-                .or_insert_with(|| Box::new(PostDrainServices::default()))
-                .downcast_ref::<PostDrainServices>()
-                .expect("PostDrainServices type mismatch in plugin_data")
-                .clone();
+            let lane: PostDrainServices =
+                super::plugin_data_or_default(&mut self.shared.plugin_data);
             let order = stop.order;
             return self.on_start(move |_state| async move {
                 let fut = run(token.clone());
@@ -90,14 +84,8 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
 
         // Get-or-insert the shared ServiceHandles collector in plugin_data so
         // `run_with_listener` can await all service tasks on shutdown.
-        let handles = self
-            .shared
-            .plugin_data
-            .entry(TypeId::of::<ServiceHandles>())
-            .or_insert_with(|| Box::new(ServiceHandles::default()))
-            .downcast_ref::<ServiceHandles>()
-            .expect("ServiceHandles type mismatch in plugin_data")
-            .clone();
+        let handles: ServiceHandles =
+            super::plugin_data_or_default(&mut self.shared.plugin_data);
 
         self = self.on_start(move |_state| async move {
             handles.spawn_owning(name, graph, run(token));
@@ -124,8 +112,6 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
         // (plugins load their typed `Config` from it in `configure`).
         let deferred_actions = std::mem::take(&mut shared.deferred_actions);
         let deferred_config = shared.config.clone();
-        // Pre-destroy disposers drained from the resolved graph at build_state().
-        let bean_disposers = std::mem::take(&mut shared.bean_disposers);
 
         // Drop the bean registry since it's been consumed.
         shared.bean_registry = BeanRegistry::new();
@@ -155,7 +141,6 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
             plugin_async_shutdown_hooks: Vec::new(),
             plugin_post_drain_async_hooks: Vec::new(),
             controller_disposers: Vec::new(),
-            bean_disposers: Vec::new(),
             _provided: PhantomData,
             _required: PhantomData,
             _modules: PhantomData,
@@ -181,13 +166,6 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
             };
             (action.action)(&mut ctx);
         }
-
-        // Bean pre-destroy disposers run within the async shutdown phase, at the
-        // very end (after plugin async-shutdown hooks and controller disposers).
-        // Reverse registration order among themselves was applied during
-        // resolution. Held separately (not merged into the plugin hooks) so
-        // controller `#[pre_destroy]` hooks can run *before* them.
-        builder.bean_disposers = bean_disposers;
 
         builder
     }
@@ -1147,18 +1125,21 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
             }
             for r in rctx.into_routers() {
                 // A plugin router with a fallback (the SPA shell) against one
-                // the application registered: say which, instead of letting
-                // the backend panic on the merge.
-                if r.has_custom_fallback() && app.has_custom_fallback() {
-                    let first = self
-                        .shared
-                        .fallback_origin
-                        .as_ref()
-                        .map_or("a router registered by a plugin", |o| o.label());
-                    panic!(
-                        "{}",
-                        super::two_fallbacks_message(first, "a router registered by a plugin")
-                    );
+                // the application (or another plugin) registered: say which,
+                // instead of letting the backend panic on the merge.
+                if r.has_custom_fallback() {
+                    if app.has_custom_fallback() {
+                        let first = self
+                            .shared
+                            .fallback_origin
+                            .as_ref()
+                            .map_or("a router registered by a plugin", |o| o.label());
+                        panic!(
+                            "{}",
+                            super::two_fallbacks_message(first, "a router registered by a plugin")
+                        );
+                    }
+                    self.shared.fallback_origin = Some(super::FallbackOrigin::plugin());
                 }
                 app = app.merge(r);
             }
@@ -1279,7 +1260,7 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
         let mut controller_disposers = self.controller_disposers;
         controller_disposers.reverse();
         async_shutdown_hooks.extend(controller_disposers);
-        async_shutdown_hooks.extend(self.bean_disposers);
+        async_shutdown_hooks.extend(self.shared.bean_disposers);
 
         BuiltApp {
             routes: app,

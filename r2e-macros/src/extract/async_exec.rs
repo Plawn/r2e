@@ -77,6 +77,12 @@ impl AsyncExecHost {
         if attrs.iter().any(|a| a.path().is_ident("post_construct")) {
             return Some("#[post_construct]");
         }
+        if attrs.iter().any(|a| a.path().is_ident("pre_destroy")) {
+            return Some("#[pre_destroy]");
+        }
+        if attrs.iter().any(|a| a.path().is_ident("on_start")) {
+            return Some("#[on_start]");
+        }
         if matches!(self, AsyncExecHost::Controller) {
             if attrs.iter().any(super::route::is_route_attr) {
                 return Some("a route verb (#[get], #[post], ...)");

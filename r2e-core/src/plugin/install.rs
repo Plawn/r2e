@@ -577,32 +577,38 @@ where
 pub(crate) fn load_plugin_config_from<T: Plugin>(
     config: Option<&crate::config::R2eConfig>,
     plugin: &str,
-) -> Option<T::Config> {
+) -> Result<Option<T::Config>, PluginBuildError> {
     use crate::config::PluginConfig;
 
-    let prefix = T::CONFIG_PREFIX?;
-    let config = config?;
+    let Some(prefix) = T::CONFIG_PREFIX else {
+        return Ok(None);
+    };
+    let Some(config) = config else {
+        return Ok(None);
+    };
     if !config.has_prefix(prefix) {
-        return None;
+        return Ok(None);
     }
     let errors = <T::Config as PluginConfig>::plugin_validate(config, prefix);
     if !errors.is_empty() {
-        panic!(
+        return Err(format!(
             "Invalid configuration for plugin `{plugin}` (section `{prefix}`):\n{}",
             crate::config::ConfigValidationError { errors }
-        );
+        )
+        .into());
     }
-    Some(
-        <T::Config as PluginConfig>::plugin_load(config, prefix)
-            .expect("plugin config section validated but failed to construct"),
-    )
+    <T::Config as PluginConfig>::plugin_load(config, prefix)
+        .map(Some)
+        .map_err(|err| {
+            format!("Invalid configuration for plugin `{plugin}` (section `{prefix}`): {err}")
+                .into()
+        })
 }
 
 /// The group-node bean for a plugin `Pl`: the whole `Provided` tuple, built by
 /// one run of [`Plugin::build`]. Projection nodes clone individual
 /// elements out of it. Internal — never inject this type.
-#[doc(hidden)]
-pub struct PluginOut<Pl: Plugin>(pub Pl::Provided);
+pub(crate) struct PluginOut<Pl: Plugin>(pub Pl::Provided);
 
 // Manual impl: `#[derive(Clone)]` would bound `Pl: Clone`, but only the tuple
 // needs to be cloneable (and `PluginProvisions: Clone` guarantees it).

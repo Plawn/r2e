@@ -22,7 +22,7 @@ apps only delete lines.
 |---|---|
 | `app_main!(App, tracing = false)` / `launch!(App, tracing = false)` | `tracing.enabled: false` in `application.yaml` (or `R2E_TRACING_ENABLED=false`) |
 | `#[r2e::main(tracing = …)]`, `#[r2e::test(tracing = …)]`, `#[r2e::test_suite(tracing = …)]` | delete the argument; `#[r2e::main]` / `#[r2e::test]` now only build the runtime (like `#[tokio::main]`) |
-| `LaunchOptions { tracing, .. }` | gone: `LaunchOptions` has no field left (`#[non_exhaustive]`, `LaunchOptions::default()`) |
+| `LaunchOptions { tracing, .. }` / `launch_with` | removed: call `launch::<A>()` directly |
 | `.plugin(Tracing)` / `.plugin(Tracing::from_config(&cfg))` / `.plugin(Tracing::configured(cfg))` / `.plugin(ConfiguredTracing(cfg))` | delete: `build_state()` installs from the `tracing:` section |
 | `init_tracing()` / `init_tracing_from_config()` / `init_tracing_with_config(&cfg)` / `try_init_tracing_with_config(&cfg)` | delete in an app (`launch` / `TestApp::boot` + `build_state()` cover it); a test **without** an app that wants logs calls `r2e::r2e_tracing::install(&TracingOptions::default(), vec![])` |
 | `ensure_tracing_installed()` (in a plugin) | delete; contribute layers with `ctx.tracing_layer(..)` in `setup` |
