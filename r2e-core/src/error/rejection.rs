@@ -718,13 +718,7 @@ impl From<crate::web::multipart::MultipartError> for Rejection {
 
 impl From<crate::web::params::ParamError> for Rejection {
     fn from(e: crate::web::params::ParamError) -> Self {
-        use crate::web::params::ParamLocation;
-        let kind = match e.location {
-            ParamLocation::Path => RejectionKind::InvalidPath,
-            ParamLocation::Query => RejectionKind::InvalidQuery,
-            ParamLocation::Header => RejectionKind::InvalidHeader,
-        };
-        Self::new(kind, e.message)
+        Self::new(e.location.rejection_kind(), e.message)
     }
 }
 

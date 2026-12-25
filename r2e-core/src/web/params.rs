@@ -1,8 +1,12 @@
+use serde::Serialize;
+
+use crate::error::RejectionKind;
 use crate::http::response::{IntoHttpResponse, Response};
 
-/// Where a `#[derive(Params)]` field is read from — decides the
-/// [`RejectionKind`](crate::error::RejectionKind) of a failed extraction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// Where a parameter is located in the HTTP request — shared between
+/// `#[derive(Params)]` extraction errors and OpenAPI route metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
 pub enum ParamLocation {
     /// A route path segment.
     Path,
@@ -10,6 +14,18 @@ pub enum ParamLocation {
     Query,
     /// A request header.
     Header,
+}
+
+impl ParamLocation {
+    /// The [`RejectionKind`] produced when extraction from this location fails.
+    #[must_use]
+    pub const fn rejection_kind(self) -> RejectionKind {
+        match self {
+            Self::Path => RejectionKind::InvalidPath,
+            Self::Query => RejectionKind::InvalidQuery,
+            Self::Header => RejectionKind::InvalidHeader,
+        }
+    }
 }
 
 /// Error type for parameter extraction failures in `#[derive(Params)]`.
