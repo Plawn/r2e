@@ -318,10 +318,15 @@ pub struct PluginBuildContext {
 /// Within a stage, effects apply in plugin **install order**.
 #[derive(Default)]
 pub(crate) struct EffectSet {
+    pub(crate) layers: Vec<(super::LayerSlot, RouterWrap)>,
+    pub(crate) plugin_data: Vec<(std::any::TypeId, Box<dyn Any + Send + Sync>)>,
+    pub(crate) serve_hooks: Vec<crate::builder::ServeHook>,
     pub(crate) surface: Vec<GraphEffect>,
     pub(crate) routes: Vec<RoutesEffect>,
     pub(crate) finalize: Vec<RouterWrap>,
-    pub(crate) shutdown: Vec<GraphEffect>,
+    pub(crate) shutdown_hooks: Vec<Box<dyn FnOnce() + Send>>,
+    pub(crate) async_shutdown_hooks: Vec<super::AsyncShutdownHook>,
+    pub(crate) post_drain_async_hooks: Vec<super::AsyncShutdownHook>,
 }
 
 impl PluginBuildContext {
@@ -444,9 +449,7 @@ impl PluginBuildContext {
     where
         F: FnOnce(crate::http::Routes) -> crate::http::Routes + Send + 'static,
     {
-        self.effects
-            .surface
-            .push(Box::new(move |dctx| dctx.add_layer_in(slot, Box::new(layer))));
+        self.effects.layers.push((slot, Box::new(layer)));
     }
 
     /// **Finalize stage.** Add a transport-level router transform applied
@@ -490,8 +493,8 @@ impl PluginBuildContext {
     /// ([`PluginSetupContext::store_data`]).
     pub fn store_data<D: Any + Send + Sync + 'static>(&mut self, data: D) {
         self.effects
-            .surface
-            .push(Box::new(move |dctx| dctx.store_data(data)));
+            .plugin_data
+            .push((std::any::TypeId::of::<D>(), Box::new(data)));
     }
 
     /// Add a serve hook that runs when the server starts. See
@@ -500,9 +503,10 @@ impl PluginBuildContext {
     where
         F: FnOnce(crate::builder::ServeContext) + Send + 'static,
     {
-        self.effects
-            .surface
-            .push(Box::new(move |dctx| dctx.on_serve(hook)));
+        self.effects.serve_hooks.push(crate::builder::ServeHook {
+            hook: Box::new(hook),
+            each_cycle: false,
+        });
     }
 
     /// Add a serve hook that also runs on `r2e dev` hot-patch cycles. See
@@ -511,9 +515,10 @@ impl PluginBuildContext {
     where
         F: FnOnce(crate::builder::ServeContext) + Send + 'static,
     {
-        self.effects
-            .surface
-            .push(Box::new(move |dctx| dctx.on_serve_each_cycle(hook)));
+        self.effects.serve_hooks.push(crate::builder::ServeHook {
+            hook: Box::new(hook),
+            each_cycle: true,
+        });
     }
 
     /// Add a shutdown hook that runs when the server stops. See
@@ -543,9 +548,7 @@ impl PluginBuildContext {
     where
         F: FnOnce() + Send + 'static,
     {
-        self.effects
-            .shutdown
-            .push(Box::new(move |dctx| dctx.on_shutdown(hook)));
+        self.effects.shutdown_hooks.push(Box::new(hook));
     }
 
     /// Add an async shutdown hook awaited during shutdown. See
@@ -559,8 +562,8 @@ impl PluginBuildContext {
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
         self.effects
-            .shutdown
-            .push(Box::new(move |dctx| dctx.on_shutdown_async(hook)));
+            .async_shutdown_hooks
+            .push(Box::new(move || Box::pin(hook())));
     }
 
     /// Add an async hook awaited after the HTTP drain and the after-drain
@@ -572,8 +575,8 @@ impl PluginBuildContext {
         F: FnOnce() -> Fut + Send + 'static,
         Fut: std::future::Future<Output = ()> + Send + 'static,
     {
-        self.effects.shutdown.push(Box::new(move |dctx| {
-            dctx.on_shutdown_after_drain_async(hook)
-        }));
+        self.effects
+            .post_drain_async_hooks
+            .push(Box::new(move || Box::pin(hook())));
     }
 }

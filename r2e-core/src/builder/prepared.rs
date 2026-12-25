@@ -1070,20 +1070,13 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
         disarm_ws_sessions(&serve_scope_graph);
 
         // ── Post-drain phase 2: `AfterDrain` services + plugin after-drain hooks
-        // The last in-flight request has returned (or the drain budget
-        // elapsed) and every tracked task is joined (or abandoned), so nothing
-        // request-side can still hand work to a sink: stop the after-drain
-        // services now, one at a time in `stop_order`, then let the plugins
-        // that must outlive the request path (the executor pool) drain.
-        stop_post_drain_services(
+        finish_post_drain(
             &post_drain_services,
             &post_drain_root,
+            self.post_drain_async_hooks,
             self.shutdown_grace_period,
         )
         .await;
-        for hook in self.post_drain_async_hooks {
-            hook().await;
-        }
 
         // ── Post-drain phase 3: user `on_stop` hooks ────────────────────────
         // MUST-RUN, outside every budget. These hooks carry application-state
@@ -1317,6 +1310,20 @@ pub(super) async fn stop_post_drain_services(
         .await;
     }
     root.cancel();
+}
+
+/// Shared post-drain phase: stop `AfterDrain` services in `stop_order`, then
+/// await plugin after-drain hooks (e.g. the executor pool drain).
+pub(super) async fn finish_post_drain(
+    lane: &PostDrainServices,
+    root: &CancelToken,
+    post_drain_async_hooks: Vec<crate::plugin::AsyncShutdownHook>,
+    grace: Option<Duration>,
+) {
+    stop_post_drain_services(lane, root, grace).await;
+    for hook in post_drain_async_hooks {
+        hook().await;
+    }
 }
 
 /// Wind down work already started by the serve hooks when the boot aborts.
