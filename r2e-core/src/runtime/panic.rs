@@ -39,6 +39,7 @@ use std::any::Any;
 use std::future::Future;
 use std::panic::AssertUnwindSafe;
 use std::pin::Pin;
+use std::sync::Arc;
 use std::task::{Context, Poll};
 
 use pin_project_lite::pin_project;
@@ -76,11 +77,20 @@ fn handle_panic(
     projector.project(Rejection::internal("Internal server error"))
 }
 
+/// Immutable configuration shared across a [`CatchPanicLayer`], its
+/// [`CatchPanic`] service clones, and every in-flight [`CatchPanicFuture`]
+/// behind one `Arc` (one refcount bump per request instead of cloning `hook`
+/// and `projector` separately).
+#[derive(Default)]
+struct CatchPanicConfig {
+    hook: Option<PanicHook>,
+    projector: ErrorProjector,
+}
+
 /// [`Layer`] installing [`CatchPanic`].
 #[derive(Clone, Default)]
 pub struct CatchPanicLayer {
-    hook: Option<PanicHook>,
-    projector: ErrorProjector,
+    config: Arc<CatchPanicConfig>,
 }
 
 impl CatchPanicLayer {
@@ -93,7 +103,9 @@ impl CatchPanicLayer {
     /// The layer with an optional application hook invoked once per caught
     /// panic, answering through `projector`'s envelope.
     pub fn with(hook: Option<PanicHook>, projector: ErrorProjector) -> Self {
-        Self { hook, projector }
+        Self {
+            config: Arc::new(CatchPanicConfig { hook, projector }),
+        }
     }
 }
 
@@ -103,8 +115,7 @@ impl<S> Layer<S> for CatchPanicLayer {
     fn layer(&self, inner: S) -> Self::Service {
         CatchPanic {
             inner,
-            hook: self.hook.clone(),
-            projector: self.projector.clone(),
+            config: Arc::clone(&self.config),
         }
     }
 }
@@ -115,8 +126,7 @@ impl<S> Layer<S> for CatchPanicLayer {
 #[derive(Clone)]
 pub struct CatchPanic<S> {
     inner: S,
-    hook: Option<PanicHook>,
-    projector: ErrorProjector,
+    config: Arc<CatchPanicConfig>,
 }
 
 impl<S, ReqBody> Service<Request<ReqBody>> for CatchPanic<S>
@@ -142,20 +152,18 @@ where
                 inner: Some(future),
                 response: None,
                 route,
-                hook: self.hook.clone(),
-                projector: Some(self.projector.clone()),
+                config: Some(Arc::clone(&self.config)),
             },
             Err(payload) => CatchPanicFuture {
                 inner: None,
-                response: Some(handle_panic(
+                response: Some(Box::new(handle_panic(
                     payload,
                     route.as_ref(),
-                    self.hook.as_ref(),
-                    &self.projector,
-                )),
+                    self.config.hook.as_ref(),
+                    &self.config.projector,
+                ))),
                 route: None,
-                hook: None,
-                projector: None,
+                config: None,
             },
         }
     }
@@ -170,11 +178,12 @@ pin_project! {
     pub struct CatchPanicFuture<F> {
         #[pin]
         inner: Option<F>,
-        response: Option<Response>,
+        // Boxed so the cold synchronous-unwind response does not inflate every
+        // normal request future (this layer is installed at two slots).
+        response: Option<Box<Response>>,
         route: Option<MatchedPath>,
-        hook: Option<PanicHook>,
         // `None` only on the already-answered path (the response is built).
-        projector: Option<ErrorProjector>,
+        config: Option<Arc<CatchPanicConfig>>,
     }
 }
 
@@ -189,7 +198,7 @@ where
 
         // The synchronous-unwind path: the 500 was built in `call`.
         if let Some(response) = this.response.take() {
-            return Poll::Ready(Ok(response));
+            return Poll::Ready(Ok(*response));
         }
 
         let Some(inner) = this.inner.as_mut().as_pin_mut() else {
@@ -203,15 +212,15 @@ where
                 // mid-poll, so its state is unknown and it must never be
                 // polled again.
                 this.inner.set(None);
-                let projector = this
-                    .projector
+                let config = this
+                    .config
                     .as_ref()
-                    .expect("CatchPanicFuture: projector present while the inner future is");
+                    .expect("CatchPanicFuture: config present while the inner future is");
                 Poll::Ready(Ok(handle_panic(
                     payload,
                     this.route.as_ref(),
-                    this.hook.as_ref(),
-                    projector,
+                    config.hook.as_ref(),
+                    &config.projector,
                 )))
             }
         }
