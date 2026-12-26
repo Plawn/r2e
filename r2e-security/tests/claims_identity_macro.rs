@@ -190,3 +190,57 @@ fn legacy_claims_identity_name_remains_compatible() {
 
     assert_legacy_impl::<CustomUser>();
 }
+
+#[derive(Clone, Debug)]
+struct StandardClaimUser {
+    sub: String,
+}
+
+impl r2e_core::Identity for StandardClaimUser {
+    fn sub(&self) -> &str {
+        &self.sub
+    }
+}
+
+impl FromValidatedJwtClaims<TestState> for StandardClaimUser {
+    async fn from_jwt_claims(
+        claims: r2e_core::StandardClaims,
+        _state: &TestState,
+    ) -> Result<Self, r2e_core::HttpError> {
+        Ok(Self { sub: claims.sub })
+    }
+}
+
+impl_claims_identity_extractor!(StandardClaimUser);
+
+#[r2e_core::test]
+async fn standard_claims_macro_extractor_populates_token_cache() {
+    use r2e_security::TokenCacheConfig;
+    use std::time::Duration;
+
+    let config = SecurityConfig::new("http://unused", TEST_ISSUER, TEST_AUDIENCE)
+        .with_allowed_algorithm(Algorithm::HS256)
+        .with_token_cache(TokenCacheConfig::new(Duration::from_secs(60), 64));
+    let validator = Arc::new(JwtClaimsValidator::new_with_static_key(
+        DecodingKey::from_secret(TEST_SECRET),
+        config,
+    ));
+    let state: TestState = HCons {
+        head: validator.clone(),
+        tail: HNil,
+    };
+
+    let mut parts = request_parts(Some(format!("Bearer {}", token(false))));
+    let user =
+        <StandardClaimUser as FromRequestPartsVia<TestState, TestMarker>>::from_request_parts_via(
+            &mut parts, &state,
+        )
+        .await
+        .unwrap();
+    assert_eq!(user.sub, "custom-user");
+    assert_eq!(
+        validator.token_cache_len(),
+        1,
+        "impl_claims_identity_extractor! with default StandardClaims must hit token_cache"
+    );
+}

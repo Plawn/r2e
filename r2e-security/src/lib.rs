@@ -67,7 +67,9 @@ pub mod token_cache;
 // Re-export primary public types for convenience.
 pub use config::{SecurityConfig, DEFAULT_ALLOWED_ALGORITHMS};
 pub use error::{SecurityError, SecurityErrorKind};
-pub use extractor::{extract_jwt_claims, extract_jwt_claims_as, extract_jwt_identity};
+pub use extractor::{
+    extract_jwt_claims, extract_jwt_claims_as, extract_jwt_claims_shared, extract_jwt_identity,
+};
 pub use guards::{AllRolesGuard, RoleBasedIdentity, RolesDenied, RolesGuard};
 pub use identity::{
     AuthenticatedUser, ClaimsIdentity, DefaultIdentityBuilder, DefaultRoleExtractor,

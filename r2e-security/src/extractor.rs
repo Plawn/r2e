@@ -108,7 +108,40 @@ pub async fn extract_jwt_claims<S, I>(
 where
     S: HasBean<Arc<JwtClaimsValidator>, I> + Send + Sync,
 {
-    extract_jwt_claims_as::<S, I, StandardClaims>(parts, state).await
+    let token = extract_bearer_token_from_parts(parts)?;
+    let validator: Arc<JwtClaimsValidator> = state.get_bean();
+
+    let claims = validator.validate(token).await.map_err(|e| {
+        warn!(uri = %parts.uri, error = %e, "JWT validation failed");
+        Rejection::from(e)
+    })?;
+
+    debug!(uri = %parts.uri, "JWT claims extracted");
+    Ok(claims)
+}
+
+/// Extract and validate JWT claims into a shared [`Arc<StandardClaims>`].
+///
+/// Like [`extract_jwt_claims`], honors [`JwtClaimsValidator`]'s opt-in token
+/// cache; on cache hits it returns an `Arc::clone` without cloning the
+/// [`StandardClaims`] fields or `extra` map.
+pub async fn extract_jwt_claims_shared<S, I>(
+    parts: &Parts,
+    state: &S,
+) -> Result<Arc<StandardClaims>, Rejection>
+where
+    S: HasBean<Arc<JwtClaimsValidator>, I> + Send + Sync,
+{
+    let token = extract_bearer_token_from_parts(parts)?;
+    let validator: Arc<JwtClaimsValidator> = state.get_bean();
+
+    let claims = validator.validate_shared(token).await.map_err(|e| {
+        warn!(uri = %parts.uri, error = %e, "JWT validation failed");
+        Rejection::from(e)
+    })?;
+
+    debug!(uri = %parts.uri, "JWT claims extracted (shared)");
+    Ok(claims)
 }
 
 /// Extract, validate and deserialize JWT claims into an application claim set.
