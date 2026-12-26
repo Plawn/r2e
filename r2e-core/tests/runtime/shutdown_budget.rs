@@ -87,29 +87,42 @@ pub(crate) fn current_thread_rt() -> r2e_core::rt::Runtime {
         .unwrap()
 }
 
-/// Routes with a handler that never finishes within a test's lifetime, so the
-/// HTTP drain has something to wait on.
-fn slow_router() -> Routes {
+/// Routes with a handler that signals `entered` on entry and then sleeps
+/// longer than any test's lifetime, so the HTTP drain deterministically has an
+/// in-flight request to wait on (no blind sleep race against `ReadVersion`).
+fn slow_router(entered: Arc<tokio::sync::Notify>) -> Routes {
     Routes::new().route(
         "/slow",
-        get(|_, _| async {
-            r2e_core::rt::sleep(Duration::from_secs(60)).await;
-            "late"
+        get(move |_, _| {
+            let entered = entered.clone();
+            async move {
+                entered.notify_waiters();
+                r2e_core::rt::sleep(Duration::from_secs(60)).await;
+                "late"
+            }
         }),
     )
 }
 
-/// Open a connection and send a complete request for `/slow`, leaving the
-/// handler running (and the connection open) when this returns.
-async fn hold_request_open(addr: std::net::SocketAddr) -> r2e_core::rt::TcpStream {
+/// Open a connection, send a complete request for `/slow`, and wait until the
+/// handler has actually entered before returning.
+async fn hold_request_open(
+    addr: std::net::SocketAddr,
+    entered: &tokio::sync::Notify,
+) -> r2e_core::rt::TcpStream {
     use r2e_core::rt::io::AsyncWriteExt as _;
+    let notified = entered.notified();
+    tokio::pin!(notified);
+    notified.as_mut().enable();
+
     let mut sock = r2e_core::rt::TcpStream::connect(addr).await.unwrap();
     sock.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
         .await
         .unwrap();
     sock.flush().await.unwrap();
-    // Give the server time to accept, route, and enter the handler.
-    r2e_core::rt::sleep(Duration::from_millis(300)).await;
+    r2e_core::rt::timeout(Duration::from_secs(10), notified)
+        .await
+        .expect("server did not enter /slow handler within 10s");
     sock
 }
 
@@ -261,9 +274,10 @@ fn drain_timeout_bounds_the_http_drain_and_on_stop_still_runs() {
             let listener = r2e_core::rt::bind_tcp("127.0.0.1:0").await.unwrap();
             let addr = listener.local_addr().unwrap();
 
+            let entered = Arc::new(tokio::sync::Notify::new());
             let app = AppBuilder::new()
                 .with_state(())
-                .register_routes(slow_router())
+                .register_routes(slow_router(entered.clone()))
                 .drain_timeout(Duration::from_millis(300))
                 .on_stop(move |_state| {
                     let stopped = stopped_hook.clone();
@@ -279,7 +293,7 @@ fn drain_timeout_bounds_the_http_drain_and_on_stop_still_runs() {
                     .map_err(|e| e.to_string())
             });
 
-            let _sock = hold_request_open(addr).await;
+            let _sock = hold_request_open(addr, &entered).await;
 
             let started = Instant::now();
             stop.stop();
@@ -473,7 +487,7 @@ mod sharded {
         const READY_WITHIN: Duration = Duration::from_secs(30);
 
         let mut failures = Vec::new();
-        let (mut sock, stop, server, stopped) = 'boot: {
+        let (mut sock, stop, server, stopped, entered) = 'boot: {
             for _ in 0..ATTEMPTS {
                 let port = free_port();
                 let addr: std::net::SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
@@ -481,12 +495,13 @@ mod sharded {
                 let config = R2eConfig::from_yaml_str(&yaml).unwrap();
                 let stopped = Arc::new(AtomicBool::new(false));
                 let stopped_hook = stopped.clone();
+                let entered = Arc::new(tokio::sync::Notify::new());
 
                 let app = AppBuilder::new()
                     .override_config(config)
                     .load_config::<()>()
                     .with_state(())
-                    .register_routes(slow_router())
+                    .register_routes(slow_router(entered.clone()))
                     .drain_timeout(Duration::from_millis(300))
                     .on_stop(move |_state| {
                         let stopped = stopped_hook.clone();
@@ -503,7 +518,7 @@ mod sharded {
                 let deadline = Instant::now() + READY_WITHIN;
                 loop {
                     if let Ok(s) = r2e_core::rt::TcpStream::connect(addr).await {
-                        break 'boot (s, stop, server, stopped);
+                        break 'boot (s, stop, server, stopped, entered);
                     }
                     if server.is_finished() {
                         failures.push(format!("port {port}: {:?}", server.await));
@@ -520,15 +535,20 @@ mod sharded {
             panic!("sharded server exited before accepting, {ATTEMPTS} times: {failures:?}");
         };
 
-        // Pin one worker on a slow handler.
+        // Pin one worker on a slow handler and wait until the handler actually enters.
         {
             use r2e_core::rt::io::AsyncWriteExt as _;
+            let notified = entered.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
             sock.write_all(b"GET /slow HTTP/1.1\r\nHost: localhost\r\n\r\n")
                 .await
                 .unwrap();
             sock.flush().await.unwrap();
+            r2e_core::rt::timeout(Duration::from_secs(10), notified)
+                .await
+                .expect("sharded server did not enter /slow handler within 10s");
         }
-        r2e_core::rt::sleep(Duration::from_millis(300)).await;
 
         let started = Instant::now();
         stop.stop();
