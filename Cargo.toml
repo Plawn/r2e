@@ -256,6 +256,13 @@ serial_test = "3"
 trybuild = "1"
 rcgen = "0.14"
 
+# Skip DWARF debuginfo for third-party dependencies in dev/test builds:
+# workspace members retain full debuginfo while cutting link time and
+# `target/` disk footprint dramatically (no test relies on dependency line
+# numbers in backtraces).
+[profile.dev.package."*"]
+debug = false
+
 # The OIDC issuer generates RSA-2048 keys and hashes client secrets with
 # argon2; unoptimized, that dominates the r2e-oidc test run (minutes on CI).
 # Optimizing only these leaf crates keeps debug builds of our own code intact.
