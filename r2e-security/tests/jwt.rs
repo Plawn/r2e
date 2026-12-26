@@ -800,3 +800,154 @@ async fn untyped_claims_with_an_empty_sub_are_refused() {
         .unwrap();
     assert_eq!(claims.subject(), Some("alice"));
 }
+
+// ── Validated-JWT cache (RT-5) ──────────────────────────────────────────────
+
+#[r2e_core::test]
+async fn token_cache_is_disabled_by_default() {
+    let validator = test_claims_validator();
+    let token = make_token("alice", &["user"], None, 3600);
+
+    let claims = validator.validate(&token).await.unwrap();
+    assert_eq!(claims.sub, "alice");
+    assert_eq!(validator.token_cache_len(), 0);
+}
+
+#[r2e_core::test]
+async fn token_cache_hits_and_returns_shared_claims() {
+    use r2e_security::TokenCacheConfig;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let validator = test_claims_validator()
+        .with_token_cache(TokenCacheConfig::new(Duration::from_secs(60), 64));
+    let token = make_token("alice", &["admin"], Some("alice@example.com"), 3600);
+
+    let first = validator.validate_shared(&token).await.unwrap();
+    assert_eq!(validator.token_cache_len(), 1);
+
+    let second = validator.validate_shared(&token).await.unwrap();
+    assert!(
+        Arc::ptr_eq(&first, &second),
+        "cache hit must return the same Arc<StandardClaims>"
+    );
+
+    let owned = validator.validate(&token).await.unwrap();
+    assert_eq!(owned.sub, "alice");
+    assert_eq!(owned.email.as_deref(), Some("alice@example.com"));
+
+    validator.clear_token_cache();
+    assert_eq!(validator.token_cache_len(), 0);
+}
+
+#[r2e_core::test]
+async fn token_cache_respects_token_exp_shorter_than_cache_ttl() {
+    use r2e_security::TokenCacheConfig;
+    use std::time::Duration;
+
+    // Cache TTL is 60s, but the token expires in 1s: the cache must clamp to
+    // the token's own `exp` and reject once it passes (jsonwebtoken compares
+    // whole Unix seconds with `now > exp`, so wait >2s to cross `exp + 1`).
+    let validator = test_claims_validator()
+        .with_token_cache(TokenCacheConfig::new(Duration::from_secs(60), 64));
+    let token = make_token("short-lived", &[], None, 1);
+
+    assert!(validator.validate(&token).await.is_ok());
+    assert_eq!(validator.token_cache_len(), 1);
+
+    r2e_core::rt::sleep(Duration::from_millis(2100)).await;
+
+    let err = validator.validate(&token).await.unwrap_err();
+    assert!(
+        matches!(err, SecurityError::TokenExpired),
+        "expired token must be rejected even while cache TTL (60s) has not elapsed: {err}"
+    );
+    assert_eq!(validator.token_cache_len(), 0);
+}
+
+#[r2e_core::test]
+async fn token_cache_respects_ttl_shorter_than_token_exp() {
+    use r2e_security::TokenCacheConfig;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let validator = test_claims_validator()
+        .with_token_cache(TokenCacheConfig::new(Duration::from_millis(50), 64));
+    let token = make_token("alice", &[], None, 3600);
+
+    let first = validator.validate_shared(&token).await.unwrap();
+    r2e_core::rt::sleep(Duration::from_millis(80)).await;
+    let second = validator.validate_shared(&token).await.unwrap();
+
+    assert!(
+        !Arc::ptr_eq(&first, &second),
+        "after cache TTL elapses, token must be re-validated into a fresh Arc"
+    );
+}
+
+#[r2e_core::test]
+async fn token_cache_never_caches_invalid_or_tampered_tokens() {
+    use r2e_security::TokenCacheConfig;
+    use std::time::Duration;
+
+    let validator = test_claims_validator()
+        .with_token_cache(TokenCacheConfig::new(Duration::from_secs(60), 64));
+    let valid = make_token("alice", &[], None, 3600);
+    assert!(validator.validate(&valid).await.is_ok());
+    assert_eq!(validator.token_cache_len(), 1);
+
+    // Tamper the signature (last char) — must miss cache and fail verification.
+    let mut tampered = valid.clone();
+    let replacement = if tampered.ends_with('a') { 'b' } else { 'a' };
+    tampered.pop();
+    tampered.push(replacement);
+
+    assert!(validator.validate(&tampered).await.is_err());
+    assert!(validator.validate("not.a.jwt").await.is_err());
+    let expired = make_token("bob", &[], None, -60);
+    assert!(validator.validate(&expired).await.is_err());
+
+    assert_eq!(
+        validator.token_cache_len(),
+        1,
+        "invalid, tampered, and expired tokens must never enter the cache"
+    );
+}
+
+#[r2e_core::test]
+async fn token_cache_enforces_max_entries_bound() {
+    use r2e_security::TokenCacheConfig;
+    use std::time::Duration;
+
+    let max_entries = 4;
+    let validator = test_claims_validator()
+        .with_token_cache(TokenCacheConfig::new(Duration::from_secs(60), max_entries));
+
+    for i in 0..20 {
+        let token = make_token(&format!("user-{i}"), &[], None, 3600);
+        assert!(validator.validate(&token).await.is_ok());
+        assert!(
+            validator.token_cache_len() <= max_entries,
+            "cache size {} exceeded max_entries {max_entries}",
+            validator.token_cache_len()
+        );
+    }
+}
+
+#[r2e_core::test]
+async fn token_cache_zero_ttl_or_capacity_disables_caching() {
+    use r2e_security::TokenCacheConfig;
+    use std::time::Duration;
+
+    let token = make_token("alice", &[], None, 3600);
+
+    let zero_ttl = test_claims_validator()
+        .with_token_cache(TokenCacheConfig::new(Duration::ZERO, 64));
+    assert!(zero_ttl.validate(&token).await.is_ok());
+    assert_eq!(zero_ttl.token_cache_len(), 0);
+
+    let zero_cap = test_claims_validator()
+        .with_token_cache(TokenCacheConfig::new(Duration::from_secs(60), 0));
+    assert!(zero_cap.validate(&token).await.is_ok());
+    assert_eq!(zero_cap.token_cache_len(), 0);
+}
