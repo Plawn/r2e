@@ -27,8 +27,6 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 
-use crate::builtins::health::{HealthIndicator, HealthRegistry, HealthStatus};
-use crate::plugin::{Plugin, PluginBuildContext, PluginBuildError};
 use crate::rt::sync::Notify;
 
 /// Lifecycle state of one sharded worker.
@@ -401,94 +399,6 @@ impl WorkerSet {
                 .all(|w| matches!(w.state(), WorkerState::Exited | WorkerState::Failed))
         })
         .await
-    }
-}
-
-// ── Readiness plugin ─────────────────────────────────────────────────────────
-
-/// Readiness indicator over a [`WorkerSet`]: `Up` only while **every** worker
-/// is [`WorkerState::Serving`] (vacuously `Up` for a non-sharded app).
-///
-/// `Deps = (WorkerSet, HealthRegistry)`: provide the set (the same clone
-/// `run()` drives) and install [`AdvancedHealth`](crate::builtins::AdvancedHealth)
-/// first. The first worker to enter `Draining` flips `/health/ready` to 503,
-/// so a load balancer deregisters the instance at the start of shutdown, not
-/// at the end.
-#[derive(Debug, Clone)]
-pub struct WorkerHealth {
-    name: String,
-}
-
-impl Default for WorkerHealth {
-    fn default() -> Self {
-        Self::new()
-    }
-}
-
-impl WorkerHealth {
-    /// Indicator named `"workers"`.
-    pub fn new() -> Self {
-        Self {
-            name: "workers".to_string(),
-        }
-    }
-
-    /// Override the indicator name.
-    pub fn name(mut self, name: impl Into<String>) -> Self {
-        self.name = name.into();
-        self
-    }
-}
-
-impl Plugin for WorkerHealth {
-    type Provided = ();
-    type Deps = (WorkerSet, HealthRegistry);
-    type Config = ();
-    type Controllers = ();
-
-    async fn build(
-        self,
-        (set, registry): Self::Deps,
-        _config: Option<Self::Config>,
-        ctx: &mut PluginBuildContext,
-    ) -> Result<Self::Provided, PluginBuildError> {
-        if !ctx.enabled() {
-            return Ok(());
-        }
-        registry.register(WorkerReadiness {
-            name: self.name,
-            set,
-        });
-        Ok(())
-    }
-}
-
-struct WorkerReadiness {
-    name: String,
-    set: WorkerSet,
-}
-
-impl HealthIndicator for WorkerReadiness {
-    fn name(&self) -> &str {
-        &self.name
-    }
-
-    async fn check(&self) -> HealthStatus {
-        let not_serving: Vec<String> = self
-            .set
-            .snapshot()
-            .into_iter()
-            .filter(|w| w.state != WorkerState::Serving)
-            .map(|w| match w.error {
-                Some(e) => format!("worker {}: {} ({e})", w.id, w.state),
-                None => format!("worker {}: {}", w.id, w.state),
-            })
-            .collect();
-        if not_serving.is_empty() {
-            HealthStatus::Up
-        } else {
-            HealthStatus::Down(not_serving.join(", "))
-        }
     }
 }
 

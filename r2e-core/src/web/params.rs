@@ -1,32 +1,6 @@
-use serde::Serialize;
-
-use crate::error::RejectionKind;
 use crate::http::response::{IntoHttpResponse, Response};
 
-/// Where a parameter is located in the HTTP request — shared between
-/// `#[derive(Params)]` extraction errors and OpenAPI route metadata.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ParamLocation {
-    /// A route path segment.
-    Path,
-    /// A query-string key.
-    Query,
-    /// A request header.
-    Header,
-}
-
-impl ParamLocation {
-    /// The [`RejectionKind`] produced when extraction from this location fails.
-    #[must_use]
-    pub const fn rejection_kind(self) -> RejectionKind {
-        match self {
-            Self::Path => RejectionKind::InvalidPath,
-            Self::Query => RejectionKind::InvalidQuery,
-            Self::Header => RejectionKind::InvalidHeader,
-        }
-    }
-}
+pub use crate::meta::{ParamLocation, ParamsMetadata};
 
 /// Error type for parameter extraction failures in `#[derive(Params)]`.
 #[derive(Debug)]
@@ -38,6 +12,12 @@ pub struct ParamError {
 impl std::fmt::Display for ParamError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(f, "{}", self.message)
+    }
+}
+
+impl From<ParamError> for crate::error::Rejection {
+    fn from(e: ParamError) -> Self {
+        Self::new(e.location.rejection_kind(), e.message)
     }
 }
 
@@ -71,13 +51,7 @@ pub fn parse_query_string(query: Option<&str>) -> Vec<(String, String)> {
 
 // ── ParamsMetadata: OpenAPI parameter metadata for #[derive(Params)] ──
 
-use crate::di::meta::ParamInfo;
-
-/// Trait for types that expose parameter metadata for OpenAPI spec generation.
-/// Auto-implemented by `#[derive(Params)]`.
-pub trait ParamsMetadata {
-    fn param_infos() -> Vec<ParamInfo>;
-}
+use crate::meta::ParamInfo;
 
 // ── Autoref specialization support ──
 //
@@ -114,7 +88,7 @@ pub struct __ParamSchemaProbe<T: ?Sized>(pub core::marker::PhantomData<T>);
 #[cfg(feature = "openapi")]
 impl<T: schemars::JsonSchema + ?Sized> __ParamSchemaProbe<T> {
     pub fn param_schema(&self) -> Option<serde_json::Value> {
-        crate::di::meta::param_schema_of::<T>()
+        crate::meta::param_schema_of::<T>()
     }
 }
 

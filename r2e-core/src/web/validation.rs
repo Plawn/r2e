@@ -1,45 +1,8 @@
 use crate::error::Rejection;
-use serde::{Deserialize, Serialize};
 
-// ── Error types ────────────────────────────────────────────
+// ── Error types (defined in L1 `error::validation`, re-exported here) ──────
 
-/// A field-level validation error.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct FieldError {
-    pub field: String,
-    pub message: String,
-    pub code: String,
-}
-
-/// Container for validation errors, the `response` of `HttpError::Validation`.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ValidationErrorResponse {
-    pub errors: Vec<FieldError>,
-}
-
-impl ValidationErrorResponse {
-    /// Flatten a `garde` report into field errors (`code` is always
-    /// `"validation"`; an empty path renders as `value`).
-    #[must_use]
-    pub fn from_report(report: &garde::Report) -> Self {
-        let iter = report.iter();
-        let mut errors: Vec<FieldError> = Vec::with_capacity(iter.size_hint().0);
-        for (path, error) in iter {
-            let rendered = path.to_string();
-            let field = if rendered.is_empty() {
-                String::from("value")
-            } else {
-                rendered
-            };
-            errors.push(FieldError {
-                field,
-                message: error.message().to_owned(),
-                code: "validation".to_string(),
-            });
-        }
-        Self { errors }
-    }
-}
+pub use crate::error::validation::{FieldError, ValidationErrorResponse};
 
 // ── Autoref specialization for automatic validation ────────
 

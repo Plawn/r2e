@@ -20,11 +20,13 @@ pub mod health;
 pub mod http_trace;
 pub mod request_id;
 pub mod secure_headers;
+pub mod worker_health;
 
 use crate::plugin::{Plugin, PluginBuildContext, PluginBuildError};
 
 pub use cors::{Cors, CorsConfig};
 pub use http_trace::{HttpTrace, HttpTraceBuilder, HttpTraceConfig};
+pub use worker_health::WorkerHealth;
 
 // ── Removed tracing plugins (migration diagnostics) ─────────────────────────
 

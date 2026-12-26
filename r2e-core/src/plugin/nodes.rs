@@ -1,4 +1,4 @@
-use super::{reuse_clone_none, BeanError, BeanRegistration, BeanRegistry};
+use crate::beans::{reuse_clone_none, BeanError, BeanRegistration, BeanRegistry};
 use std::any::{type_name, Any, TypeId};
 
 impl BeanRegistry {
@@ -22,8 +22,8 @@ impl BeanRegistry {
         plugin: Pl,
         effects: crate::plugin::EffectsSlot,
     ) {
-        use crate::plugin::{plugin_action_name, PluginOut};
-        use crate::type_list::{PluginDeps, PluginProvisions};
+        use crate::plugin::{plugin_action_name, PluginDeps, PluginOut};
+        use crate::type_list::PluginProvisions;
 
         let name = plugin_action_name::<Pl>();
         // Attribute this install to its owner (the app, or the module whose

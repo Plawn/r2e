@@ -22,13 +22,13 @@ pub struct BeanContext {
     /// Lazy bean slots: initialized on first `get::<T>()`.
     /// Shared via `Arc` so clones (used by lazy factory snapshots) see
     /// already-resolved values from the same `OnceLock` instances.
-    lazy_slots: Arc<HashMap<TypeId, Arc<dyn crate::di::lazy::LazyResolve>>>,
+    lazy_slots: Arc<HashMap<TypeId, Arc<dyn super::lazy::LazyResolve>>>,
     /// Pre-destroy disposal hooks, built during [`resolve`](BeanRegistry::resolve)
     /// from the fully resolved graph. Drained by the builder into the async
     /// shutdown phase. Not carried across [`Clone`] (lazy factory snapshots must
     /// not re-run disposal). Behind a `Mutex` so `BeanContext` stays `Sync`
     /// despite the `FnOnce` hooks (which are `Send` but not `Sync`).
-    pub(super) disposers: std::sync::Mutex<Vec<crate::plugin::AsyncShutdownHook>>,
+    pub(super) disposers: std::sync::Mutex<Vec<super::AsyncShutdownHook>>,
 }
 
 impl Clone for BeanContext {
@@ -85,14 +85,14 @@ impl BeanContext {
     /// shutdown phase. Returns an empty vec on any context that never carried
     /// disposers (e.g. a lazy-factory snapshot clone or the `with_state` path).
     #[doc(hidden)]
-    pub fn take_disposers(&mut self) -> Vec<crate::plugin::AsyncShutdownHook> {
+    pub fn take_disposers(&mut self) -> Vec<super::AsyncShutdownHook> {
         std::mem::take(&mut *self.disposers.lock().expect("disposers lock poisoned"))
     }
 
     /// Attach lazy bean slots to this context.
     pub(super) fn with_lazy_slots(
         mut self,
-        slots: Arc<HashMap<TypeId, Arc<dyn crate::di::lazy::LazyResolve>>>,
+        slots: Arc<HashMap<TypeId, Arc<dyn super::lazy::LazyResolve>>>,
     ) -> Self {
         self.lazy_slots = slots;
         self
@@ -154,7 +154,7 @@ impl BeanContext {
     /// Look up a lazy slot by `TypeId`. Used by the dev-reload partial
     /// rebuild to carry an unchanged lazy bean's slot (and any
     /// already-resolved value inside it) into the next cycle's context.
-    pub(super) fn lazy_slot(&self, tid: TypeId) -> Option<Arc<dyn crate::di::lazy::LazyResolve>> {
+    pub(super) fn lazy_slot(&self, tid: TypeId) -> Option<Arc<dyn super::lazy::LazyResolve>> {
         self.lazy_slots.get(&tid).cloned()
     }
 
@@ -173,5 +173,67 @@ impl BeanContext {
         // Lazy path: construct on first access
         let resolved = self.lazy_slots.get(&tid)?.resolve(self);
         resolved.downcast_ref::<T>().cloned()
+    }
+}
+
+impl crate::type_list::BeanLookup for BeanContext {
+    fn lookup_bean(&self, tid: TypeId) -> Option<&(dyn Any + Send + Sync)> {
+        self.overlay
+            .get(&tid)
+            .or_else(|| self.base.get(&tid))
+            .map(Box::as_ref)
+    }
+}
+
+// ── Type-list → HList materialization ────────────────────────────────────
+
+/// Materialize a type-level provision list (`TCons<A, TCons<B, TNil>>`) into a
+/// value-level [`HCons`](crate::type_list::HCons) list by pulling each bean out
+/// of the resolved [`BeanContext`].
+///
+/// Called once at the end of `AppBuilder::build_state()`.
+pub trait BuildHList {
+    /// The materialized value-level HList type.
+    type Output: Clone + Send + Sync + 'static;
+
+    /// Pull every slot from the context, preserving list order.
+    ///
+    /// # Panics
+    ///
+    /// Panics if a slot's type is absent from the context. This should never
+    /// happen: every type in the provision list `P` was registered or provided
+    /// on the builder, and graph resolution fails earlier (with a proper
+    /// error) if a bean could not be constructed.
+    fn build_hlist(ctx: &BeanContext) -> Self::Output;
+
+    /// [`build_hlist`](Self::build_hlist), wrapped in the
+    /// [`BeanState`](crate::type_list::BeanState) the router is actually given
+    /// — so the per-request state clone is one refcount bump instead of one
+    /// per bean.
+    fn build_bean_state(ctx: &BeanContext) -> crate::type_list::BeanState<Self::Output> {
+        crate::type_list::BeanState::new(Self::build_hlist(ctx))
+    }
+}
+
+impl BuildHList for crate::type_list::TNil {
+    type Output = crate::type_list::HNil;
+
+    fn build_hlist(_ctx: &BeanContext) -> crate::type_list::HNil {
+        crate::type_list::HNil
+    }
+}
+
+impl<H, T> BuildHList for crate::type_list::TCons<H, T>
+where
+    H: Clone + Send + Sync + 'static,
+    T: BuildHList,
+{
+    type Output = crate::type_list::HCons<H, T::Output>;
+
+    fn build_hlist(ctx: &BeanContext) -> Self::Output {
+        crate::type_list::HCons {
+            head: ctx.get::<H>(),
+            tail: T::build_hlist(ctx),
+        }
     }
 }

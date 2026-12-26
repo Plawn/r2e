@@ -537,8 +537,8 @@ where
 /// hand: there is no shutdown lineage to observe, so the stream is left
 /// untouched.
 #[doc(hidden)]
-pub fn shutdown_token_of(ctx: &crate::beans::BeanContext) -> Option<crate::rt::ShutdownToken> {
-    ctx.try_get::<crate::rt::ShutdownToken>()
+pub fn shutdown_token_of<S: crate::type_list::BeanLookup>(ctx: &S) -> Option<crate::rt::ShutdownToken> {
+    ctx.bean::<crate::rt::ShutdownToken>()
 }
 
 /// End `stream` when the application starts its graceful shutdown.

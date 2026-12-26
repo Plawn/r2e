@@ -368,4 +368,33 @@ pub fn param_schema_of<T: schemars::JsonSchema + ?Sized>() -> Option<Value> {
     Some(Value::from(schema))
 }
 
-pub use crate::web::params::ParamLocation;
+/// Where a parameter is located in the HTTP request — shared between
+/// `#[derive(Params)]` extraction errors and OpenAPI route metadata.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ParamLocation {
+    /// A route path segment.
+    Path,
+    /// A query-string key.
+    Query,
+    /// A request header.
+    Header,
+}
+
+impl ParamLocation {
+    /// The [`RejectionKind`](crate::error::RejectionKind) produced when extraction from this location fails.
+    #[must_use]
+    pub const fn rejection_kind(self) -> crate::error::RejectionKind {
+        match self {
+            Self::Path => crate::error::RejectionKind::InvalidPath,
+            Self::Query => crate::error::RejectionKind::InvalidQuery,
+            Self::Header => crate::error::RejectionKind::InvalidHeader,
+        }
+    }
+}
+
+/// Trait for types that expose parameter metadata for OpenAPI spec generation.
+/// Auto-implemented by `#[derive(Params)]`.
+pub trait ParamsMetadata {
+    fn param_infos() -> Vec<ParamInfo>;
+}

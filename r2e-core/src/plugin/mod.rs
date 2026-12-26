@@ -43,12 +43,14 @@ use crate::builder::AppBuilder;
 
 mod contexts;
 mod deferred;
-mod graph_handle;
+mod deps;
 mod install;
+mod nodes;
 
+pub use crate::beans::GraphHandle;
 pub use contexts::{PluginBuildContext, PluginSetupContext, RoutesContext};
 pub use deferred::{AsyncShutdownHook, DeferredAction, DeferredContext, LayerSlot};
-pub use graph_handle::GraphHandle;
+pub use deps::PluginDeps;
 pub use install::{plugin_action_name, Plugin, PluginBuildError, PluginInstall};
 
 #[doc(hidden)]

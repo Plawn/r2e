@@ -70,6 +70,7 @@ pub mod decorators;
 pub mod di;
 pub mod error;
 pub mod http;
+pub mod meta;
 pub mod plugin;
 pub mod prelude;
 /// Async-runtime facade — re-export of the [`r2e_rt`] crate.
@@ -96,18 +97,19 @@ pub use serde_json;
 pub use r2e_http::json;
 
 pub use beans::{
-    AsyncBean, Bean, BeanContext, BeanError, BeanRegistry, BootError, OnStart, OnStartHook,
-    PostConstruct, PreDestroy, Producer,
+    AsyncBean, Bean, BeanContext, BeanError, BeanRegistry, BootError, BuildHList, LoadableConfig,
+    OnStart, OnStartHook, PostConstruct, PreDestroy, Producer,
 };
 pub use builder::{
-    boot_error_report, exit_on_boot_error, launch, App, AppBuilder, BootableApp, PreparedApp,
-    RegisterController, RegisterControllers, RegisterModule, RegisterModules, RunningApp,
-    ServeContext, SpawnService, TaskRegistryHandle,
+    boot_error_report, exit_on_boot_error, launch, App, AppBuilder, BootableApp, ControllerTuple,
+    PreparedApp, RegisterController, RegisterControllers, RegisterModule, RegisterModules,
+    RunningApp, ServeContext, SpawnService, TaskRegistryHandle,
 };
 pub use builtins::http_trace::{HttpTrace, HttpTraceBuilder, HttpTraceConfig};
 pub use builtins::request_id::{RequestId, RequestIdPlugin};
 pub use builtins::secure_headers::SecureHeaders;
 pub use builtins::AdvancedHealth;
+pub use builtins::WorkerHealth;
 #[doc(hidden)]
 #[allow(deprecated)]
 pub use builtins::ConfiguredTracing;
@@ -116,7 +118,7 @@ pub use config::{
     validate_section, ConfigError, ConfigProperties, ConfigProvider, ConfigProviderContext,
     ConfigUpdateSink, ConfigValidationDetail, ConfigValidationError, ConfigValue,
     ConfigWatchContext, DefaultSecretResolver, FromConfigValue, LiveConfig, LiveConfigReceiver,
-    LiveConfigRegistry, LiveConfigSnapshot, LoadableConfig, MissingKeyError, PluginConfig,
+    LiveConfigRegistry, LiveConfigSnapshot, MissingKeyError, PluginConfig,
     PropertyMeta, R2eConfig, SecretResolver, SectionValidator,
 };
 pub use controller::{ContextConstruct, Controller, EndpointDeps};
@@ -140,7 +142,7 @@ pub use error::{
 };
 pub use plugin::{
     DeferredAction, DeferredContext, GraphHandle, LayerSlot, Plugin, PluginBuildContext,
-    PluginBuildError, PluginInstall, PluginSetupContext, RoutesContext,
+    PluginBuildError, PluginDeps, PluginInstall, PluginSetupContext, RoutesContext,
 };
 pub use r2e_tracing;
 pub use r2e_tracing::{
@@ -175,10 +177,10 @@ pub use runtime::worker::{
     PerWorkerServiceFactory, WorkerContext, WorkerInfo, WorkerRole, WorkerService,
 };
 pub use runtime::worker_local::{WorkerLocal, WorkerLocalGuard};
-pub use runtime::worker_set::{WorkerHealth, WorkerSet, WorkerSlot, WorkerSnapshot, WorkerState};
+pub use runtime::worker_set::{WorkerSet, WorkerSlot, WorkerSnapshot, WorkerState};
 pub use type_list::{
-    AllGroupsSatisfied, AllSatisfied, BeanAccess, BeanLookup, BeanState, BuildHList, Contains, ControllerTuple, HCons,
-    HNil, HasBean, Here, PluginDeps, TAppend, TCons, TNil, There,
+    AllGroupsSatisfied, AllSatisfied, BeanAccess, BeanLookup, BeanState, Contains, HCons, HNil,
+    HasBean, Here, TAppend, TCons, TNil, There,
 };
 pub use web::extract::{
     assert_unambiguous_extractor, BeanExtract, FromRequestPartsVia, OptionalFromRequestPartsVia,

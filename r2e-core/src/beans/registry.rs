@@ -46,7 +46,7 @@ pub(super) type PostConstructFn = Box<
 /// it reads the target bean (by type, override-aware) and produces the boxed
 /// async shutdown hook that will run `PreDestroy::pre_destroy` at shutdown.
 pub(super) type DisposerBuilder =
-    Box<dyn FnOnce(&BeanContext) -> crate::plugin::AsyncShutdownHook + Send>;
+    Box<dyn FnOnce(&BeanContext) -> super::AsyncShutdownHook + Send>;
 
 /// A scheduled-source hook: reads its target bean by type from the resolved
 /// graph (override-aware, like post-construct hooks) and returns the bean's
@@ -104,21 +104,21 @@ pub(super) type DecoFillHook = Box<dyn FnOnce(&BeanContext) + Send>;
 /// Keep the same fallible boot factory for that case.
 pub(super) struct LazyBeanRegistration {
     pub(super) eager: BeanRegistration,
-    pub(super) slot_factory: fn() -> Arc<dyn crate::di::lazy::LazyResolve>,
+    pub(super) slot_factory: fn() -> Arc<dyn super::lazy::LazyResolve>,
 }
 
 /// Builder that collects bean registrations and provided instances,
 /// resolves the dependency graph, and produces a [`BeanContext`].
 #[doc(hidden)]
 pub struct BeanRegistry {
-    pub(super) beans: Vec<BeanRegistration>,
+    pub(crate) beans: Vec<BeanRegistration>,
     pub(super) lazy_beans: Vec<LazyBeanRegistration>,
     pub(super) provided: HashMap<TypeId, Box<dyn Any + Send + Sync>>,
     /// Types whose provided instance is **pinned**: any later `provide` /
     /// `register` of the same `TypeId` is silently ignored. Used by test
     /// harnesses that pre-configure the builder *before* handing it to the
     /// application's assembly function (see `AppBuilder::override_bean`).
-    pub(super) pinned: HashSet<TypeId>,
+    pub(crate) pinned: HashSet<TypeId>,
     /// Post-construct hooks for **provided** values (`.provide()` / plugin
     /// `Provided` beans), which have no `BeanRegistration` to hang a hook on.
     /// Each reads its target bean by type from the resolved context (so a
@@ -159,7 +159,7 @@ pub struct BeanRegistry {
     pub(super) service_sources: Vec<(
         TypeId,
         &'static str,
-        crate::runtime::service::StopSpec,
+        super::service::StopSpec,
         ServiceSourceHook,
     )>,
     /// Config declarations of every registered service source.
@@ -198,7 +198,7 @@ pub struct BeanRegistry {
     /// installs. Read by
     /// [`register_plugin_group`](Self::register_plugin_group) to attribute each
     /// install to its owner.
-    pub(super) plugin_owner: Option<&'static str>,
+    pub(crate) plugin_owner: Option<&'static str>,
     /// The module currently registering its `Providers`, if any — the bean
     /// peer of [`plugin_owner`](Self::plugin_owner). Copied onto every
     /// registration made while it is set, so a duplicate or a failing
@@ -209,50 +209,50 @@ pub struct BeanRegistry {
     /// one entry means the plugin was installed twice — reported as
     /// [`BeanError::DuplicatePlugin`] naming both owners instead of an opaque
     /// duplicate on the internal `PluginOut<..>` type.
-    pub(super) plugin_owners: HashMap<TypeId, (&'static str, Vec<Option<&'static str>>)>,
+    pub(crate) plugin_owners: HashMap<TypeId, (&'static str, Vec<Option<&'static str>>)>,
     /// The deferred-fill handle on the graph this registry will resolve.
     /// Plugin group factories capture clones of it
     /// ([`PluginBuildContext::graph`](crate::plugin::PluginBuildContext::graph));
     /// the builder fills it right after `resolve()` produces the final
     /// `Arc<BeanContext>`. Fresh per registry, so each dev-reload cycle's
     /// plugins see that cycle's graph.
-    pub(super) graph_handle: crate::plugin::GraphHandle,
+    pub(crate) graph_handle: super::GraphHandle,
     /// The app's shared panic-hook slot, deposited by `AppBuilder::new` and
     /// handed to each plugin's [`PluginBuildContext`] so panic-catching
     /// surfaces (the executor pool) report through the application's
     /// `on_panic` hook. Fresh (detached) per registry until the builder shares
     /// its own — dev-reload rebuilds thus never see a previous cycle's slot.
-    pub(super) panic_hook_slot: crate::runtime::panic::PanicHookSlot,
+    pub(crate) panic_hook_slot: crate::error::panic::PanicHookSlot,
 }
 
-pub(super) struct BeanRegistration {
-    pub(super) type_id: TypeId,
-    pub(super) type_name: &'static str,
+pub(crate) struct BeanRegistration {
+    pub(crate) type_id: TypeId,
+    pub(crate) type_name: &'static str,
     /// The feature module whose `Providers` registered this bean (or, for a
     /// plugin node, the module that brought the plugin); `None` for an
     /// app-level registration. Diagnostics only.
-    pub(super) owner: Option<&'static str>,
+    pub(crate) owner: Option<&'static str>,
     /// (TypeId, human-readable name) for each dependency.
-    pub(super) dependencies: Vec<(TypeId, &'static str)>,
+    pub(crate) dependencies: Vec<(TypeId, &'static str)>,
     /// (config_key, expected_type_name, kind) for config validation and
     /// dev-reload fingerprinting. `Optional` keys are fingerprinted but not
     /// presence-validated; `Live` keys are neither (they are pushed).
-    pub(super) config_keys: Vec<(&'static str, &'static str, ConfigKeyKind)>,
+    pub(crate) config_keys: Vec<(&'static str, &'static str, ConfigKeyKind)>,
     /// Hash of the constructor/producer source tokens, computed at compile time.
     /// Changes when the bean's code is modified. Used by the dev-reload
     /// fingerprinting system.
     #[cfg_attr(not(feature = "dev-reload"), allow(dead_code))]
-    pub(super) build_version: u64,
-    pub(super) factory: Factory,
+    pub(crate) build_version: u64,
+    pub(crate) factory: Factory,
     /// Optional post-construct callback, set via `register_post_construct`.
-    pub(super) post_construct: Option<PostConstructFn>,
+    pub(crate) post_construct: Option<PostConstructFn>,
     /// When `true`, this registration can be replaced by a later registration
     /// of the same `TypeId` (used by the default/alternative bean pattern).
-    pub(super) overridable: bool,
+    pub(crate) overridable: bool,
     /// Clones this bean's instance out of a previously resolved context.
     /// The dev-reload partial rebuild uses it to carry unchanged instances
     /// across hot-patch cycles instead of re-running the factory.
-    pub(super) reuse_clone: ReuseCloneFn,
+    pub(crate) reuse_clone: ReuseCloneFn,
     /// When `true`, this registration is never reused across dev-reload
     /// cycles: its factory re-runs every cycle, and its presence forces graph
     /// resolution even on a same-fingerprint cache hit. Plugin group and
@@ -260,7 +260,7 @@ pub(super) struct BeanRegistration {
     /// effects (connections, effect registration) that must re-run per cycle,
     /// matching the previous fresh-install-per-cycle semantics.
     #[cfg_attr(not(feature = "dev-reload"), allow(dead_code))]
-    pub(super) volatile: bool,
+    pub(crate) volatile: bool,
 }
 
 /// Read-only view shared by eager ([`BeanRegistration`]) and lazy

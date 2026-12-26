@@ -3,7 +3,7 @@
 //! Owns the plugin, its builder, the typed `trace:` config section, and the
 //! HTTP tracing layer ([`layer`]).
 
-pub mod layer;
+pub use crate::runtime::http_trace as layer;
 
 use std::sync::Arc;
 

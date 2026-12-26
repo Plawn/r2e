@@ -16,31 +16,40 @@
 //! - [`resolve`] — graph resolution and bean construction.
 //! - [`reuse`] — dev-reload fingerprinting and the [`ReusePlan`].
 
+mod config_load;
 mod context;
 mod error;
+pub mod event_subscriber;
 mod graph;
-mod plugin_nodes;
+pub mod graph_handle;
+pub mod late;
+pub mod lazy;
 mod registry;
 mod registry_provide;
 mod resolve;
 mod reuse;
+pub mod scheduled_source;
+pub mod service;
 mod traits;
 
-pub use context::BeanContext;
+pub use config_load::LoadableConfig;
+pub use context::{BeanContext, BuildHList};
 pub use error::{BeanError, BootError};
+pub use graph_handle::GraphHandle;
 pub use registry::BeanRegistry;
 pub use reuse::ReusePlan;
 #[cfg(feature = "dev-reload")]
 pub use traits::BeanFingerprints;
 pub use traits::{
-    AsyncBean, Bean, OnStart, OnStartHook, PostConstruct, PreDestroy, Producer, Registrable,
+    AsyncBean, AsyncShutdownHook, Bean, BeanDecoFill, LifecycleFuture, OnStart, OnStartHook,
+    PostConstruct, PreDestroy, Producer, Registrable,
 };
 
 pub(crate) use registry::{
-    EventSubscriberHook, OnStartSourceHook, ScheduledSourceHook, ServiceSourceHook,
+    BeanRegistration, EventSubscriberHook, OnStartSourceHook, ScheduledSourceHook,
+    ServiceSourceHook,
 };
+pub(crate) use reuse::reuse_clone_none;
 
-use registry::{
-    BeanRegistration, Factory, LazyBeanRegistration, PostConstructFn, RegMeta, ServiceConfigDecl,
-};
-use reuse::{reuse_clone_none, reuse_clone_of, ReuseCloneFn};
+use registry::{Factory, LazyBeanRegistration, PostConstructFn, RegMeta, ServiceConfigDecl};
+use reuse::{reuse_clone_of, ReuseCloneFn};

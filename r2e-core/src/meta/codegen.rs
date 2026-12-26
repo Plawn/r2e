@@ -3,12 +3,11 @@
 //! can select an inherent method or the fallback on a second reference.
 
 use super::{
-    __BodyProbeResult, ParamInfo, ParamLocation, RequestBody, RequestBodySchema,
+    __BodyProbeResult, ParamInfo, ParamLocation, ParamsMetadata, RequestBody, RequestBodySchema,
     ResponseBodySchema, ResponseContent,
 };
 use crate::error::RejectionKind;
-use crate::web::params::ParamsMetadata;
-use crate::web::validation::Validate;
+use garde::Validate;
 use serde_json::Value;
 use std::marker::PhantomData;
 

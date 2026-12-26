@@ -227,7 +227,7 @@ impl EffectsSlot {
 /// Effects run in plugin **install order**, and are dropped entirely when the
 /// plugin is disabled via `<prefix>.enabled = false`.
 pub struct RoutesContext<'a> {
-    routes: &'a [crate::di::meta::RouteInfo],
+    routes: &'a [crate::meta::RouteInfo],
     collected: Vec<crate::http::Routes>,
     plugin_data: &'a mut std::collections::HashMap<std::any::TypeId, Box<dyn Any + Send + Sync>>,
     bean_context: &'a std::sync::Arc<crate::beans::BeanContext>,
@@ -236,7 +236,7 @@ pub struct RoutesContext<'a> {
 
 impl<'a> RoutesContext<'a> {
     pub(crate) fn new(
-        routes: &'a [crate::di::meta::RouteInfo],
+        routes: &'a [crate::meta::RouteInfo],
         plugin_data: &'a mut std::collections::HashMap<
             std::any::TypeId,
             Box<dyn Any + Send + Sync>,
@@ -256,7 +256,7 @@ impl<'a> RoutesContext<'a> {
     /// The **route registry**: metadata for every route registered by every
     /// controller — the app's, its feature modules', and other plugins' —
     /// regardless of install order.
-    pub fn routes(&self) -> &[crate::di::meta::RouteInfo] {
+    pub fn routes(&self) -> &[crate::meta::RouteInfo] {
         self.routes
     }
 

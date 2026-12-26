@@ -1,5 +1,24 @@
 use crate::model::route::HttpMethod;
-pub use crate::parsing::member::MemberDef;
+
+/// One parsed transport member: what every transport reads off a method,
+/// before its own shape (HTTP path, MCP arguments, gRPC trait method) is
+/// layered on top.
+pub struct MemberDef {
+    /// The method name.
+    pub name: syn::Ident,
+    /// The method item, decorator/marker attributes and the identity
+    /// parameter's marker stripped.
+    pub fn_item: syn::ImplItemFn,
+    /// Parsed decorator attributes, restricted to the transport's plugins.
+    pub decorators: MethodDecorators,
+    /// The `#[inject(identity)]` handler parameter, if any.
+    pub identity_param: Option<IdentityParam>,
+    /// The doc comment, verbatim (line structure preserved).
+    pub doc: Option<String>,
+    /// Whether the method carries `#[deprecated]` (a standard attribute,
+    /// left on the method).
+    pub deprecated: bool,
+}
 
 pub struct InjectedField {
     pub name: syn::Ident,
@@ -238,15 +257,27 @@ pub struct SseMethod {
     pub member: MemberDef,
 }
 
+/// One `#[ws]` size limit (`max_message_size` / `max_frame_size`).
+pub enum WsLimit {
+    /// `max_message_size = 64 * 1024` — any expression of type `usize`.
+    Expr(syn::Expr),
+    /// `max_message_size = "method"` — a sync `&self -> usize` method of the
+    /// same impl block (plain, or a `#[request_helper]`), called at each
+    /// upgrade: the value comes from a `#[config]` field, an injected bean,
+    /// or the request — the method may borrow the route's own parameters
+    /// (`&Path<..>`, the identity), matched by type.
+    Method(syn::LitStr),
+}
+
 pub struct WsMethod {
     pub path: String,
     /// `protocols = [..]`: the subprotocols the route supports (most preferred
     /// first), each an expression of type `&'static str`. Empty = none.
     pub protocols: Vec<syn::Expr>,
     /// `max_message_size = ..`: largest message the session accepts, in bytes.
-    pub max_message_size: Option<crate::extract::route::WsLimit>,
+    pub max_message_size: Option<WsLimit>,
     /// `max_frame_size = ..`: largest frame the session accepts, in bytes.
-    pub max_frame_size: Option<crate::extract::route::WsLimit>,
+    pub max_frame_size: Option<WsLimit>,
     pub member: MemberDef,
     /// Index of the WsStream/WebSocket parameter among typed params, or None if returning WsHandler.
     pub ws_param: Option<WsParam>,
