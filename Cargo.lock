@@ -6434,6 +6434,7 @@ dependencies = [
 name = "r2e-security"
 version = "0.14.0"
 dependencies = [
+ "dashmap",
  "http-body-util",
  "jsonwebtoken",
  "r2e-core",
@@ -6441,6 +6442,7 @@ dependencies = [
  "reqwest 0.13.4",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tonic",
  "tracing",
