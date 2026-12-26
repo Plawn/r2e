@@ -714,3 +714,39 @@ mod rate_limited {
         );
     }
 }
+
+#[r2e_core::test]
+async fn per_user_guard_handles_keys_exceeding_stack_buffer() {
+    use std::sync::{Arc, Mutex};
+    use r2e_rate_limit::RateLimitBackend;
+
+    struct RecordingBackend(Arc<Mutex<Vec<String>>>);
+    impl RateLimitBackend for RecordingBackend {
+        fn try_acquire(&self, key: &str, _max: u64, _window_secs: u64) -> bool {
+            self.0.lock().unwrap().push(key.to_owned());
+            true
+        }
+    }
+
+    let recorded = Arc::new(Mutex::new(Vec::new()));
+    let mut registry = BeanRegistry::new();
+    registry.provide(RateLimitRegistry::new(RecordingBackend(Arc::clone(
+        &recorded,
+    ))));
+    let ctx = registry.resolve().await.expect("graph must resolve");
+    let guard = <RateLimit as DecoratorSpec>::build(RateLimit::per_user(5, 60), &ctx);
+
+    let long_sub = "u".repeat(320);
+    let identity = TestIdentity {
+        sub: long_sub.clone(),
+    };
+    let headers = HeaderMap::new();
+    let uri: Uri = "/api/things".parse().unwrap();
+    let gctx = named_guard_ctx("LongCtrl", "handler", &headers, &uri, Some(&identity));
+
+    assert!(guard.check(&gctx).await.is_ok());
+    assert_eq!(
+        recorded.lock().unwrap().as_slice(),
+        &[format!("LongCtrl:handler:user:{long_sub}")]
+    );
+}

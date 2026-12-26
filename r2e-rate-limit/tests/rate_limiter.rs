@@ -133,3 +133,60 @@ fn in_memory_backend_survives_racing_callers_with_different_budgets() {
         "expected 1..=50 grants under racing budgets, got {granted}"
     );
 }
+
+#[test]
+fn rate_limiter_fast_path_does_not_clone_existing_key() {
+    use std::hash::{Hash, Hasher};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    struct CountingKey {
+        id: &'static str,
+        clones: Arc<AtomicUsize>,
+    }
+
+    impl Clone for CountingKey {
+        fn clone(&self) -> Self {
+            self.clones.fetch_add(1, Ordering::Relaxed);
+            Self {
+                id: self.id,
+                clones: Arc::clone(&self.clones),
+            }
+        }
+    }
+
+    impl PartialEq for CountingKey {
+        fn eq(&self, other: &Self) -> bool {
+            self.id == other.id
+        }
+    }
+
+    impl Eq for CountingKey {}
+
+    impl Hash for CountingKey {
+        fn hash<H: Hasher>(&self, state: &mut H) {
+            self.id.hash(state);
+        }
+    }
+
+    let clones = Arc::new(AtomicUsize::new(0));
+    let key = CountingKey {
+        id: "steady-key",
+        clones: Arc::clone(&clones),
+    };
+    let limiter = RateLimiter::new(10, Duration::from_secs(60));
+
+    // First call inserts the bucket (1 clone).
+    assert!(limiter.try_acquire(&key));
+    assert_eq!(clones.load(Ordering::Relaxed), 1);
+
+    // Subsequent calls hit the `get_mut` fast path with zero key clones.
+    for _ in 0..9 {
+        assert!(limiter.try_acquire(&key));
+    }
+    assert!(!limiter.try_acquire(&key));
+    assert_eq!(
+        clones.load(Ordering::Relaxed),
+        1,
+        "steady-state try_acquire must not clone the key"
+    );
+}
