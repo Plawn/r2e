@@ -19,6 +19,7 @@
 
 use std::{
     any::Any,
+    cell::Cell,
     future::Future,
     pin::Pin,
     sync::Arc,
@@ -87,6 +88,12 @@ impl RequestSpan {
 /// Named bridge point (plan §5.3b): route-method parameters are extracted by
 /// the HTTP backend, not through `FromRequestPartsVia` — same rationale as
 /// [`RequestId`](crate::builtins::request_id::RequestId).
+///
+/// Reads from an explicit [`RequestSpan`] extension first (for manual test or
+/// middleware overrides), then from the active [`HttpTraceLayer`] request
+/// context via [`with_request`] (so traced requests do not pay an unconditional
+/// `Extensions` insertion on every hit), falling back to
+/// [`tracing::Span::none()`] on excluded or untraced requests.
 impl<S: Send + Sync> crate::http::extract::FromRequestParts<S> for RequestSpan {
     type Rejection = std::convert::Infallible;
 
@@ -94,10 +101,10 @@ impl<S: Send + Sync> crate::http::extract::FromRequestParts<S> for RequestSpan {
         parts: &mut crate::http::header::Parts,
         _state: &S,
     ) -> Result<Self, Self::Rejection> {
-        Ok(parts
-            .extensions
-            .get::<RequestSpan>()
-            .cloned()
+        if let Some(span) = parts.extensions.get::<RequestSpan>() {
+            return Ok(span.clone());
+        }
+        Ok(with_request(|span, _| RequestSpan(span.clone()))
             .unwrap_or_else(|| RequestSpan(tracing::Span::none())))
     }
 }
@@ -108,8 +115,31 @@ struct RequestContext {
     state: Option<SpanState>,
 }
 
-crate::rt::task_local! {
-    static REQUEST_CONTEXT: Arc<RequestContext>;
+std::thread_local! {
+    static CURRENT_REQUEST_CONTEXT: Cell<*const RequestContext> = const { Cell::new(std::ptr::null()) };
+}
+
+/// Panic-safe RAII guard installing `&RequestContext` in the thread-local slot
+/// for the synchronous duration of one `poll()` call, restoring the previous
+/// pointer on exit or unwind (supporting nested traced calls cleanly).
+struct RequestContextGuard {
+    prev: *const RequestContext,
+}
+
+impl RequestContextGuard {
+    #[inline]
+    fn enter(context: &RequestContext) -> Self {
+        let ptr: *const RequestContext = context;
+        let prev = CURRENT_REQUEST_CONTEXT.with(|cell| cell.replace(ptr));
+        Self { prev }
+    }
+}
+
+impl Drop for RequestContextGuard {
+    #[inline]
+    fn drop(&mut self) {
+        CURRENT_REQUEST_CONTEXT.with(|cell| cell.set(self.prev));
+    }
 }
 
 /// Run `f` against the current request's span and its [`SpanState`] slot, from
@@ -143,9 +173,18 @@ crate::rt::task_local! {
 /// background work. `state` is `None` when the span maker allocated no slot
 /// (the default one does not).
 pub fn with_request<R>(f: impl FnOnce(&tracing::Span, Option<&SpanState>) -> R) -> Option<R> {
-    REQUEST_CONTEXT
-        .try_with(|context| f(&context.span, context.state.as_ref()))
-        .ok()
+    let ptr = CURRENT_REQUEST_CONTEXT.with(Cell::get);
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` was installed by `RequestContextGuard::enter` from a live
+    // `&RequestContext` pinned on this thread's call stack during
+    // `HttpTraceResponseFuture::poll`, and `RequestContextGuard::drop` restores
+    // the previous pointer (even on unwind) before that borrow ends.
+    // `RequestContext` is never mutated while the guard is live, and `f` only
+    // receives shared references whose lifetimes cannot escape the closure.
+    let context = unsafe { &*ptr };
+    Some(f(&context.span, context.state.as_ref()))
 }
 
 /// [`with_request`], narrowed to the type the app's
@@ -164,13 +203,7 @@ pub fn with_request<R>(f: impl FnOnce(&tracing::Span, Option<&SpanState>) -> R) 
 /// `None` in every case [`with_request`] returns `None`, and when the slot is
 /// empty or holds another type — never a panic.
 pub fn with_request_state<T: Any, R>(f: impl FnOnce(&tracing::Span, &T) -> R) -> Option<R> {
-    REQUEST_CONTEXT
-        .try_with(|context| {
-            let state = context.state.as_ref()?.get::<T>()?;
-            Some(f(&context.span, state))
-        })
-        .ok()
-        .flatten()
+    with_request(|span, state| state?.get::<T>().map(|typed| f(span, typed))).flatten()
 }
 
 /// Type-erased per-request state of a [`MakeRequestSpan`] — the channel between
@@ -543,8 +576,9 @@ impl<S: Clone, M: ?Sized> Clone for HttpTraceService<S, M> {
 struct Traced<M: ?Sized> {
     /// The span and the [`MakeRequestSpan::make_state`] slot (the same `Arc`
     /// published as the request extension, read back in `on_response`) —
-    /// shared with the handler through the request-context task-local.
-    context: Arc<RequestContext>,
+    /// exposed inline to the handler through the scoped thread-local during
+    /// each `poll()` without an `Arc` allocation or per-poll refcount bump.
+    context: RequestContext,
     make_span: Arc<M>,
     settings: Arc<HttpTraceSettings>,
     start: Instant,
@@ -568,35 +602,34 @@ where
     }
 
     fn call(&mut self, mut req: Request<ReqBody>) -> Self::Future {
-        // 1. Exclusions — prefix match on the raw path OR the bounded route
-        //    label, the same semantics as `prometheus.exclude-paths`. An
-        //    excluded request gets no span, no event and no request context,
-        //    so handler logs under `/health` are not decorated.
-        let matched_path = req.extensions().get::<MatchedPath>().cloned();
-        let label = route_label(matched_path.as_ref());
-        let excluded = path_excluded(req.uri().path(), label, &self.settings.exclude_paths);
-
-        // 2. Request id — on excluded paths too: a probe still answers with an
+        // 1. Request id — on excluded paths too: a probe still answers with an
         //    id the orchestrator can quote. Reuse whatever already resolved one
         //    (`RequestIdPlugin` installed outside us), else the inbound header,
         //    else mint. The resolved id goes back on the *request* as both the
         //    extension and the header, so a `RequestIdPlugin` installed inside
         //    us agrees instead of minting a second id — install order does not
-        //    matter.
+        //    matter. Resolving before reading `MatchedPath` lets steps 2 & 3
+        //    borrow `MatchedPath` once with zero clones or duplicate lookups.
         let request_id = self
             .settings
             .request_id
             .then(|| resolve_request_id(&mut req));
 
-        if excluded {
+        // 2. Exclusions — prefix match on the raw path OR the bounded route
+        //    label, the same semantics as `prometheus.exclude-paths`. An
+        //    excluded request gets no span, no event and no request context,
+        //    so handler logs under `/health` are not decorated.
+        let label = route_label(req.extensions().get::<MatchedPath>());
+        if path_excluded(req.uri().path(), label, &self.settings.exclude_paths) {
             return HttpTraceResponseFuture {
                 inner: self.inner.call(req),
-                request_id: request_id.map(|(_, header)| header),
+                request_id,
                 traced: None,
             };
         }
 
-        // 3. Build the span from the R2E-owned view of the request head.
+        // 3. Build the span from the R2E-owned view of the request head,
+        //    reusing `label` from step 2.
         let peer_addr = req
             .extensions()
             .get::<crate::http::ConnectInfo<std::net::SocketAddr>>()
@@ -611,16 +644,17 @@ where
             path_params: crate::decorators::guards::PathParams::EMPTY,
             peer_addr,
         };
-        let label = route_label(req.extensions().get::<MatchedPath>());
-        let span =
-            self.make_span
-                .make_span(&head, label, request_id.as_ref().map(|(id, _)| id.as_str()));
+        let span = self.make_span.make_span(
+            &head,
+            label,
+            request_id.as_ref().and_then(|h| h.to_str().ok()),
+        );
         let state = self.make_span.make_state(&head);
 
-        // 4. Publish the enrichment channel: the span (and the state slot,
-        //    when the span maker allocated one) become request extensions, so
-        //    handlers record domain fields mid-request — see [`RequestSpan`].
-        req.extensions_mut().insert(RequestSpan(span.clone()));
+        // 4. Publish the optional state slot as a request extension (when the
+        //    span maker allocated one). `RequestSpan` itself is served from
+        //    the scoped `RequestContext` during `poll()`, avoiding an
+        //    unconditional `Extensions` insertion on every traced request.
         if let Some(state) = &state {
             req.extensions_mut().insert(state.clone());
         }
@@ -642,9 +676,9 @@ where
 
         HttpTraceResponseFuture {
             inner: self.inner.call(req),
-            request_id: request_id.map(|(_, header)| header),
+            request_id,
             traced: Some(Traced {
-                context: Arc::new(RequestContext { span, state }),
+                context: RequestContext { span, state },
                 make_span: Arc::clone(&self.make_span),
                 settings: Arc::clone(&self.settings),
                 start: Instant::now(),
@@ -656,9 +690,9 @@ where
 }
 
 /// Resolve the request id for one request and make it visible to everything
-/// downstream: the [`RequestId`](crate::builtins::request_id::RequestId)
+/// downstream: the [`RequestId`](super::request_id::RequestId)
 /// extension and the `x-request-id` request header.
-fn resolve_request_id<B>(req: &mut Request<B>) -> (String, HeaderValue) {
+fn resolve_request_id<B>(req: &mut Request<B>) -> HeaderValue {
     super::request_id::resolve_request_id_from(req, true)
 }
 
@@ -686,7 +720,7 @@ where
 
     fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
         let this = self.project();
-        let Some(traced) = this.traced.as_mut() else {
+        let Some(traced) = this.traced.as_ref() else {
             let mut result = std::task::ready!(this.inner.poll(cx));
             echo_request_id(&mut result, this.request_id.as_ref());
             return Poll::Ready(result);
@@ -695,14 +729,12 @@ where
         // The span is entered for the whole handler future — that is what puts
         // `request_id` / `route` on every log line the handler emits — and the
         // request context is in scope for exactly the same polls, which is
-        // what `with_request` reads. Both are per-poll guards: nothing leaks
-        // to the next task this worker thread runs.
+        // what `with_request` reads. Both are per-poll RAII guards: nothing
+        // leaks to the next task this worker thread runs, even on unwind.
         let mut result = {
             let _enter = traced.context.span.enter();
-            let inner = this.inner;
-            let polled =
-                REQUEST_CONTEXT.sync_scope(Arc::clone(&traced.context), || inner.poll(cx));
-            match polled {
+            let _ctx_guard = RequestContextGuard::enter(&traced.context);
+            match this.inner.poll(cx) {
                 Poll::Ready(result) => result,
                 Poll::Pending => return Poll::Pending,
             }

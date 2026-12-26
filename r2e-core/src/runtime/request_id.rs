@@ -11,38 +11,59 @@ pub(crate) static X_REQUEST_ID: HeaderName = HeaderName::from_static("x-request-
 
 /// Resolve the request id from an existing [`RequestId`] extension, the
 /// incoming `x-request-id` header, or by minting a fresh UUID v4.
+///
+/// Returns the resolved [`HeaderValue`] directly so callers (such as
+/// [`HttpTraceLayer`](super::http_trace::HttpTraceLayer)) can borrow `&str`
+/// via `HeaderValue::to_str()` and echo the header without allocating an extra
+/// `String`.
 pub(crate) fn resolve_request_id_from<B>(
     req: &mut crate::http::Request<B>,
     write_req_header: bool,
-) -> (String, HeaderValue) {
-    let resolved = req
+) -> HeaderValue {
+    if let Some(header) = req
         .extensions()
         .get::<RequestId>()
-        .and_then(|id| HeaderValue::from_str(&id.0).ok().map(|h| (id.0.clone(), h)))
-        .or_else(|| {
-            req.headers()
-                .get(&X_REQUEST_ID)
-                .and_then(|value| value.to_str().ok().map(|s| (s.to_owned(), value.clone())))
-        });
+        .and_then(|id| HeaderValue::from_str(&id.0).ok())
+    {
+        if write_req_header {
+            req.headers_mut()
+                .insert(X_REQUEST_ID.clone(), header.clone());
+        }
+        return header;
+    }
 
-    let (id, header) = resolved.unwrap_or_else(fresh_request_id);
-    req.extensions_mut().insert(RequestId(id.clone()));
+    if let Some((id, header)) = req
+        .headers()
+        .get(&X_REQUEST_ID)
+        .and_then(|value| value.to_str().ok().map(|s| (s.to_owned(), value.clone())))
+    {
+        req.extensions_mut().insert(RequestId(id));
+        return header;
+    }
+
+    let header = fresh_request_id();
+    let id = header
+        .to_str()
+        .expect("hyphenated UUID is always valid UTF-8")
+        .to_owned();
+    req.extensions_mut().insert(RequestId(id));
     if write_req_header {
         req.headers_mut()
             .insert(X_REQUEST_ID.clone(), header.clone());
     }
-    (id, header)
+    header
 }
 
 /// Generate a fresh UUID v4 into a stack buffer and build the matching
-/// `HeaderValue` without paying for `HeaderValue::from_str`'s validation —
-/// the hyphenated UUID encoding is always valid visible ASCII.
-pub(crate) fn fresh_request_id() -> (String, HeaderValue) {
+/// `HeaderValue` backed by a single [`bytes::Bytes`] allocation via
+/// [`HeaderValue::from_maybe_shared`] — no intermediate `String`.
+pub(crate) fn fresh_request_id() -> HeaderValue {
     let mut buf = [0u8; uuid::fmt::Hyphenated::LENGTH];
     let encoded = uuid::Uuid::new_v4().as_hyphenated().encode_lower(&mut buf);
-    let header_val = HeaderValue::from_bytes(encoded.as_bytes())
-        .expect("hyphenated UUID is always a valid header value");
-    (encoded.to_owned(), header_val)
+    let bytes = bytes::Bytes::copy_from_slice(encoded.as_bytes());
+    // `encode_lower` writes only `[0-9a-f-]`, which is valid UTF-8 and valid
+    // visible ASCII for a `HeaderValue`.
+    HeaderValue::from_maybe_shared(bytes).expect("hyphenated UUID is always a valid header value")
 }
 
 /// A request identifier — either propagated from the incoming `X-Request-Id` header
