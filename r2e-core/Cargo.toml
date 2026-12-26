@@ -12,7 +12,11 @@ categories.workspace = true
 description = "Core runtime for R2E web framework - AppBuilder, plugins, guards, and dependency injection"
 
 [features]
-default = []
+default = ["validation", "yaml"]
+# Automatic request/config validation via `garde` (`garde::Validate`).
+validation = ["dep:garde"]
+# YAML configuration loading (`application.yaml`, `R2eConfig::from_yaml_str`).
+yaml = ["dep:serde_yaml"]
 ws = ["r2e-http/ws", "dep:futures-util"]
 # Framework `RequestBodySchema`/`ResponseBodySchema` impls that need schemars
 # (`Json<T: JsonSchema>`, `schema_of`). Enabled by r2e-openapi.
@@ -37,9 +41,9 @@ tracing = {workspace = true}
 serde = {workspace = true}
 serde_json = {workspace = true}
 r2e-macros = {workspace = true, default-features = false}
-garde = {workspace = true, features = ["email"]}
+garde = {workspace = true, features = ["email"], optional = true}
 form_urlencoded = {workspace = true}
-serde_yaml = {workspace = true}
+serde_yaml = {workspace = true, optional = true}
 serde_path_to_error = {workspace = true}
 dotenvy = {workspace = true}
 # `fast-rng`: request ids are minted per request (`fresh_request_id`); the

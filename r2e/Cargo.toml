@@ -21,8 +21,10 @@ description = "Quarkus-like ergonomic layer over Axum — declarative controller
 features = ["full"]
 
 [features]
-default = ["security", "events", "utils"]
-full = ["security", "events", "utils", "scheduler", "executor", "cache", "rate-limit", "openapi", "oidc", "prometheus", "observability", "ws", "multipart", "grpc", "grpc-reflection", "grpc-web", "static", "tenant", "mcp"]
+default = ["yaml", "validation", "events", "utils"]
+full = ["yaml", "validation", "security", "events", "utils", "scheduler", "executor", "cache", "rate-limit", "openapi", "oidc", "prometheus", "observability", "ws", "multipart", "grpc", "grpc-reflection", "grpc-web", "static", "tenant", "mcp"]
+yaml = ["r2e-core/yaml"]
+validation = ["r2e-core/validation"]
 security = ["dep:r2e-security"]
 events = ["dep:r2e-events"]
 utils = ["dep:r2e-utils"]
@@ -91,7 +93,7 @@ dev-reload = ["dep:r2e-devtools", "r2e-core/dev-reload"]
 test-util = ["r2e-core/test-util"]
 
 [dependencies]
-r2e-core = {workspace = true}
+r2e-core = {workspace = true, default-features = false}
 r2e-macros = {workspace = true, default-features = false}
 r2e-security = {workspace = true, optional = true}
 r2e-events = {workspace = true, optional = true}

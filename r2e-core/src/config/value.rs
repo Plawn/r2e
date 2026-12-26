@@ -63,6 +63,7 @@ impl Hash for ConfigValue {
     }
 }
 
+#[cfg(feature = "yaml")]
 impl ConfigValue {
     pub(crate) fn from_yaml(value: &serde_yaml::Value) -> Self {
         match value {

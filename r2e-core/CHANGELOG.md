@@ -17,6 +17,12 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Breaking
 
+- Feature-gated `garde` behind `validation` and `serde_yaml` behind `yaml` (CT-3).
+  Both are enabled in `r2e-core`'s `default = ["validation", "yaml"]`, so default
+  consumers are unaffected; crates depending on `r2e-core` with
+  `default-features = false` must opt into `validation` and/or `yaml` if they use
+  `garde::Validate`, `From<garde::Report> for Rejection`, `application.yaml`, or
+  `R2eConfig::from_yaml_str`.
 - `ProvisionIndex` (CT-5): widened to a two-tier 16×8 (128-slot `SuperBlock` over
   16-slot `Block`) index for `TCons` provisions and 16-slot `StateBlock` for `HCons`
   state, with 16-stride unrolling of `BuildHList`, `AllGroupsSatisfied`, and

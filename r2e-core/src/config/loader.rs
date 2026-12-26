@@ -29,6 +29,7 @@ pub(crate) struct Flat {
 }
 
 impl Flat {
+    #[cfg(feature = "yaml")]
     fn insert(&mut self, key: &str, path: &[Segment], value: ConfigValue) {
         self.values.insert(key.to_string(), value);
         let ambiguous = path.iter().any(|segment| {
@@ -44,6 +45,7 @@ impl Flat {
 }
 
 /// Load and parse a YAML file, flattening it into `out`.
+#[cfg(feature = "yaml")]
 pub(crate) fn load_yaml_file(path: &Path, out: &mut Flat) -> Result<(), ConfigError> {
     if path.exists() {
         let content =
@@ -53,7 +55,21 @@ pub(crate) fn load_yaml_file(path: &Path, out: &mut Flat) -> Result<(), ConfigEr
     Ok(())
 }
 
+/// Fail fast if a YAML config file is present on disk while the `yaml` feature
+/// is disabled; absent files are a no-op so env-only services boot cleanly.
+#[cfg(not(feature = "yaml"))]
+pub(crate) fn load_yaml_file(path: &Path, _out: &mut Flat) -> Result<(), ConfigError> {
+    if path.exists() {
+        return Err(ConfigError::Load(format!(
+            "config file `{}` found, but YAML loading is disabled (enable the `yaml` feature)",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Parse a YAML string and flatten it into `out`.
+#[cfg(feature = "yaml")]
 pub(crate) fn load_yaml_str(content: &str, out: &mut Flat) -> Result<(), ConfigError> {
     let yaml: serde_yaml::Value =
         serde_yaml::from_str(content).map_err(|e| ConfigError::Load(e.to_string()))?;
@@ -63,6 +79,7 @@ pub(crate) fn load_yaml_str(content: &str, out: &mut Flat) -> Result<(), ConfigE
 
 /// The text of a YAML mapping key. Scalars keep their YAML spelling (`200`,
 /// `true`), so an unquoted numeric key reads like the quoted one.
+#[cfg(feature = "yaml")]
 pub(crate) fn mapping_key(key: &serde_yaml::Value) -> String {
     match key {
         serde_yaml::Value::String(s) => s.clone(),
@@ -77,6 +94,7 @@ pub(crate) fn mapping_key(key: &serde_yaml::Value) -> String {
 /// A sequence is stored whole under its parent key **and** element by element
 /// (`key.0`, `key.1`, …) for env var compat. An empty mapping is stored as an
 /// empty `Map` at its own key, so it does not vanish from the rebuilt tree.
+#[cfg(feature = "yaml")]
 fn flatten_yaml(prefix: &str, path: &mut Vec<Segment>, value: &serde_yaml::Value, out: &mut Flat) {
     match value {
         serde_yaml::Value::Mapping(map) => {
@@ -107,6 +125,7 @@ fn flatten_yaml(prefix: &str, path: &mut Vec<Segment>, value: &serde_yaml::Value
     }
 }
 
+#[cfg(feature = "yaml")]
 fn flatten_child(
     prefix: &str,
     path: &mut Vec<Segment>,
