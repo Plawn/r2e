@@ -1,4 +1,3 @@
-use std::any::TypeId;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 
@@ -39,7 +38,4 @@ pub(crate) struct PulsarInner {
     /// Cancellation token for the lazily-started, per-instance reply consumer.
     /// Set exactly once on the first `request_with`; cancelled on shutdown.
     pub reply_consumer: OnceLock<CancelToken>,
-    /// Cancellation tokens for responder (request-topic) consumers, keyed by
-    /// request `TypeId`. Short, await-free critical sections → a std mutex.
-    pub responder_cancels: std::sync::Mutex<HashMap<TypeId, CancelToken>>,
 }

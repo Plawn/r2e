@@ -1170,11 +1170,7 @@ impl PluginShutdownCell {
             if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook)) {
                 // The default panic hook already printed the location; repeat
                 // the message here so the shutdown log alone says which hook.
-                let msg = payload
-                    .downcast_ref::<&'static str>()
-                    .copied()
-                    .or_else(|| payload.downcast_ref::<String>().map(String::as_str))
-                    .unwrap_or("<non-string panic payload>");
+                let msg = crate::error::panic::panic_message(payload.as_ref());
                 tracing::error!(panic = %msg, "plugin shutdown hook panicked; continuing shutdown");
             }
         }

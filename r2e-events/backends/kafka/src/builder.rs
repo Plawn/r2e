@@ -87,8 +87,6 @@ impl KafkaEventBusBuilder {
                 )),
                 pending: Arc::new(PendingRequests::new()),
                 reply_consumer: rt::sync::OnceCell::new(),
-                responder_cancels: std::sync::Mutex::new(std::collections::HashMap::new()),
-                request_cancel: rt::CancelToken::new(),
                 instance_id,
                 reply_topic,
             }

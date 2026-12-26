@@ -690,19 +690,11 @@ fn resolve_executor(
                 queue_capacity: config.queue_capacity.unwrap_or(defaults.queue_capacity),
                 shutdown_timeout: config.shutdown_timeout.unwrap_or(defaults.shutdown_timeout),
             };
-            let timeout = exec_config.shutdown_timeout;
             // Same app-wide `on_panic` slot as the shared pool: a tick panic on
             // the private pool must still reach the hook.
             let pool = PoolExecutor::with_panic_hook_slot(exec_config, ctx.panic_hook_slot());
-            let drain = pool.clone();
-            // Drain the private pool on shutdown (mirrors the Executor plugin).
-            ctx.on_shutdown_async(move || async move {
-                if timeout.is_zero() {
-                    drain.shutdown();
-                } else {
-                    let _ = drain.shutdown_graceful(timeout).await;
-                }
-            });
+            // Share the exact post-drain shutdown hook with the `Executor` plugin (#1071).
+            pool.register_shutdown_drain(ctx);
             pool
         }
         Some(other) => {

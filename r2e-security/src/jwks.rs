@@ -519,35 +519,39 @@ pub fn build_jwks_client(config: &SecurityConfig) -> Result<reqwest::Client, Sec
 ///
 /// Checks the advertised `Content-Length` up front, then streams chunks so a
 /// missing or lying `Content-Length` still cannot exhaust memory.
-async fn read_body_limited(
-    response: reqwest::Response,
+/// Read an HTTP response body, rejecting payloads larger than `max_bytes`.
+///
+/// Shared across JWKS fetches and OAuth discovery/introspection/userinfo
+/// probes (`r2e-mcp`) so no upstream response can cause unbounded allocation.
+pub async fn read_body_limited_bytes(
+    mut response: reqwest::Response,
     max_bytes: u64,
-) -> Result<Vec<u8>, SecurityError> {
+) -> Result<Vec<u8>, String> {
     if let Some(len) = response.content_length()
         && len > max_bytes
     {
-        return Err(SecurityError::JwksFetchError(format!(
-            "JWKS response too large: {len} bytes (max {max_bytes})"
-        )));
+        return Err(format!("body too large: {len} bytes (max {max_bytes})"));
     }
 
     let max = max_bytes as usize;
     let mut body = Vec::new();
-    let mut response = response;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| SecurityError::JwksFetchError(e.to_string()))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
         if body.len() + chunk.len() > max {
-            return Err(SecurityError::JwksFetchError(format!(
-                "JWKS response exceeded max size of {max_bytes} bytes"
-            )));
+            return Err(format!("body exceeded {max_bytes} bytes (exceeded max size)"));
         }
         body.extend_from_slice(&chunk);
     }
 
     Ok(body)
+}
+
+async fn read_body_limited(
+    response: reqwest::Response,
+    max_bytes: u64,
+) -> Result<Vec<u8>, SecurityError> {
+    read_body_limited_bytes(response, max_bytes)
+        .await
+        .map_err(|e| SecurityError::JwksFetchError(format!("JWKS {e}")))
 }
 
 /// Whether a cache entry needs a refresh (never fetched, or TTL elapsed).

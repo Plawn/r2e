@@ -356,13 +356,8 @@ pub(crate) async fn build_auth(inputs: AuthInputs<'_>) -> Result<AuthArtifacts, 
     // NOTE: the issuer is kept EXACTLY as configured (Auth0 issuers carry a
     // trailing slash that must survive into the `iss` claim check); only
     // discovery comparisons normalise it.
-    if !issuer.starts_with("https://") && !allow_insecure {
-        return Err(format!(
-            "mcp.auth.issuer `{issuer}` is not https — a plaintext issuer lets a \
-             network MITM substitute signing keys. Set `mcp.auth.allow-insecure: true` \
-             for local development only"
-        )
-        .into());
+    if !allow_insecure {
+        validate_endpoint_url("issuer", Some(&issuer), false)?;
     }
 
     for (key, value) in [

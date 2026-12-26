@@ -398,14 +398,7 @@ impl R2eMcpHandler {
         P: serde::Serialize,
         R: serde::de::DeserializeOwned,
     {
-        let params = serde_json::to_value(params).map_err(|e| {
-            ErrorData::new(
-                ErrorCode::INTERNAL_ERROR,
-                format!("failed to encode `{method}` params: {e}"),
-                None,
-            )
-        })?;
-        let params = (!params.is_null()).then_some(params);
+        let params = encode_params(method, params)?;
         let result = self.extension_method(method, params, context).await?;
         serde_json::from_value(result).map_err(|e| {
             ErrorData::new(
@@ -937,7 +930,8 @@ impl ServerHandler for R2eMcpHandler {
         request: UpdateTaskParams,
         context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
-        self.extension_method("tasks/update", encode_params(request), context)
+        let params = encode_params("tasks/update", request)?;
+        self.extension_method("tasks/update", params, context)
             .await
             .map(drop)
     }
@@ -947,7 +941,8 @@ impl ServerHandler for R2eMcpHandler {
         request: CancelTaskParams,
         context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
-        self.extension_method("tasks/cancel", encode_params(request), context)
+        let params = encode_params("tasks/cancel", request)?;
+        self.extension_method("tasks/cancel", params, context)
             .await
             .map(drop)
     }
@@ -1028,15 +1023,22 @@ impl ServerHandler for R2eMcpHandler {
     }
 }
 
+/// Encode the typed params of an rmcp-modelled extension method into the JSON
+/// payload a `#[method]` deserializes (`None` when they encode to `null`).
+fn encode_params(method: &str, params: impl serde::Serialize) -> Result<Option<Value>, ErrorData> {
+    let value = serde_json::to_value(params).map_err(|e| {
+        ErrorData::new(
+            ErrorCode::INTERNAL_ERROR,
+            format!("failed to encode `{method}` params: {e}"),
+            None,
+        )
+    })?;
+    Ok((!value.is_null()).then_some(value))
+}
+
 /// The wire form of a provider's suggestions, capped at the spec's 100
 /// values; truncating implies `hasMore` and a `total` (the provider's own,
 /// else the untruncated count).
-/// The typed params of an rmcp-modelled extension method, as the JSON a
-/// `#[method]` deserializes (`None` when they do not encode).
-fn encode_params(params: impl serde::Serialize) -> Option<Value> {
-    serde_json::to_value(params).ok().filter(|v| !v.is_null())
-}
-
 fn completion_info(completions: Completions) -> CompletionInfo {
     let Completions {
         mut values,

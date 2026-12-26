@@ -1,6 +1,5 @@
 use std::any::TypeId;
 use std::future::Future;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use futures_util::StreamExt;
@@ -442,7 +441,7 @@ impl EventBus for RabbitMqEventBus {
             // per-bus shutdown token (`request_cancel`, mapped to
             // `EventBusError::Shutdown`). `_guard` stays alive across this await,
             // evicting the pending entry on return so a late reply is discarded.
-            let cancel = bus.inner.request_cancel.clone();
+            let cancel = bus.inner.state.request_cancel.clone();
             await_reply::<Resp>(rx, options.timeout, cancel.cancelled()).await
         }
     }
@@ -508,39 +507,29 @@ impl EventBus for RabbitMqEventBus {
                 }
             };
 
-            let cancel = bus.inner.state.register_poller_cancel(type_id);
+            let cancel = bus.inner.state.register_responder_cancel(type_id);
 
             let inner_clone = bus.inner.clone();
-            let cancel_task = cancel.clone();
             let topic_task = request_topic.clone();
             rt::spawn(async move {
                 run_responder(
                     inner_clone,
                     type_id,
                     topic_task,
-                    cancel_task,
+                    cancel,
                     Some((channel, queue_name)),
                 )
                 .await;
             });
 
-            let inner_unreg = bus.inner.clone();
-            Ok(ResponderHandle::new(type_name, move || {
-                // Stop the request consumer and drop the responder.
-                cancel.cancel();
-                let inner = inner_unreg.clone();
-                rt::spawn_ctl(async move {
-                    inner.state.unregister_responder(type_id).await;
-                });
-            }))
+            Ok(bus.inner.state.build_responder_handle(type_id, type_name))
         }
     }
 
     fn clear(&self) -> impl Future<Output = ()> + Send {
         let inner = self.inner.clone();
         async move {
-            inner.state.cancel_all_pollers();
-            inner.state.handlers.write().await.clear();
+            inner.state.clear_all().await;
         }
     }
 
@@ -550,16 +539,7 @@ impl EventBus for RabbitMqEventBus {
     ) -> impl Future<Output = Result<(), EventBusError>> + Send {
         let inner = self.inner.clone();
         async move {
-            // Set shutdown flag
-            inner.state.shutdown.store(true, Ordering::Release);
-
-            // Cancel all consumer tasks (event pollers + responder request
-            // consumers, both registered via `register_poller_cancel`).
-            inner.state.cancel_all_pollers();
-
-            // Fail in-flight requesters promptly rather than making them wait
-            // out their timeouts; each drops its pending entry on return.
-            inner.request_cancel.cancel();
+            inner.state.begin_shutdown();
 
             // Wait for in-flight handlers to complete
             inner.state.wait_in_flight(timeout).await?;
@@ -842,10 +822,13 @@ async fn run_responder_inner(
                         let correlation_id = delivery.properties.correlation_id().clone();
                         let payload = delivery.data;
                         let acker = delivery.acker;
+                        let (permit, in_flight) = inner.state.acquire_responder_slot().await;
                         let inner = inner.clone();
                         let channel = channel.clone();
                         let queue = queue_name.clone();
                         rt::spawn(async move {
+                            let _permit = permit;
+                            let _in_flight = in_flight;
                             // Shared outcome mapping: Ok reply bytes / responder
                             // error / (mid-flight-unregistered) no-responder all
                             // collapse to `(body, error)` with the shared wording.

@@ -383,10 +383,7 @@ impl Plugin for Cors {
         let layer = match self.fixed {
             Some(layer) => layer,
             None => {
-                let profile = ctx
-                    .config_raw()
-                    .and_then(|c| c.try_get::<String>("r2e.profile"))
-                    .unwrap_or_else(|| "default".to_string());
+                let profile = crate::config::resolve_profile(None, ctx.config_raw());
                 self.resolve_settings(config, &profile)?.layer()
             }
         };

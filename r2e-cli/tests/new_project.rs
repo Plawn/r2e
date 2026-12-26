@@ -382,9 +382,10 @@ fn new_full() {
     let cargo = fs::read_to_string("myapp/Cargo.toml").unwrap();
     assert!(cargo.contains("security"));
     assert!(cargo.contains("openapi"));
+    assert!(cargo.contains("prometheus"));
     assert!(cargo.contains("events"));
     assert!(cargo.contains("scheduler"));
-    assert!(cargo.contains("data"));
+    assert!(cargo.contains("sqlx-sqlite"));
     assert!(cargo.contains("grpc"));
     assert!(cargo.contains("sqlx"));
     assert!(cargo.contains("tonic"));

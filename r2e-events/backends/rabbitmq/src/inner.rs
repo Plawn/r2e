@@ -10,7 +10,7 @@ use lapin::types::{AMQPValue, FieldTable, LongString, ShortString};
 use lapin::{Channel, Connection, ConnectionProperties, ExchangeKind};
 
 use r2e_core::rt::sync::Mutex;
-use r2e_core::rt::{self, CancelToken};
+use r2e_core::rt;
 use r2e_events::backend::{BackendState, PendingRequests, HEADER_REPLY_ERROR};
 use r2e_events::EventBusError;
 
@@ -54,9 +54,6 @@ pub(crate) struct RabbitMqInner {
     requester_rebuild: Mutex<()>,
     /// Correlation map of in-flight requests → their waiting reply channels.
     pub(crate) pending: Arc<PendingRequests>,
-    /// Cancelled on shutdown so in-flight requesters fail promptly with
-    /// [`EventBusError::Shutdown`] instead of blocking until their timeout.
-    pub(crate) request_cancel: CancelToken,
     pub state: Arc<BackendState>,
 }
 
@@ -80,7 +77,6 @@ impl RabbitMqInner {
             requester_generation: AtomicU64::new(1),
             requester_rebuild: Mutex::new(()),
             pending: Arc::new(PendingRequests::new()),
-            request_cancel: CancelToken::new(),
             state,
         }
     }

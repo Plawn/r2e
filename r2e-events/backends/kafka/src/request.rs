@@ -189,9 +189,19 @@ async fn run_responder_consumer_inner(
                 }
             }
             Some(((epoch, partition, offset), ok)) = completion_rx.recv() => {
-                apply_responder_completion(&consumer, &tracker, topic_name, epoch, partition, offset, ok);
+                let outcome = if ok {
+                    r2e_events::backend::DispatchOutcome::Ack
+                } else {
+                    r2e_events::backend::DispatchOutcome::Nack
+                };
+                crate::bus::apply_completion(&consumer, &tracker, topic_name, epoch, partition, offset, outcome);
                 while let Ok(((epoch, partition, offset), ok)) = completion_rx.try_recv() {
-                    apply_responder_completion(&consumer, &tracker, topic_name, epoch, partition, offset, ok);
+                    let outcome = if ok {
+                        r2e_events::backend::DispatchOutcome::Ack
+                    } else {
+                        r2e_events::backend::DispatchOutcome::Nack
+                    };
+                    crate::bus::apply_completion(&consumer, &tracker, topic_name, epoch, partition, offset, outcome);
                 }
             }
             msg = consumer.recv() => {
@@ -217,10 +227,13 @@ async fn run_responder_consumer_inner(
                         let reply = decode_reply_headers(pairs.iter().map(|(k, v)| (k, v)));
                         let metadata = decode_metadata(pairs.into_iter());
 
+                        let (permit, in_flight) = inner.state.acquire_responder_slot().await;
                         let inner = inner.clone();
                         let tx = completion_tx.clone();
                         rt::spawn(async move {
+                            let _in_flight = in_flight;
                             let ok = handle_request(&inner, type_id, &payload, metadata, reply).await;
+                            drop(permit);
                             let _ = tx.send(((epoch, partition, offset), ok)).await;
                         });
                     }
@@ -237,50 +250,19 @@ async fn run_responder_consumer_inner(
     drop(completion_tx);
     let drain = async {
         while let Some(((epoch, partition, offset), ok)) = completion_rx.recv().await {
-            apply_responder_completion(
-                &consumer, &tracker, topic_name, epoch, partition, offset, ok,
+            let outcome = if ok {
+                r2e_events::backend::DispatchOutcome::Ack
+            } else {
+                r2e_events::backend::DispatchOutcome::Nack
+            };
+            crate::bus::apply_completion(
+                &consumer, &tracker, topic_name, epoch, partition, offset, outcome,
             );
         }
     };
     let _ = rt::timeout(COMPLETION_DRAIN_TIMEOUT, drain).await;
 
     crate::bus::commit_final_offsets_blocking(consumer, topic_name, "responder final commit").await;
-}
-
-/// Apply a single responder completion to the watermark tracker and store the
-/// offset when the contiguous prefix advances.
-fn apply_responder_completion(
-    consumer: &StreamConsumer<R2eConsumerContext>,
-    tracker: &SharedTracker,
-    topic_name: &str,
-    epoch: u64,
-    partition: i32,
-    offset: i64,
-    ok: bool,
-) {
-    let mut t = tracker.lock().unwrap_or_else(|e| e.into_inner());
-    if ok {
-        if let Some(store_offset) = t.on_ack(epoch, partition, offset)
-            && let Err(e) = consumer.store_offset(topic_name, partition, store_offset) {
-                tracing::warn!(
-                    topic = %topic_name,
-                    partition,
-                    offset = store_offset,
-                    "failed to store responder offset: {e}"
-                );
-            }
-    } else {
-        if !t.on_nack(epoch, partition, offset) {
-            tracing::debug!(topic = %topic_name, partition, offset, epoch, "ignoring stale Kafka responder completion");
-            return;
-        }
-        tracing::warn!(
-            topic = %topic_name,
-            partition,
-            offset,
-            "reply publish failed — partition pinned, request redelivered on restart"
-        );
-    }
 }
 
 /// Invoke the responder for `type_id` and publish its reply to `reply_to`.

@@ -1,7 +1,6 @@
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -608,9 +607,12 @@ impl EventBus for KafkaEventBus {
             // guard drops after, evicting the correlation entry so a late reply
             // is discarded instead of leaking a map slot. CancelToken is
             // sticky, so shutdown cannot be missed in the publish→wait window.
-            let result =
-                await_reply::<Resp>(rx, options.timeout, bus.inner.request_cancel.cancelled())
-                    .await;
+            let result = await_reply::<Resp>(
+                rx,
+                options.timeout,
+                bus.inner.state.request_cancel.cancelled(),
+            )
+            .await;
             drop(guard);
             result
         }
@@ -648,54 +650,22 @@ impl EventBus for KafkaEventBus {
                 return Err(error);
             }
 
-            let cancel = CancelToken::new();
-            bus.inner
-                .responder_cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(type_id, cancel.clone());
+            let cancel = bus.inner.state.register_responder_cancel(type_id);
 
             let inner = bus.inner.clone();
-            let cancel_child = cancel.clone();
             let topic = request_topic_name.clone();
             rt::spawn(async move {
-                run_responder_consumer(inner, type_id, topic, cancel_child).await;
+                run_responder_consumer(inner, type_id, topic, cancel).await;
             });
 
-            let inner_unreg = bus.inner.clone();
-            Ok(ResponderHandle::new(type_name, move || {
-                if let Some(cancel) = inner_unreg
-                    .responder_cancels
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&type_id)
-                {
-                    cancel.cancel();
-                }
-                let inner = inner_unreg.clone();
-                // Unregister may be triggered from a handler, so route to the
-                // control plane in sharded mode.
-                rt::spawn_ctl(async move {
-                    inner.state.unregister_responder(type_id).await;
-                });
-            }))
+            Ok(bus.inner.state.build_responder_handle(type_id, type_name))
         }
     }
 
     fn clear(&self) -> impl Future<Output = ()> + Send {
         let inner = self.inner.clone();
         async move {
-            inner.state.cancel_all_pollers();
-            for (_, cancel) in inner
-                .responder_cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain()
-            {
-                cancel.cancel();
-            }
-            inner.state.responders.write().await.clear();
-            inner.state.handlers.write().await.clear();
+            inner.state.clear_all().await;
         }
     }
 
@@ -705,24 +675,12 @@ impl EventBus for KafkaEventBus {
     ) -> impl Future<Output = Result<(), EventBusError>> + Send {
         let inner = self.inner.clone();
         async move {
-            inner.state.shutdown.store(true, Ordering::Release);
+            inner.state.begin_shutdown();
 
-            inner.state.cancel_all_pollers();
-
-            // Stop the request-reply consumers and fail in-flight requesters so
-            // they return `Shutdown` instead of blocking to their timeout.
+            // Stop the reply consumer alongside the pollers/responders.
             if let Some(cancel) = inner.reply_consumer.get() {
                 cancel.cancel();
             }
-            for (_, cancel) in inner
-                .responder_cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain()
-            {
-                cancel.cancel();
-            }
-            inner.request_cancel.cancel();
 
             inner.state.wait_in_flight(timeout).await?;
 
@@ -927,7 +885,7 @@ pub(crate) async fn commit_final_offsets_blocking(
 /// auto-commit is disabled). On Nack, pins the partition so nothing at or above
 /// the failed offset commits — the message is redelivered on rebalance/restart.
 /// The tracker mutex is only held for the tracker call, never across the store.
-fn apply_completion(
+pub(crate) fn apply_completion(
     consumer: &StreamConsumer<R2eConsumerContext>,
     tracker: &std::sync::Mutex<KafkaProgress>,
     topic_name: &str,

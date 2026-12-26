@@ -13,14 +13,7 @@ use crate::type_list::{PluginProvisions, TAppend};
 /// plugin author never has to name it themselves.
 #[doc(hidden)]
 pub fn plugin_action_name<T: ?Sized>() -> &'static str {
-    let full = std::any::type_name::<T>();
-    let base = full.split('<').next().unwrap_or(full);
-    let short = base.rsplit("::").next().unwrap_or(base);
-    if short.is_empty() {
-        full
-    } else {
-        short
-    }
+    crate::types::short_type_name::<T>()
 }
 
 /// The one plugin kind: installed with `.plugin(..)` before `build_state()`.

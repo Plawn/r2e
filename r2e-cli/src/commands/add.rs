@@ -8,20 +8,100 @@ use std::path::Path;
 #[doc(hidden)]
 pub const R2E_DEP_VERSION: &str = "0.16";
 
-const KNOWN_EXTENSIONS: &[(&str, &str)] = &[
-    ("security", "r2e-security"),
-    ("data-sqlx", "r2e-data-sqlx"),
-    ("data-diesel", "r2e-data-diesel"),
-    ("openapi", "r2e-openapi"),
-    ("events", "r2e-events"),
-    ("scheduler", "r2e-scheduler"),
-    ("cache", "r2e-cache"),
-    ("rate-limit", "r2e-rate-limit"),
-    ("utils", "r2e-utils"),
-    ("prometheus", "r2e-prometheus"),
-    ("grpc", "r2e-grpc"),
-    ("mcp", "r2e-mcp"),
-    ("test", "r2e-test"),
+/// Current `major.minor` versions of independently-versioned companion crates
+/// inserted directly when the project does not go through the `r2e` facade.
+pub(crate) const CORE_DEP_VERSION: &str = "0.13";
+pub(crate) const TEST_DEP_VERSION: &str = "0.14";
+pub(crate) const GRPC_BUILD_DEP_VERSION: &str = "0.6";
+
+struct ExtensionSpec {
+    name: &'static str,
+    crate_name: &'static str,
+    /// Feature name on the `r2e` facade when the project depends on `r2e`.
+    facade_feature: Option<&'static str>,
+    /// Direct subcrate `major.minor` requirement when no facade is present.
+    crate_version: &'static str,
+}
+
+const KNOWN_EXTENSIONS: &[ExtensionSpec] = &[
+    ExtensionSpec {
+        name: "security",
+        crate_name: "r2e-security",
+        facade_feature: Some("security"),
+        crate_version: "0.14",
+    },
+    ExtensionSpec {
+        name: "data-sqlx",
+        crate_name: "r2e-data-sqlx",
+        facade_feature: Some("sqlx-sqlite"),
+        crate_version: "0.13",
+    },
+    ExtensionSpec {
+        name: "data-diesel",
+        crate_name: "r2e-data-diesel",
+        facade_feature: Some("diesel-sqlite"),
+        crate_version: "0.13",
+    },
+    ExtensionSpec {
+        name: "openapi",
+        crate_name: "r2e-openapi",
+        facade_feature: Some("openapi"),
+        crate_version: "0.13",
+    },
+    ExtensionSpec {
+        name: "events",
+        crate_name: "r2e-events",
+        facade_feature: Some("events"),
+        crate_version: "0.13",
+    },
+    ExtensionSpec {
+        name: "scheduler",
+        crate_name: "r2e-scheduler",
+        facade_feature: Some("scheduler"),
+        crate_version: "0.13",
+    },
+    ExtensionSpec {
+        name: "cache",
+        crate_name: "r2e-cache",
+        facade_feature: Some("cache"),
+        crate_version: "0.6",
+    },
+    ExtensionSpec {
+        name: "rate-limit",
+        crate_name: "r2e-rate-limit",
+        facade_feature: Some("rate-limit"),
+        crate_version: "0.13",
+    },
+    ExtensionSpec {
+        name: "utils",
+        crate_name: "r2e-utils",
+        facade_feature: Some("utils"),
+        crate_version: "0.13",
+    },
+    ExtensionSpec {
+        name: "prometheus",
+        crate_name: "r2e-prometheus",
+        facade_feature: Some("prometheus"),
+        crate_version: "0.13",
+    },
+    ExtensionSpec {
+        name: "grpc",
+        crate_name: "r2e-grpc",
+        facade_feature: Some("grpc"),
+        crate_version: "0.14",
+    },
+    ExtensionSpec {
+        name: "mcp",
+        crate_name: "r2e-mcp",
+        facade_feature: Some("mcp"),
+        crate_version: R2E_DEP_VERSION,
+    },
+    ExtensionSpec {
+        name: "test",
+        crate_name: "r2e-test",
+        facade_feature: None,
+        crate_version: TEST_DEP_VERSION,
+    },
 ];
 
 /// Add an R2E extension crate to the project's `Cargo.toml`.
@@ -50,11 +130,11 @@ pub fn run(extension: &str) -> Result<(), Box<dyn std::error::Error>> {
         return add_mcp(cargo_path);
     }
 
-    let (_, crate_name) = KNOWN_EXTENSIONS
+    let spec = KNOWN_EXTENSIONS
         .iter()
-        .find(|(name, _)| *name == extension)
+        .find(|s| s.name == extension)
         .ok_or_else(|| {
-            let available: Vec<_> = KNOWN_EXTENSIONS.iter().map(|(n, _)| *n).collect();
+            let available: Vec<_> = KNOWN_EXTENSIONS.iter().map(|s| s.name).collect();
             format!(
                 "Unknown extension '{}'. Available: {}",
                 extension,
@@ -71,7 +151,7 @@ pub fn run(extension: &str) -> Result<(), Box<dyn std::error::Error>> {
         .as_table_mut()
         .ok_or("dependencies is not a table")?;
 
-    if deps.contains_key(crate_name) {
+    if deps.contains_key(spec.crate_name) {
         println!(
             "{} Extension '{}' is already in Cargo.toml",
             "!".yellow(),
@@ -80,22 +160,42 @@ pub fn run(extension: &str) -> Result<(), Box<dyn std::error::Error>> {
         return Ok(());
     }
 
-    // Add the dependency as a simple version string
-    deps.insert(crate_name, toml_edit::value(R2E_DEP_VERSION));
+    // Prefer enabling the feature on the `r2e` facade when present so
+    // independently-versioned subcrates stay aligned with the facade pin.
+    if let (Some(feature), Some(r2e_dep)) = (spec.facade_feature, deps.get_mut("r2e")) {
+        if add_dep_feature(r2e_dep, feature)? {
+            println!(
+                "{} Enabled feature {} on the {} dependency",
+                "✓".green(),
+                feature.cyan(),
+                "r2e".cyan()
+            );
+        } else {
+            println!(
+                "{} Feature {} is already enabled on the {} dependency",
+                "!".yellow(),
+                feature.cyan(),
+                "r2e".cyan()
+            );
+        }
+    } else {
+        deps.insert(spec.crate_name, toml_edit::value(spec.crate_version));
+        println!(
+            "{} Added {} to Cargo.toml dependencies",
+            "✓".green(),
+            spec.crate_name.cyan()
+        );
+    }
 
     // Add companion dependencies for extensions that require them
-    if matches!(extension, "openapi" | "mcp") && !deps.contains_key("schemars") {
+    let added_schemars = matches!(extension, "openapi" | "mcp") && !deps.contains_key("schemars");
+    if added_schemars {
         deps.insert("schemars", toml_edit::value("1"));
     }
 
     std::fs::write(cargo_path, doc.to_string())?;
 
-    println!(
-        "{} Added {} to Cargo.toml dependencies",
-        "✓".green(),
-        crate_name.cyan()
-    );
-    if matches!(extension, "openapi" | "mcp") {
+    if added_schemars {
         println!(
             "{} Also added {} (required for #[derive(JsonSchema)])",
             "✓".green(),
@@ -157,7 +257,7 @@ fn add_mcp(cargo_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     if !uses_facade && !deps.contains_key("r2e-core") {
-        deps.insert("r2e-core", toml_edit::value(R2E_DEP_VERSION));
+        deps.insert("r2e-core", toml_edit::value(CORE_DEP_VERSION));
         println!(
             "{} Added {} for the direct-crate scaffold",
             "✓".green(),
@@ -366,7 +466,7 @@ fn scaffold_grpc(cargo_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
             }
         }
     } else if !deps.contains_key("r2e-grpc") {
-        deps.insert("r2e-grpc", toml_edit::value(R2E_DEP_VERSION));
+        deps.insert("r2e-grpc", toml_edit::value("0.14"));
         println!(
             "{} Added {} to Cargo.toml dependencies",
             "✓".green(),
@@ -393,7 +493,7 @@ fn scaffold_grpc(cargo_path: &Path) -> Result<(), Box<dyn std::error::Error>> {
         .ok_or("build-dependencies is not a table")?;
     if !build_deps.contains_key("r2e-grpc-build") {
         let item = if r2e_git_source.is_empty() {
-            toml_edit::value(R2E_DEP_VERSION)
+            toml_edit::value(GRPC_BUILD_DEP_VERSION)
         } else {
             let mut t = toml_edit::InlineTable::new();
             for (key, value) in &r2e_git_source {

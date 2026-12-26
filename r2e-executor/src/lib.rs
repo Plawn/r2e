@@ -586,14 +586,23 @@ impl Plugin for Executor {
         }
         let executor =
             PoolExecutor::with_panic_hook_slot(config.unwrap_or_default(), ctx.panic_hook_slot());
-        let shutdown_handle = executor.clone();
+        executor.register_shutdown_drain(ctx);
 
-        // AFTER the HTTP drain, not at step 2 (#1071): a pool that has begun
-        // draining refuses every `submit` with `ShuttingDown`, and at step 2
-        // the listener is still serving — an in-flight handler (or an
-        // `AfterDrain` sink fed by one) submitting a job during the drain
-        // would be turned away. Here the last request has returned and the
-        // after-drain services are stopped, so nothing can still be producing.
+        Ok((executor,))
+    }
+}
+
+impl PoolExecutor {
+    /// Register the post-drain graceful shutdown hook for this pool on `ctx`.
+    ///
+    /// Runs **after** the HTTP drain, not at step 2 (#1071): a pool that has
+    /// begun draining refuses every `submit` with `ShuttingDown`, and at step 2
+    /// the listener is still serving — an in-flight handler (or an
+    /// `AfterDrain` sink fed by one) submitting a job during the drain would
+    /// be turned away. Here the last request has returned and the after-drain
+    /// services are stopped, so nothing can still be producing.
+    pub fn register_shutdown_drain(&self, ctx: &mut PluginBuildContext) {
+        let shutdown_handle = self.clone();
         ctx.on_shutdown_after_drain_async(move || async move {
             let timeout = shutdown_handle.shutdown_timeout();
             if timeout.is_zero() {
@@ -602,7 +611,5 @@ impl Plugin for Executor {
             }
             let _ = shutdown_handle.shutdown_graceful(timeout).await;
         });
-
-        Ok((executor,))
     }
 }

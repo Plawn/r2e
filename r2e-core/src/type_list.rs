@@ -767,45 +767,6 @@ where
 {
 }
 
-// ── Plugin dependency resolution ─────────────────────────────────────────
-
-/// Maps a concrete tuple type to a type-level list and resolves values from
-/// the materialized bean graph.
-///
-/// This trait bridges compile-time plugin dependency declarations (`type Deps`)
-/// with the type-level provision tracking (`TCons`/`TNil`) and runtime value
-/// resolution from [`BeanContext`](crate::beans::BeanContext).
-///
-/// # Arity Implementations
-///
-/// Implementations are provided for tuples of arity 0 through 8:
-///
-/// | Tuple | Type-level list |
-/// |---|---|
-/// | `()` | `TNil` |
-/// | `(A,)` | `TCons<A, TNil>` |
-/// | `(A, B)` | `TCons<A, TCons<B, TNil>>` |
-/// | ... | ... |
-///
-/// # Example
-///
-/// ```ignore
-/// impl Plugin for MyPlugin {
-///     type Provided = (MyThing,);
-///     type Deps = (DbPool, CancelToken);
-///     type Config = ();
-///     type Controllers = ();
-///
-///     async fn build(
-///         self,
-///         (pool, token): (DbPool, CancelToken),
-///         _config: Option<()>,
-///         _ctx: &mut PluginBuildContext,
-///     ) -> Result<(MyThing,), PluginBuildError> {
-///         Ok((MyThing::new(pool, token),))
-///     }
-/// }
-/// ```
 // ── Plugin provision mapping ─────────────────────────────────────────────
 
 /// Maps a concrete tuple of provided bean types to a type-level list and

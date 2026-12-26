@@ -1,7 +1,6 @@
 use std::any::TypeId;
 use std::collections::BTreeMap;
 use std::future::Future;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use iggy::prelude::*;
@@ -200,10 +199,10 @@ impl IggyEventBus {
         {
             let guard = self
                 .inner
-                .rr_cancels
+                .reply_poller
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if guard.reply_poller.is_some() {
+            if guard.is_some() {
                 return Ok(());
             }
         }
@@ -216,14 +215,14 @@ impl IggyEventBus {
         let cancel = {
             let mut guard = self
                 .inner
-                .rr_cancels
+                .reply_poller
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            if guard.reply_poller.is_some() {
+            if guard.is_some() {
                 return Ok(());
             }
             let cancel = CancelToken::new();
-            guard.reply_poller = Some(cancel.clone());
+            *guard = Some(cancel.clone());
             cancel
         };
 
@@ -593,7 +592,12 @@ impl EventBus for IggyEventBus {
             // not a silent drop: the responder poller always publishes an error
             // reply, so it surfaces as `EventBusError::Remote` rather than a
             // full-timeout wait.
-            await_reply::<Resp>(rx, options.timeout, bus.inner.request_cancel.cancelled()).await
+            await_reply::<Resp>(
+                rx,
+                options.timeout,
+                bus.inner.state.request_cancel.cancelled(),
+            )
+            .await
         }
     }
 
@@ -627,52 +631,31 @@ impl EventBus for IggyEventBus {
                 return Err(error);
             }
 
-            let cancel = CancelToken::new();
-            {
-                let mut guard = bus
-                    .inner
-                    .rr_cancels
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                guard.responder_pollers.push(cancel.clone());
-            }
+            let cancel = bus.inner.state.register_responder_cancel(type_id);
 
             let poller_bus = bus.clone();
             let poller_topic = req_topic.clone();
-            let poller_cancel = cancel.clone();
             rt::spawn(async move {
-                run_responder_poller(poller_bus, type_id, poller_topic, poller_cancel).await;
+                run_responder_poller(poller_bus, type_id, poller_topic, cancel).await;
             });
 
-            let inner = bus.inner.clone();
             let type_name = std::any::type_name::<Req>();
-            Ok(ResponderHandle::new(type_name, move || {
-                // Stop the responder poller and drop the responder registration.
-                cancel.cancel();
-                let inner = inner.clone();
-                rt::spawn(async move {
-                    inner.state.unregister_responder(type_id).await;
-                });
-            }))
+            Ok(bus.inner.state.build_responder_handle(type_id, type_name))
         }
     }
 
     fn clear(&self) -> impl Future<Output = ()> + Send {
         let inner = self.inner.clone();
         async move {
-            inner.state.cancel_all_pollers();
-            // Stop the request-reply pollers and drop any responder registrations.
+            if let Some(c) = inner
+                .reply_poller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
             {
-                let mut rr = inner.rr_cancels.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(c) = rr.reply_poller.take() {
-                    c.cancel();
-                }
-                for c in rr.responder_pollers.drain(..) {
-                    c.cancel();
-                }
+                c.cancel();
             }
-            inner.state.responders.write().await.clear();
-            inner.state.handlers.write().await.clear();
+            inner.state.clear_all().await;
         }
     }
 
@@ -682,25 +665,16 @@ impl EventBus for IggyEventBus {
     ) -> impl Future<Output = Result<(), EventBusError>> + Send {
         let inner = self.inner.clone();
         async move {
-            // Set shutdown flag
-            inner.state.shutdown.store(true, Ordering::Release);
+            inner.state.begin_shutdown();
 
-            // Cancel all pollers
-            inner.state.cancel_all_pollers();
-
-            // Cancel the request-reply pollers and fail any pending requests:
-            // waking the shutdown notifier makes requesters awaiting a reply
-            // return `Shutdown` instead of waiting out their timeout.
+            if let Some(c) = inner
+                .reply_poller
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .take()
             {
-                let mut rr = inner.rr_cancels.lock().unwrap_or_else(|e| e.into_inner());
-                if let Some(c) = rr.reply_poller.take() {
-                    c.cancel();
-                }
-                for c in rr.responder_pollers.drain(..) {
-                    c.cancel();
-                }
+                c.cancel();
             }
-            inner.request_cancel.cancel();
 
             // Wait for in-flight handlers to complete
             inner.state.wait_in_flight(timeout).await?;
@@ -1168,16 +1142,20 @@ async fn run_responder_poller_inner(
                             let offset = received.message.header.offset;
                             tracker.on_receive(partition_id, offset);
 
+                            let (permit, in_flight) =
+                                bus.inner.state.acquire_responder_slot().await;
                             let bus = bus.clone();
                             let tx = tx.clone();
                             let message_payload = received.message.payload.to_vec();
                             let message_headers = extract_metadata_from_message(&received.message);
                             let reply_hdrs = reply_headers_from_message(&received.message);
                             rt::spawn(async move {
+                                let _in_flight = in_flight;
                                 let ok = handle_request(
                                     &bus, type_id, &message_payload, message_headers, reply_hdrs,
                                 )
                                 .await;
+                                drop(permit);
                                 let _ = tx.send(((partition_id, offset), ok)).await;
                             });
                         }

@@ -599,11 +599,7 @@ fn shutdown_root(data: &mut HashMap<TypeId, Box<dyn Any + Send + Sync>>) -> Canc
 /// Resolve the active profile: forced (`with_profile`) > `R2E_PROFILE` env >
 /// `r2e.profile` config > `"default"`.
 fn resolve_profile(forced: Option<&str>, config: &crate::config::R2eConfig) -> String {
-    forced
-        .map(str::to_string)
-        .or_else(|| std::env::var("R2E_PROFILE").ok())
-        .or_else(|| config.try_get::<String>("r2e.profile"))
-        .unwrap_or_else(|| "default".to_string())
+    crate::config::resolve_profile(forced, Some(config))
 }
 
 /// The [`LiveConfigRegistry`](crate::config::LiveConfigRegistry) this

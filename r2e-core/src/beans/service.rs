@@ -259,3 +259,24 @@ pub(crate) fn log_service_disabled(service: &'static str, gate: Option<&'static 
          config-validated, but run() will not be called"
     );
 }
+
+/// Run a constructed [`ServiceComponent`] behind both enable gates:
+/// the global `services.enabled` switch and the component's own `enabled()`.
+///
+/// Shared by every service spawn path (`spawn_service`, `#[producer(start)]`,
+/// `#[bean]`-declared services) so gating and logging are identical everywhere.
+pub(crate) async fn run_service_gated<C: ServiceComponent>(
+    service: C,
+    globally_enabled: bool,
+    shutdown: CancelToken,
+) {
+    if !globally_enabled {
+        log_services_globally_disabled();
+        return;
+    }
+    if !service.enabled() {
+        log_service_disabled(std::any::type_name::<C>(), C::enabled_gate());
+        return;
+    }
+    service.start(shutdown).await;
+}

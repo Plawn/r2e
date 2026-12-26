@@ -47,3 +47,19 @@ pub type JsonResult<T> = Result<Json<T>, HttpError>;
 /// }
 /// ```
 pub type StatusResult = Result<StatusCode, HttpError>;
+
+/// Derive a short, unqualified, generics-stripped type name for `T`
+/// (e.g. `my_app::events::SyncStatus<u32>` → `"SyncStatus"`).
+///
+/// Falls back to the full `std::any::type_name::<T>()` if splitting yields an
+/// empty string (e.g. non-nominal types).
+pub(crate) fn short_type_name<T: ?Sized>() -> &'static str {
+    let full = std::any::type_name::<T>();
+    let base = full.split('<').next().unwrap_or(full);
+    let short = base.rsplit("::").next().unwrap_or(base);
+    if short.is_empty() {
+        full
+    } else {
+        short
+    }
+}

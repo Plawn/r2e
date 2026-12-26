@@ -409,7 +409,11 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
     pub(crate) fn try_spawn_service_impl<C: ServiceComponent>(
         self,
     ) -> Result<Self, crate::config::ConfigValidationError> {
-        if let Some(config) = &self.shared.config {
+        let effective_config = self
+            .bean_context
+            .try_get::<crate::config::R2eConfig>()
+            .or_else(|| self.shared.config.clone());
+        if let Some(config) = &effective_config {
             let mut errors = crate::config::validate_declared_keys(
                 std::any::type_name::<C>(),
                 &C::config_keys(),
@@ -425,26 +429,14 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
         }
         let service = C::from_context(&self.bean_context);
         let name = std::any::type_name::<C>();
-        let gate = C::enabled_gate();
-        // The global `services.enabled` switch, captured from the same config
-        // the service was validated against.
+        // The global `services.enabled` switch, read from the resolved
+        // `R2eConfig` bean (falling back to the builder snapshot for
+        // `with_state()`), matching `register_service_source`.
         let globally_enabled =
-            crate::runtime::service::services_enabled(self.shared.config.as_ref());
+            crate::beans::service::services_enabled(effective_config.as_ref());
         let stop = crate::runtime::service::StopSpec::of::<C>();
-        Ok(self.register_service(name, stop, move |token| async move {
-            // Both gates are read at spawn time, on the constructed instance:
-            // everything above (registration, `from_context`, config
-            // validation) has already happened unconditionally, exactly as it
-            // does for an enabled service.
-            if !globally_enabled {
-                crate::runtime::service::log_services_globally_disabled();
-                return;
-            }
-            if !service.enabled() {
-                crate::runtime::service::log_service_disabled(name, gate);
-                return;
-            }
-            service.start(token).await;
+        Ok(self.register_service(name, stop, move |token| {
+            crate::beans::service::run_service_gated(service, globally_enabled, token)
         }))
     }
 
@@ -927,20 +919,7 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
                 // A plugin router with a fallback (the SPA shell) against one
                 // the application (or another plugin) registered: say which,
                 // instead of letting the backend panic on the merge.
-                if r.has_custom_fallback() {
-                    if app.has_custom_fallback() {
-                        let first = self
-                            .shared
-                            .fallback_origin
-                            .as_ref()
-                            .map_or("a router registered by a plugin", |o| o.label());
-                        panic!(
-                            "{}",
-                            super::two_fallbacks_message(first, "a router registered by a plugin")
-                        );
-                    }
-                    self.shared.fallback_origin = Some(super::FallbackOrigin::plugin());
-                }
+                self.shared.claim_fallback(&r, super::FallbackOrigin::plugin);
                 app = app.merge(r);
             }
         }

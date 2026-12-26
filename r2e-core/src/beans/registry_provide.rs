@@ -446,23 +446,11 @@ impl BeanRegistry {
                 let globally_enabled = super::service::services_enabled(
                     ctx.try_get::<crate::config::R2eConfig>().as_ref(),
                 );
-                Box::pin(async move {
-                    // Same gates as the `spawn_service` path, read at the same
-                    // moment (the task is about to run) — see
-                    // `ServiceComponent::enabled`.
-                    if !globally_enabled {
-                        super::service::log_services_globally_disabled();
-                        return;
-                    }
-                    if !service.enabled() {
-                        super::service::log_service_disabled(
-                            type_name::<T>(),
-                            T::enabled_gate(),
-                        );
-                        return;
-                    }
-                    service.start(shutdown).await
-                })
+                Box::pin(super::service::run_service_gated(
+                    service,
+                    globally_enabled,
+                    shutdown,
+                ))
             }),
         ));
         // Declared separately from the hook: the hook is drained before
