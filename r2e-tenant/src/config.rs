@@ -124,6 +124,19 @@ impl TenancyConfig {
         self.enabled.unwrap_or(true)
     }
 
+    /// Fallible version of [`Self::policy`] — returns an error string instead
+    /// of panicking when `tenancy.on-missing` is unknown.
+    pub fn try_policy(&self) -> Result<MissingTenantPolicy, String> {
+        match &self.on_missing {
+            None => Ok(MissingTenantPolicy::default()),
+            Some(raw) => MissingTenantPolicy::parse(raw).ok_or_else(|| {
+                format!(
+                    "invalid `tenancy.on-missing` value {raw:?}: expected \"reject\" or \"allow\""
+                )
+            }),
+        }
+    }
+
     /// The missing-tenant policy (default [`MissingTenantPolicy::Reject`]).
     ///
     /// # Panics
@@ -132,14 +145,22 @@ impl TenancyConfig {
     /// otherwise silently pick the wrong side of a fail-closed switch.
     #[must_use]
     pub fn policy(&self) -> MissingTenantPolicy {
-        match &self.on_missing {
-            None => MissingTenantPolicy::default(),
-            Some(raw) => MissingTenantPolicy::parse(raw).unwrap_or_else(|| {
-                panic!(
-                    "invalid `tenancy.on-missing` value {raw:?}: expected \"reject\" or \"allow\""
-                )
-            }),
-        }
+        self.try_policy().unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Fallible version of [`Self::statuses`] — returns an error string instead
+    /// of panicking when a configured status is not a valid HTTP status code.
+    pub fn try_statuses(&self) -> Result<TenantStatuses, String> {
+        let defaults = TenantStatuses::default();
+        Ok(TenantStatuses {
+            missing: try_status(self.missing_status, "missing-status", defaults.missing)?,
+            unknown: try_status(self.unknown_status, "unknown-status", defaults.unknown)?,
+            unavailable: try_status(
+                self.unavailable_status,
+                "unavailable-status",
+                defaults.unavailable,
+            )?,
+        })
     }
 
     /// The configured HTTP statuses.
@@ -149,15 +170,18 @@ impl TenancyConfig {
     /// Panics at boot when a status is not a valid HTTP status code.
     #[must_use]
     pub fn statuses(&self) -> TenantStatuses {
-        let defaults = TenantStatuses::default();
-        TenantStatuses {
-            missing: status(self.missing_status, "missing-status", defaults.missing),
-            unknown: status(self.unknown_status, "unknown-status", defaults.unknown),
-            unavailable: status(
-                self.unavailable_status,
-                "unavailable-status",
-                defaults.unavailable,
-            ),
+        self.try_statuses().unwrap_or_else(|e| panic!("{e}"))
+    }
+
+    /// Fallible version of [`Self::max_active`] — returns an error string on
+    /// `max-active: 0` instead of panicking.
+    pub fn try_max_active(&self) -> Result<usize, String> {
+        match self.max_active {
+            None => Ok(DEFAULT_MAX_ACTIVE),
+            Some(0) => Err("invalid `tenancy.max-active` value 0: expected at least 1 \
+                 (use `tenancy.enabled: false` to turn tenancy off)"
+                .to_string()),
+            Some(v) => Ok(usize::try_from(v).unwrap_or(usize::MAX)),
         }
     }
 
@@ -170,14 +194,7 @@ impl TenancyConfig {
     /// disable per-tenant resources (that is `tenancy.enabled: false`).
     #[must_use]
     pub fn max_active(&self) -> usize {
-        self.max_active.map_or(DEFAULT_MAX_ACTIVE, |v| {
-            assert!(
-                v > 0,
-                "invalid `tenancy.max-active` value 0: expected at least 1 \
-                 (use `tenancy.enabled: false` to turn tenancy off)"
-            );
-            usize::try_from(v).unwrap_or(usize::MAX)
-        })
+        self.try_max_active().unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// `idle-ttl`, or the built-in default. `None` = idle eviction disabled.
@@ -215,14 +232,14 @@ fn zeroable(configured: Option<Duration>, default: Duration) -> Option<Duration>
     }
 }
 
-fn status(configured: Option<u64>, key: &str, default: StatusCode) -> StatusCode {
+fn try_status(configured: Option<u64>, key: &str, default: StatusCode) -> Result<StatusCode, String> {
     match configured {
-        None => default,
+        None => Ok(default),
         Some(raw) => u16::try_from(raw)
             .ok()
             .and_then(|v| StatusCode::from_u16(v).ok())
-            .unwrap_or_else(|| {
-                panic!("invalid `tenancy.{key}` value {raw}: expected an HTTP status code")
+            .ok_or_else(|| {
+                format!("invalid `tenancy.{key}` value {raw}: expected an HTTP status code")
             }),
     }
 }

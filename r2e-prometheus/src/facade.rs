@@ -43,7 +43,11 @@ use r2e_core::Plugin;
 
 use crate::layer::HttpMetricsLayer;
 use crate::metrics::MetricsConfig;
-use crate::recorder::HttpMetricsRecorder;
+use crate::recorder::{
+    status_label_static, HttpMetricsRecorder, HELP_DURATION_SECONDS, HELP_IN_FLIGHT,
+    HELP_REQUESTS_TOTAL, LABEL_METHOD, LABEL_PATH, LABEL_STATUS, METRIC_DURATION_SECONDS,
+    METRIC_IN_FLIGHT, METRIC_REQUESTS_TOTAL,
+};
 
 /// The three metric names, resolved once (namespace prefix applied).
 #[derive(Debug)]
@@ -54,9 +58,9 @@ struct MetricNames {
 }
 
 static UNPREFIXED: MetricNames = MetricNames {
-    requests_total: "http_requests_total",
-    duration_seconds: "http_request_duration_seconds",
-    in_flight: "http_requests_in_flight",
+    requests_total: METRIC_REQUESTS_TOTAL,
+    duration_seconds: METRIC_DURATION_SECONDS,
+    in_flight: METRIC_IN_FLIGHT,
 };
 
 /// Records R2E's HTTP request metrics through the `metrics` facade macros.
@@ -82,9 +86,9 @@ impl MetricsFacadeRecorder {
         let names = match namespace {
             None => &UNPREFIXED,
             Some(ns) => &*Box::leak(Box::new(MetricNames {
-                requests_total: intern(&format!("{ns}_http_requests_total")),
-                duration_seconds: intern(&format!("{ns}_http_request_duration_seconds")),
-                in_flight: intern(&format!("{ns}_http_requests_in_flight")),
+                requests_total: intern(&format!("{ns}_{METRIC_REQUESTS_TOTAL}")),
+                duration_seconds: intern(&format!("{ns}_{METRIC_DURATION_SECONDS}")),
+                in_flight: intern(&format!("{ns}_{METRIC_IN_FLIGHT}")),
             })),
         };
         Self { names }
@@ -97,16 +101,13 @@ impl MetricsFacadeRecorder {
     /// recorder is installed *at this moment*, so install the application
     /// recorder before building the app if the descriptions matter.
     pub fn describe(&self) {
-        ::metrics::describe_counter!(self.names.requests_total, "Total number of HTTP requests");
+        ::metrics::describe_counter!(self.names.requests_total, HELP_REQUESTS_TOTAL);
         ::metrics::describe_histogram!(
             self.names.duration_seconds,
             ::metrics::Unit::Seconds,
-            "HTTP request duration in seconds"
+            HELP_DURATION_SECONDS
         );
-        ::metrics::describe_gauge!(
-            self.names.in_flight,
-            "Number of HTTP requests currently being processed"
-        );
+        ::metrics::describe_gauge!(self.names.in_flight, HELP_IN_FLIGHT);
     }
 }
 
@@ -121,15 +122,15 @@ impl HttpMetricsRecorder for MetricsFacadeRecorder {
         let status = status_label(status);
         ::metrics::counter!(
             self.names.requests_total,
-            "method" => method,
-            "path" => path,
-            "status" => status,
+            LABEL_METHOD => method,
+            LABEL_PATH => path,
+            LABEL_STATUS => status,
         )
         .increment(1);
         ::metrics::histogram!(
             self.names.duration_seconds,
-            "method" => method,
-            "path" => path,
+            LABEL_METHOD => method,
+            LABEL_PATH => path,
         )
         .record(duration_secs);
     }
@@ -167,27 +168,9 @@ fn intern(value: &str) -> &'static str {
 
 /// Status label without allocating for the usual codes.
 fn status_label(status: u16) -> Cow<'static, str> {
-    match status {
-        200 => Cow::Borrowed("200"),
-        201 => Cow::Borrowed("201"),
-        202 => Cow::Borrowed("202"),
-        204 => Cow::Borrowed("204"),
-        301 => Cow::Borrowed("301"),
-        302 => Cow::Borrowed("302"),
-        304 => Cow::Borrowed("304"),
-        400 => Cow::Borrowed("400"),
-        401 => Cow::Borrowed("401"),
-        403 => Cow::Borrowed("403"),
-        404 => Cow::Borrowed("404"),
-        405 => Cow::Borrowed("405"),
-        409 => Cow::Borrowed("409"),
-        422 => Cow::Borrowed("422"),
-        429 => Cow::Borrowed("429"),
-        500 => Cow::Borrowed("500"),
-        502 => Cow::Borrowed("502"),
-        503 => Cow::Borrowed("503"),
-        504 => Cow::Borrowed("504"),
-        other => Cow::Owned(other.to_string()),
+    match status_label_static(status) {
+        Some(s) => Cow::Borrowed(s),
+        None => Cow::Owned(status.to_string()),
     }
 }
 

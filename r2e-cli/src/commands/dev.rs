@@ -81,7 +81,8 @@ pub fn run(
     }
 }
 
-fn merged_features(extra_features: Vec<String>) -> String {
+#[doc(hidden)]
+pub fn merged_features(extra_features: Vec<String>) -> String {
     let mut features = vec!["dev-reload".to_string()];
     for feature in extra_features {
         if !features.contains(&feature) {
@@ -303,8 +304,9 @@ fn stop_child(child: &mut Child) -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
+#[doc(hidden)]
 #[derive(Debug, Clone, PartialEq, Eq)]
-struct ColdSnapshot(Vec<ColdEntry>);
+pub struct ColdSnapshot(Vec<ColdEntry>);
 
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 struct ColdEntry {
@@ -314,7 +316,8 @@ struct ColdEntry {
 }
 
 impl ColdSnapshot {
-    fn capture(root: &Path) -> std::io::Result<Self> {
+    #[doc(hidden)]
+    pub fn capture(root: &Path) -> std::io::Result<Self> {
         let mut entries = Vec::new();
         for relative in COLD_ROOTS {
             let path = root.join(relative);
@@ -410,37 +413,4 @@ name = "{project_name}"
         )?;
     }
     Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn features_always_include_dev_reload_once() {
-        assert_eq!(
-            merged_features(vec!["openapi".into(), "dev-reload".into()]),
-            "dev-reload,openapi"
-        );
-    }
-
-    #[test]
-    fn snapshot_detects_cold_file_changes_and_creation() {
-        let temp = tempfile::tempdir().unwrap();
-        fs::create_dir_all(temp.path().join("src")).unwrap();
-        fs::write(temp.path().join("Cargo.toml"), "[package]\n").unwrap();
-
-        let before = ColdSnapshot::capture(temp.path()).unwrap();
-        fs::write(temp.path().join("src/env.rs"), "pub struct AppEnv;\n").unwrap();
-        let after_create = ColdSnapshot::capture(temp.path()).unwrap();
-        assert_ne!(before, after_create);
-
-        fs::write(
-            temp.path().join("src/env.rs"),
-            "pub struct AppEnv { pub value: usize }\n",
-        )
-        .unwrap();
-        let after_edit = ColdSnapshot::capture(temp.path()).unwrap();
-        assert_ne!(after_create, after_edit);
-    }
 }

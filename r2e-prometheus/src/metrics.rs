@@ -5,6 +5,11 @@ use prometheus::{
 };
 use std::sync::OnceLock;
 
+use crate::recorder::{
+    status_label_static, HELP_DURATION_SECONDS, HELP_IN_FLIGHT, HELP_REQUESTS_TOTAL, LABEL_METHOD,
+    LABEL_PATH, LABEL_STATUS, METRIC_DURATION_SECONDS, METRIC_IN_FLIGHT, METRIC_REQUESTS_TOTAL,
+};
+
 static METRICS: OnceLock<Metrics> = OnceLock::new();
 static SERIES_CACHE: OnceLock<SeriesCache> = OnceLock::new();
 
@@ -80,26 +85,26 @@ impl Metrics {
 
         let http_requests_total = IntCounterVec::new(
             opts!(
-                format!("{}http_requests_total", prefix),
-                "Total number of HTTP requests"
+                format!("{prefix}{METRIC_REQUESTS_TOTAL}"),
+                HELP_REQUESTS_TOTAL
             ),
-            &["method", "path", "status"],
+            &[LABEL_METHOD, LABEL_PATH, LABEL_STATUS],
         )
         .expect("metric can be created");
 
         let http_request_duration_seconds = HistogramVec::new(
             histogram_opts!(
-                format!("{}http_request_duration_seconds", prefix),
-                "HTTP request duration in seconds",
+                format!("{prefix}{METRIC_DURATION_SECONDS}"),
+                HELP_DURATION_SECONDS,
                 config.buckets.clone()
             ),
-            &["method", "path"],
+            &[LABEL_METHOD, LABEL_PATH],
         )
         .expect("metric can be created");
 
         let http_requests_in_flight = IntGauge::new(
-            format!("{}http_requests_in_flight", prefix),
-            "Number of HTTP requests currently being processed",
+            format!("{prefix}{METRIC_IN_FLIGHT}"),
+            HELP_IN_FLIGHT,
         )
         .expect("metric can be created");
 
@@ -185,7 +190,10 @@ pub fn encode_metrics() -> String {
 /// since `with_label_values` itself just hashes the values and looks the
 /// metric up. The value is drawn from a tiny bounded set, so it renders into
 /// a stack buffer instead.
-fn status_label(status: u16, buf: &mut [u8; 5]) -> &str {
+fn status_label<'a>(status: u16, buf: &'a mut [u8; 5]) -> &'a str {
+    if let Some(s) = status_label_static(status) {
+        return s;
+    }
     use std::io::Write as _;
     let cap = buf.len();
     let written = {

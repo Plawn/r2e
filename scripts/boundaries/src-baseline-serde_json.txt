@@ -19,6 +19,4 @@
 # Value-bound path or a by-design exception noted in the plan.
 
 r2e-cli/src/commands/dev.rs:1
-r2e-devservices/src/openfga.rs:1
 r2e-openfga/macros/src/model_macro.rs:1
-r2e-test/src/app.rs:1

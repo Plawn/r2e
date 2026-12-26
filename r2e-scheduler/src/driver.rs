@@ -358,208 +358,40 @@ fn build_tick(runtime: &JobRuntime, registry: &ScheduledJobRegistry) -> BuiltTic
     }
 }
 
-/// Submit one tick of job `idx` to the pool. `rearm` records whether the tick's
-/// completion should re-arm the job (true only for `Skip` scheduled ticks).
-///
-/// Tick *bodies* panic inside the pool, where the executor contains them and the
-/// driver only sees a `JoinError`. Tick *construction* is different: it runs
-/// user code on the driver's stack, so an unguarded panic there would unwind the
-/// driver itself — past the drain below, dropping (detaching) every `JobHandle`
-/// still in `in_flight` and killing the tracked future that keeps the bean graph
-/// alive. It is caught here instead.
-fn submit_tick(
-    idx: usize,
-    rearm: bool,
-    runtimes: &mut [JobRuntime],
-    executor: &PoolExecutor,
-    in_flight: &mut InFlight,
-    registry: &ScheduledJobRegistry,
-) -> Submission {
-    let start = Instant::now();
-    // `AssertUnwindSafe` is sound here for the same reason as the plugin
-    // shutdown cell: the closure borrows the job runtime and the registry
-    // *immutably* and returns owned values. Nothing the driver relies on is
-    // mutated inside the boundary, so a panic cannot leave the heap, the
-    // in-flight set or the per-job counters half-updated.
-    let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        build_tick(&runtimes[idx], registry)
-    }));
-    let (fut, skipped_flag) = match built {
-        Ok(built) => built,
-        Err(payload) => {
-            // Same seam as a tick-body panic: one `r2e::panic` line + the
-            // app's `on_panic` hook (`PanicOrigin::Scheduled`). The warning
-            // only adds what the report cannot say — the job is now disabled.
-            executor.report_scheduled_panic(&runtimes[idx].name, payload.as_ref());
-            tracing::warn!(
-                task = %runtimes[idx].name,
-                "Scheduled tick factory panicked; disabling the job"
-            );
-            return Submission::FactoryPanicked;
-        }
-    };
-    // Submitted with the task's name so the pool — the single reporter for a
-    // job panic — tags the report `PanicOrigin::Scheduled { task }` and emits
-    // the one `r2e::panic` line. The completion arm below only counts.
-    match executor.submit_scheduled(&runtimes[idx].name, fut) {
-        Ok(handle) => {
-            runtimes[idx].in_flight += 1;
-            // Skip-predicated jobs record last_run/run_count inside the tick
-            // (only when the body actually runs); plain jobs record at submit.
-            if skipped_flag.is_none() {
-                registry.update_job(&runtimes[idx].name, |i| {
-                    i.last_run = Some(instant_to_datetime(start));
-                    i.run_count += 1;
-                });
-            }
-            in_flight.push(Box::pin(async move {
-                let res = handle.await;
-                let skipped = skipped_flag.is_some_and(|f| f.load(Ordering::Relaxed));
-                (idx, rearm, start.elapsed(), skipped, res)
-            }));
-            Submission::Submitted
-        }
-        Err(_) => Submission::PoolClosed,
-    }
-}
-
-/// Disable a job whose tick factory panicked.
-///
-/// **Disable, not retry.** A factory panic is a property of the job's own
-/// construction — a `Clone` that panics, a closure unwrapping a poisoned lock, a
-/// missing resource — not of the tick's workload, so it reproduces on every
-/// fire. Retrying turns one bug into a panic loop at the schedule's own cadence,
-/// each iteration unwinding through the driver's stack rather than a contained
-/// pool job. The job is paused instead (its `panic_count` records why), which
-/// keeps the failure visible in `ScheduledJobInfo` and leaves the operator an
-/// explicit way back in: `SchedulerHandle::resume` re-enables it.
-///
-/// Pausing is all this does — it deliberately does NOT disarm. Whether a
-/// deadline survives the panic depends on where the panic happened, and the
-/// resume contract covers both cases without the driver having to care:
-/// `Concurrent` (and trigger-now) panic *after* the next cadence entry is on
-/// the heap, so the job stays armed and `resume` honours that deadline; `Skip`
-/// panics with its entry already consumed and nothing to re-arm it, so the job
-/// ends unarmed and `resume` re-arms it from now.
-fn disable_after_factory_panic(
-    idx: usize,
-    runtimes: &mut [JobRuntime],
-    registry: &ScheduledJobRegistry,
-) {
-    runtimes[idx].paused = true;
-    // Telemetry must not advertise a fire that cannot happen: a `Skip` panic is
-    // disabled with its heap entry already consumed (unarmed), so the published
-    // `next_run` is a deadline nobody holds. A `Concurrent`/trigger-now panic
-    // leaves the cadence entry standing (armed) and keeps publishing it —
-    // exactly the deadline `resume` will honour.
-    let unarmed = runtimes[idx].arm == ArmState::Unarmed;
-    let name = runtimes[idx].name.clone();
-    registry.update_job(&name, |i| {
-        i.paused = true;
-        i.panic_count += 1;
-        if unarmed {
-            i.next_run = None;
-        }
-    });
-}
-
-/// Push a job's next deadline onto the heap and mirror it into the registry.
-fn arm_next(
-    idx: usize,
-    runtimes: &mut [JobRuntime],
-    heap: &mut BinaryHeap<Reverse<(Instant, usize)>>,
-    registry: &ScheduledJobRegistry,
-    now: Instant,
-) {
-    let next = compute_next(&mut runtimes[idx].rearm, now, &runtimes[idx].name);
-    if let Some(t) = next {
-        heap.push(Reverse((t, idx)));
-    }
-    // Exhausted (spent cron, unrepresentable next fire) leaves the job UNarmed,
-    // which is precisely the state `Resume` is allowed to repair.
-    runtimes[idx].arm = if next.is_some() {
-        ArmState::Deadline
-    } else {
-        ArmState::Unarmed
-    };
-    registry.update_job(&runtimes[idx].name, |i| {
-        i.next_run = next.map(instant_to_datetime);
-    });
-}
-
-/// Put a job that has no live deadline back on the clock, starting from now.
-///
-/// Used by `Resume`. For an interval schedule the cadence anchor is reset to
-/// "now" rather than replayed from the stale deadline: the job was off the
-/// clock, so catching up thousands of missed fires would be noise (and, with a
-/// short period and a long outage, a long synchronous loop inside the driver).
-/// A cron schedule simply takes its next upcoming occurrence.
-fn rearm_from_now(
-    idx: usize,
-    runtimes: &mut [JobRuntime],
-    heap: &mut BinaryHeap<Reverse<(Instant, usize)>>,
-    registry: &ScheduledJobRegistry,
-) {
-    let now = Instant::now();
-    if let Rearm::Interval { deadline, .. } = &mut runtimes[idx].rearm {
-        *deadline = now;
-    }
-    arm_next(idx, runtimes, heap, registry, now);
-}
-
-/// Set/clear a job's paused flag. Returns `false` for an unknown job.
-fn set_paused(
-    name: &str,
-    paused: bool,
-    runtimes: &mut [JobRuntime],
-    registry: &ScheduledJobRegistry,
-) -> bool {
-    match runtimes.iter_mut().find(|j| &*j.name == name) {
-        Some(job) => {
-            job.paused = paused;
-            registry.update_job(name, |i| i.paused = paused);
-            true
-        }
-        None => false,
-    }
-}
-
-async fn run_driver(
-    jobs: Vec<ScheduledJob>,
-    cancel: CancelToken,
+/// Mutable state owned by the single scheduler driver task.
+struct DriverState {
+    runtimes: Vec<JobRuntime>,
+    heap: BinaryHeap<Reverse<(Instant, usize)>>,
     executor: PoolExecutor,
     registry: ScheduledJobRegistry,
-    commands: SchedulerCommands,
-) {
-    let now = Instant::now();
-    let mut runtimes: Vec<JobRuntime> = Vec::with_capacity(jobs.len());
-    let mut heap: BinaryHeap<Reverse<(Instant, usize)>> = BinaryHeap::new();
-    let mut command_rx = commands.rx;
+    in_flight: InFlight,
+}
 
-    // Initial arming.
-    for job in jobs {
-        let idx = runtimes.len();
-        let (rearm, first): (Rearm, Option<Instant>) = match &job.schedule {
-            // Fires immediately, matching tokio interval's immediate first tick.
-            ScheduleConfig::Interval(period) => (
-                Rearm::Interval {
-                    period: period.get(),
-                    deadline: now,
-                },
-                Some(now),
-            ),
-            ScheduleConfig::IntervalWithDelay {
-                interval,
-                initial_delay,
-            } => {
-                // `initial_delay` is an unrestricted `Duration` (unlike the
-                // period, which is a `PositiveDuration`), so `now + delay` can
-                // overflow — here, during initial arming, OUTSIDE the tick
-                // factory's `catch_unwind` and before the drain exists. An
-                // unrepresentable first fire arms nothing: the job is exhausted
-                // from birth, exactly like a spent cron, and stays listed with
-                // `next_run: None` until someone `resume`s it.
-                match now.checked_add(*initial_delay) {
+impl DriverState {
+    fn new(
+        jobs: Vec<ScheduledJob>,
+        executor: PoolExecutor,
+        registry: ScheduledJobRegistry,
+    ) -> Self {
+        let now = Instant::now();
+        let mut runtimes: Vec<JobRuntime> = Vec::with_capacity(jobs.len());
+        let mut heap: BinaryHeap<Reverse<(Instant, usize)>> = BinaryHeap::new();
+
+        for job in jobs {
+            let idx = runtimes.len();
+            let (rearm, first): (Rearm, Option<Instant>) = match &job.schedule {
+                // Fires immediately, matching tokio interval's immediate first tick.
+                ScheduleConfig::Interval(period) => (
+                    Rearm::Interval {
+                        period: period.get(),
+                        deadline: now,
+                    },
+                    Some(now),
+                ),
+                ScheduleConfig::IntervalWithDelay {
+                    interval,
+                    initial_delay,
+                } => match now.checked_add(*initial_delay) {
                     Some(first) => (
                         Rearm::Interval {
                             period: interval.get(),
@@ -580,200 +412,334 @@ async fn run_driver(
                             None,
                         )
                     }
-                }
-            }
-            ScheduleConfig::Cron(expr) => match expr.parse::<cron::Schedule>() {
-                Ok(schedule) => {
-                    let first = cron_next_instant(&schedule);
-                    (Rearm::Cron(Box::new(schedule)), first)
-                }
-                Err(e) => {
-                    // Retire the job: log and skip without registering it.
-                    tracing::error!(task = %job.name, error = %e, "Invalid cron expression");
-                    continue;
-                }
-            },
-        };
+                },
+                ScheduleConfig::Cron(expr) => match expr.parse::<cron::Schedule>() {
+                    Ok(schedule) => {
+                        let first = cron_next_instant(&schedule);
+                        (Rearm::Cron(Box::new(schedule)), first)
+                    }
+                    Err(e) => {
+                        // Retire the job: log and skip without registering it.
+                        tracing::error!(task = %job.name, error = %e, "Invalid cron expression");
+                        continue;
+                    }
+                },
+            };
 
-        // Ensure the registry has an entry (idempotent: the plugin pre-registers
-        // metadata; direct `start_jobs` callers get an entry auto-created here).
-        registry.upsert(&job.name, &crate::format_schedule(&job.schedule));
-        if let Some(t) = first {
-            heap.push(Reverse((t, idx)));
-            registry.update_job(&job.name, |i| i.next_run = Some(instant_to_datetime(t)));
+            // Ensure the registry has an entry (idempotent: the plugin pre-registers
+            // metadata; direct `start_jobs` callers get an entry auto-created here).
+            registry.upsert(&job.name, &crate::format_schedule(&job.schedule));
+            if let Some(t) = first {
+                heap.push(Reverse((t, idx)));
+                registry.update_job(&job.name, |i| i.next_run = Some(instant_to_datetime(t)));
+            }
+            runtimes.push(JobRuntime {
+                name: job.name.into(),
+                run: job.run,
+                skip: job.skip,
+                rearm,
+                overlap: job.overlap,
+                paused: false,
+                in_flight: 0,
+                arm: if first.is_some() {
+                    ArmState::Deadline
+                } else {
+                    ArmState::Unarmed
+                },
+            });
         }
-        runtimes.push(JobRuntime {
-            name: job.name.into(),
-            run: job.run,
-            skip: job.skip,
-            rearm,
-            overlap: job.overlap,
-            paused: false,
-            in_flight: 0,
-            arm: if first.is_some() {
-                ArmState::Deadline
-            } else {
-                ArmState::Unarmed
-            },
+
+        Self {
+            runtimes,
+            heap,
+            executor,
+            registry,
+            in_flight: FuturesUnordered::new(),
+        }
+    }
+
+    /// Submit one tick of job `idx` to the pool and disable the job if its
+    /// tick factory panicked. `rearm` records whether the tick's completion
+    /// should re-arm the job (true only for `Skip` scheduled ticks).
+    fn submit_tick(&mut self, idx: usize, rearm: bool) -> Submission {
+        let start = Instant::now();
+        // `AssertUnwindSafe` is sound here for the same reason as the plugin
+        // shutdown cell: the closure borrows the job runtime and the registry
+        // *immutably* and returns owned values. Nothing the driver relies on is
+        // mutated inside the boundary, so a panic cannot leave the heap, the
+        // in-flight set or the per-job counters half-updated.
+        let built = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            build_tick(&self.runtimes[idx], &self.registry)
+        }));
+        let (fut, skipped_flag) = match built {
+            Ok(built) => built,
+            Err(payload) => {
+                // Same seam as a tick-body panic: one `r2e::panic` line + the
+                // app's `on_panic` hook (`PanicOrigin::Scheduled`). The warning
+                // only adds what the report cannot say — the job is now disabled.
+                self.executor
+                    .report_scheduled_panic(&self.runtimes[idx].name, payload.as_ref());
+                tracing::warn!(
+                    task = %self.runtimes[idx].name,
+                    "Scheduled tick factory panicked; disabling the job"
+                );
+                self.disable_after_factory_panic(idx);
+                return Submission::FactoryPanicked;
+            }
+        };
+        // Submitted with the task's name so the pool — the single reporter for a
+        // job panic — tags the report `PanicOrigin::Scheduled { task }` and emits
+        // the one `r2e::panic` line. The completion arm below only counts.
+        match self.executor.submit_scheduled(&self.runtimes[idx].name, fut) {
+            Ok(handle) => {
+                self.runtimes[idx].in_flight += 1;
+                // Skip-predicated jobs record last_run/run_count inside the tick
+                // (only when the body actually runs); plain jobs record at submit.
+                if skipped_flag.is_none() {
+                    self.registry.update_job(&self.runtimes[idx].name, |i| {
+                        i.last_run = Some(instant_to_datetime(start));
+                        i.run_count += 1;
+                    });
+                }
+                self.in_flight.push(Box::pin(async move {
+                    let res = handle.await;
+                    let skipped = skipped_flag.is_some_and(|f| f.load(Ordering::Relaxed));
+                    (idx, rearm, start.elapsed(), skipped, res)
+                }));
+                Submission::Submitted
+            }
+            Err(_) => {
+                tracing::info!("Executor shut down; stopping scheduler driver");
+                Submission::PoolClosed
+            }
+        }
+    }
+
+    /// Disable a job whose tick factory panicked (see `ScheduledJobInfo::paused`).
+    fn disable_after_factory_panic(&mut self, idx: usize) {
+        self.runtimes[idx].paused = true;
+        let unarmed = self.runtimes[idx].arm == ArmState::Unarmed;
+        let name = self.runtimes[idx].name.clone();
+        self.registry.update_job(&name, |i| {
+            i.paused = true;
+            i.panic_count += 1;
+            if unarmed {
+                i.next_run = None;
+            }
         });
     }
 
-    let count = runtimes.len();
+    /// Push a job's next deadline onto the heap and mirror it into the registry.
+    fn arm_next(&mut self, idx: usize, now: Instant) {
+        let job = &mut self.runtimes[idx];
+        let next = compute_next(&mut job.rearm, now, &job.name);
+        if let Some(t) = next {
+            self.heap.push(Reverse((t, idx)));
+        }
+        job.arm = if next.is_some() {
+            ArmState::Deadline
+        } else {
+            ArmState::Unarmed
+        };
+        self.registry.update_job(&job.name, |i| {
+            i.next_run = next.map(instant_to_datetime);
+        });
+    }
+
+    /// Put a job that has no live deadline back on the clock, starting from now.
+    fn rearm_from_now(&mut self, idx: usize) {
+        let now = Instant::now();
+        if let Rearm::Interval { deadline, .. } = &mut self.runtimes[idx].rearm {
+            *deadline = now;
+        }
+        self.arm_next(idx, now);
+    }
+
+    /// Set/clear a job's paused flag. Returns `false` for an unknown job.
+    fn set_paused(&mut self, name: &str, paused: bool) -> bool {
+        match self.runtimes.iter_mut().find(|j| &*j.name == name) {
+            Some(job) => {
+                job.paused = paused;
+                self.registry.update_job(name, |i| i.paused = paused);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// Process every due job on the heap. Returns `true` if the pool closed and
+    /// the driver must stop.
+    fn process_due(&mut self) -> bool {
+        let now = Instant::now();
+        while self.heap.peek().is_some_and(|Reverse((t, _))| *t <= now) {
+            let Reverse((_, idx)) = self.heap.pop().unwrap();
+            // Clearing `next_run` at the pop that spends the deadline is
+            // truthful on every continuation (during `build_tick` and on
+            // `PoolClosed`). Branches that keep the job on the clock republish
+            // immediately via `arm_next`.
+            self.runtimes[idx].arm = ArmState::Unarmed;
+            self.registry.update_job(&self.runtimes[idx].name, |i| {
+                i.next_run = None;
+            });
+
+            // Paused: advance cadence silently, never submit.
+            if self.runtimes[idx].paused {
+                self.arm_next(idx, now);
+                continue;
+            }
+
+            match self.runtimes[idx].overlap {
+                // Re-arm at fire time, then submit (completion won't re-arm).
+                OverlapPolicy::Concurrent => {
+                    self.arm_next(idx, now);
+                    if matches!(self.submit_tick(idx, false), Submission::PoolClosed) {
+                        return true;
+                    }
+                }
+                OverlapPolicy::Skip => {
+                    if self.runtimes[idx].in_flight > 0 {
+                        // An out-of-band (trigger-now) tick is still running:
+                        // skip this cadence tick but keep the schedule advancing.
+                        self.arm_next(idx, now);
+                    } else {
+                        match self.submit_tick(idx, true) {
+                            Submission::Submitted => {
+                                self.runtimes[idx].arm = ArmState::PendingRearm;
+                            }
+                            Submission::PoolClosed => return true,
+                            Submission::FactoryPanicked => {}
+                        }
+                    }
+                }
+            }
+        }
+        false
+    }
+
+    /// Record a completed tick and re-arm if needed.
+    fn on_tick_complete(
+        &mut self,
+        idx: usize,
+        rearm: bool,
+        elapsed: Duration,
+        skipped: bool,
+        res: Result<(), JoinError>,
+    ) {
+        let panicked = res.as_ref().err().is_some_and(JoinError::is_panic);
+        self.runtimes[idx].in_flight = self.runtimes[idx].in_flight.saturating_sub(1);
+        self.registry.update_job(&self.runtimes[idx].name, |i| {
+            if !skipped {
+                i.last_duration = Some(elapsed);
+            }
+            if panicked {
+                i.panic_count += 1;
+            }
+        });
+        if rearm {
+            self.arm_next(idx, Instant::now());
+        }
+    }
+
+    /// Apply a runtime command. Returns `true` if `TriggerNow` found the pool
+    /// closed and the driver must stop.
+    fn handle_command(&mut self, cmd: Command) -> bool {
+        match cmd {
+            Command::Pause { name, reply } => {
+                let ok = self.set_paused(&name, true);
+                let _ = reply.send(ok);
+                false
+            }
+            Command::Resume { name, reply } => {
+                // Three states, three answers (`Deadline` -> true,
+                // `PendingRearm` -> probe clone, `Unarmed` -> rearm_from_now).
+                let ok = match self.runtimes.iter().position(|j| *j.name == *name) {
+                    None => false,
+                    Some(idx) => {
+                        self.set_paused(&name, false);
+                        match self.runtimes[idx].arm {
+                            ArmState::Deadline => true,
+                            ArmState::PendingRearm => {
+                                let mut probe = self.runtimes[idx].rearm.clone();
+                                compute_next(&mut probe, Instant::now(), &name).is_some()
+                            }
+                            ArmState::Unarmed => {
+                                self.rearm_from_now(idx);
+                                self.runtimes[idx].arm == ArmState::Deadline
+                            }
+                        }
+                    }
+                };
+                let _ = reply.send(ok);
+                false
+            }
+            Command::TriggerNow { name, reply } => {
+                let mut pool_closed = false;
+                let ok = match self.runtimes.iter().position(|j| *j.name == *name) {
+                    None => false,
+                    Some(idx)
+                        if matches!(self.runtimes[idx].overlap, OverlapPolicy::Skip)
+                            && self.runtimes[idx].in_flight > 0 =>
+                    {
+                        false
+                    }
+                    Some(idx) => match self.submit_tick(idx, false) {
+                        Submission::Submitted => true,
+                        Submission::PoolClosed => {
+                            pool_closed = true;
+                            false
+                        }
+                        Submission::FactoryPanicked => false,
+                    },
+                };
+                let _ = reply.send(ok);
+                pool_closed
+            }
+        }
+    }
+
+    fn clear_next_runs(&self) {
+        for job in &self.runtimes {
+            self.registry.update_job(&job.name, |i| {
+                i.next_run = None;
+            });
+        }
+    }
+}
+
+async fn run_driver(
+    jobs: Vec<ScheduledJob>,
+    cancel: CancelToken,
+    executor: PoolExecutor,
+    registry: ScheduledJobRegistry,
+    commands: SchedulerCommands,
+) {
+    let mut state = DriverState::new(jobs, executor, registry);
+    let mut command_rx = commands.rx;
+    let count = state.runtimes.len();
     tracing::info!(count, "Scheduler driver started");
 
-    let mut in_flight: InFlight = FuturesUnordered::new();
-
-    // Labelled: the executor-rejection arms live inside the inner `while heap`
-    // loop and must leave the DRIVER, not just that loop — and they must leave
-    // it through the drain below like every other exit. There is exactly one
-    // way out of this loop, and it is a `break 'driver`.
+    // There is exactly one way out of this loop, and it is a `break 'driver`,
+    // so every exit (cancellation or closed pool) runs the common drain below.
     'driver: loop {
-        let next_deadline = heap.peek().map(|Reverse((t, _))| *t);
+        let next_deadline = state.heap.peek().map(|Reverse((t, _))| *t);
 
         rt::select! {
-            // `biased`: arms are polled top-down, and CANCELLATION IS FIRST.
-            // With the default random order, a command that arrived before the
-            // token was cancelled could win the poll against an already
-            // cancelled token and `TriggerNow` would submit brand-new work into
-            // a shutdown that is already under way — replying `true` in direct
-            // contradiction of the handle's documented contract. The check is a
-            // flag read, so the priority costs nothing.
-            //
-            // Priority does not starve the other arms: the deadline arm only
-            // becomes ready when time passes (and its body re-arms every job it
-            // drains, pushing the next deadline into the future), tick
-            // completions and commands are edge-triggered.
+            // `biased`: cancellation is polled first so a queued command cannot
+            // start brand-new work after cancellation has fired.
             biased;
 
-            // 0. Cancellation: stop arming, then wait out the ticks already in
-            //    flight (below).
             _ = cancel.cancelled() => {
                 break 'driver;
             }
-            // 1. The earliest deadline is reached: process every due job.
             _ = wait_until(next_deadline) => {
-                // Defense in depth: cancellation observed between the timer
-                // firing and this body means "no new work", even though the
-                // biased order above already makes this unreachable.
-                if cancel.is_cancelled() {
+                if cancel.is_cancelled() || state.process_due() {
                     break 'driver;
                 }
-                let now = Instant::now();
-                while heap.peek().is_some_and(|Reverse((t, _))| *t <= now) {
-                    let Reverse((_, idx)) = heap.pop().unwrap();
-                    // The entry is consumed. Each branch below either re-arms
-                    // (`arm_next`) or records that a pending tick completion
-                    // will; anything that does neither leaves the job unarmed
-                    // and therefore revivable by `Resume`.
-                    //
-                    // Clearing `next_run` HERE, at the pop that spends the
-                    // deadline, is the only ordering that is truthful on every
-                    // continuation: from this instant the job holds no armed
-                    // deadline, so `None` is correct during tick construction
-                    // (`build_tick` runs synchronously but is observable from
-                    // other threads through `ScheduledJobRegistry::job()`) and
-                    // for every `Submission` outcome — including `PoolClosed`,
-                    // which leaves through `break 'driver` and would otherwise
-                    // strand the spent instant in telemetry forever. Branches
-                    // that keep the job on the clock (paused, `Concurrent`,
-                    // skip-because-OOB) republish in their very next statement
-                    // via `arm_next`; the resulting `None` window is a few
-                    // microseconds wide and, while it lasts, accurate.
-                    runtimes[idx].arm = ArmState::Unarmed;
-                    registry.update_job(&runtimes[idx].name, |i| {
-                        i.next_run = None;
-                    });
-
-                    // Paused: advance cadence silently, never submit.
-                    if runtimes[idx].paused {
-                        arm_next(idx, &mut runtimes, &mut heap, &registry, now);
-                        continue;
-                    }
-
-                    match runtimes[idx].overlap {
-                        // Re-arm at fire time, then submit (completion won't re-arm).
-                        OverlapPolicy::Concurrent => {
-                            arm_next(idx, &mut runtimes, &mut heap, &registry, now);
-                            match submit_tick(idx, false, &mut runtimes, &executor, &mut in_flight, &registry) {
-                                Submission::Submitted => {}
-                                Submission::PoolClosed => {
-                                    // The pool is closed: nothing can run
-                                    // anymore. Leave through the common drain —
-                                    // ticks already in flight still own the
-                                    // graph.
-                                    tracing::info!("Executor shut down; stopping scheduler driver");
-                                    break 'driver;
-                                }
-                                // One job's construction is broken; the others
-                                // are not. Keep driving.
-                                Submission::FactoryPanicked => {
-                                    disable_after_factory_panic(idx, &mut runtimes, &registry);
-                                }
-                            }
-                        }
-                        OverlapPolicy::Skip => {
-                            if runtimes[idx].in_flight > 0 {
-                                // An out-of-band (trigger-now) tick is still
-                                // running: skip this cadence tick but keep the
-                                // schedule advancing so the job fires again.
-                                arm_next(idx, &mut runtimes, &mut heap, &registry, now);
-                            } else {
-                                match submit_tick(idx, true, &mut runtimes, &executor, &mut in_flight, &registry) {
-                                    // Armed by proxy: this tick's completion
-                                    // re-arms the job, so `Resume` must not
-                                    // push a competing entry meanwhile. The
-                                    // deadline itself is spent — the job holds
-                                    // none while its tick runs, and the pop
-                                    // above already cleared `next_run` to say
-                                    // so. Completion republishes.
-                                    Submission::Submitted => {
-                                        runtimes[idx].arm = ArmState::PendingRearm;
-                                    }
-                                    Submission::PoolClosed => {
-                                        tracing::info!("Executor shut down; stopping scheduler driver");
-                                        break 'driver;
-                                    }
-                                    // Not re-armed: a `Skip` job re-arms on tick
-                                    // completion, and there is no tick. Paused
-                                    // *and* off the heap = fully disabled.
-                                    Submission::FactoryPanicked => {
-                                        disable_after_factory_panic(idx, &mut runtimes, &registry);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
             }
-            // 2. A tick finished: update stats and (for Skip scheduled ticks) re-arm.
-            Some((idx, rearm, elapsed, skipped, res)) = in_flight.next(), if !in_flight.is_empty() => {
-                // A panicking tick was already reported (one `r2e::panic` line
-                // + the `on_panic` hook, origin `Scheduled`) by the executor
-                // pool that ran it — here it is only counted.
-                let panicked = res.as_ref().err().is_some_and(JoinError::is_panic);
-                runtimes[idx].in_flight = runtimes[idx].in_flight.saturating_sub(1);
-                registry.update_job(&runtimes[idx].name, |i| {
-                    // A predicate-skipped tick never ran its body: keep the
-                    // previous body duration instead of the predicate's.
-                    if !skipped {
-                        i.last_duration = Some(elapsed);
-                    }
-                    if panicked {
-                        i.panic_count += 1;
-                    }
-                });
-                if rearm {
-                    let now = Instant::now();
-                    arm_next(idx, &mut runtimes, &mut heap, &registry, now);
-                }
+            Some((idx, rearm, elapsed, skipped, res)) = state.in_flight.next(), if !state.in_flight.is_empty() => {
+                state.on_tick_complete(idx, rearm, elapsed, skipped, res);
             }
-            // 3. A runtime command arrived (or the channel closed → park the branch).
             cmd = next_command(&mut command_rx) => {
-                // Second half of the same guarantee as `biased` above: a command
-                // that somehow reached this arm after cancellation is answered
-                // `false` and applied to nothing. `TriggerNow` in particular must
-                // never arm new work once shutdown started; refusing here means
-                // liveness does not depend on poll order alone.
                 if cancel.is_cancelled() {
                     match cmd {
                         Some(Command::Pause { reply, .. })
@@ -786,95 +752,8 @@ async fn run_driver(
                     continue 'driver;
                 }
                 match cmd {
-                    Some(Command::Pause { name, reply }) => {
-                        let ok = set_paused(&name, true, &mut runtimes, &registry);
-                        let _ = reply.send(ok);
-                    }
-                    Some(Command::Resume { name, reply }) => {
-                        // THE CONTRACT: a paused job never fires; `resume`
-                        // replies `true` iff the job can fire again, as far as
-                        // the driver can tell when the command is handled.
-                        // Three states, three answers:
-                        //
-                        // - `Deadline` — a live heap entry (the ordinary
-                        //   pause → resume, and a `Concurrent`/trigger-now
-                        //   factory panic, which disables the job *after* the
-                        //   cadence entry was pushed). Kept as is: `true`.
-                        // - `PendingRearm` — a `Skip` tick in flight will
-                        //   re-arm on completion, but only if the schedule
-                        //   still yields a fire then. Pushing a deadline now
-                        //   would double-arm (and could overlap the running
-                        //   tick), so instead the schedule is PROBED on a clone
-                        //   of the re-arm state: `Some` → `true`, exhausted →
-                        //   `false`. The probe is a snapshot, not a promise: a
-                        //   cron's last slot can pass between here and the
-                        //   completion, and no implementation can rule that
-                        //   out. The end state stays honest either way — the
-                        //   completion's `arm_next` leaves the job `Unarmed`
-                        //   with `next_run: None`.
-                        // - `Unarmed` — re-arm from now (interval: now+period,
-                        //   cron: next matching slot) and report the outcome. A
-                        //   schedule that can never fire again stays unarmed:
-                        //   the paused flag is cleared, the reply is `false`.
-                        let ok = match runtimes.iter().position(|j| *j.name == *name) {
-                            None => false,
-                            Some(idx) => {
-                                set_paused(&name, false, &mut runtimes, &registry);
-                                match runtimes[idx].arm {
-                                    ArmState::Deadline => true,
-                                    ArmState::PendingRearm => {
-                                        let mut probe = runtimes[idx].rearm.clone();
-                                        compute_next(&mut probe, Instant::now(), &name).is_some()
-                                    }
-                                    ArmState::Unarmed => {
-                                        rearm_from_now(idx, &mut runtimes, &mut heap, &registry);
-                                        runtimes[idx].arm == ArmState::Deadline
-                                    }
-                                }
-                            }
-                        };
-                        let _ = reply.send(ok);
-                    }
-                    Some(Command::TriggerNow { name, reply }) => {
-                        // Set when the submission found the pool closed: the
-                        // caller is answered FIRST (a dropped reply sender
-                        // would read as `false` anyway, but the contract is an
-                        // explicit answer), then the driver leaves through the
-                        // common drain.
-                        let mut pool_closed = false;
-                        let ok = match runtimes.iter().position(|j| *j.name == *name) {
-                            None => false,
-                            // A Skip job already running refuses the extra tick.
-                            Some(idx)
-                                if matches!(runtimes[idx].overlap, OverlapPolicy::Skip)
-                                    && runtimes[idx].in_flight > 0 =>
-                            {
-                                false
-                            }
-                            // OOB tick never re-arms; the regular heap entry is untouched.
-                            Some(idx) => match submit_tick(
-                                idx, false, &mut runtimes, &executor, &mut in_flight, &registry,
-                            ) {
-                                Submission::Submitted => true,
-                                // Terminal, like every other submission site: a
-                                // closed pool means nothing can ever run again.
-                                // Waiting for a cadence fire to discover it is
-                                // not enough — every job may be paused or
-                                // exhausted, and the driver would park forever
-                                // holding the bean graph alive.
-                                Submission::PoolClosed => {
-                                    pool_closed = true;
-                                    false
-                                }
-                                Submission::FactoryPanicked => {
-                                    disable_after_factory_panic(idx, &mut runtimes, &registry);
-                                    false
-                                }
-                            },
-                        };
-                        let _ = reply.send(ok);
-                        if pool_closed {
-                            tracing::info!("Executor shut down; stopping scheduler driver");
+                    Some(cmd) => {
+                        if state.handle_command(cmd) {
                             break 'driver;
                         }
                     }
@@ -885,50 +764,18 @@ async fn run_driver(
         }
     }
 
-    // Close the command channel BEFORE draining. During the drain the driver no
-    // longer polls commands, but `SchedulerHandle::{pause,resume,trigger_now}`
-    // enqueue and then await a oneshot REPLY: a tick body that calls one while
-    // it is itself being drained would wait for a driver that is waiting for
-    // it — a deadlock bounded only by `shutdown_grace_period`, after which
-    // `run()` returns with a graph-owning task still alive. Dropping the
-    // receiver makes both halves fail fast instead: an enqueued command's reply
-    // sender is dropped (the awaited oneshot resolves to `Err` → `false`) and a
-    // new send hits a closed channel (→ `false`). Commands are no-ops from here
-    // on by design — the schedule is over.
+    // Close the command channel BEFORE draining so any tick calling a handle
+    // method during drain fails fast instead of deadlocking.
     drop(command_rx.take());
 
-    // Ticks already submitted are NOT aborted — and the driver does not return
-    // until they are done. That matters beyond tidiness: the driver runs as a
-    // tracked task, so while it is alive the bean graph is alive; a tick body
-    // resolving a `GraphHandle` (a tenant-cascade `#[scheduled]` method, say)
-    // would otherwise be the one piece of scheduler work still running with
-    // nobody keeping the graph up — the executor's own pool drain only covers
-    // it on a clean shutdown, not on an aborted boot.
-    //
-    // Per-job stats are deliberately not updated here: the schedule is over,
-    // and `run_count`/`last_run` for a tick that outlived cancellation would be
-    // read by nobody. On a clean shutdown this loop is already empty — the
-    // executor drained the pool before the framework joined this task.
-    if !in_flight.is_empty() {
+    if !state.in_flight.is_empty() {
         tracing::debug!(
-            count = in_flight.len(),
+            count = state.in_flight.len(),
             "Draining in-flight scheduled ticks"
         );
-        while in_flight.next().await.is_some() {}
+        while state.in_flight.next().await.is_some() {}
     }
 
-    // The driver is the only thing that can fire a deadline, and it is about to
-    // return. Every entry left on the heap — cancellation cut the loop, or a
-    // closed pool did — is a fire that will not happen, so publishing it would
-    // be the same staleness as an unpopped spent instant, only wider. Decision:
-    // clear ALL of them on the way out, which makes the rule global and
-    // driver-scoped: `next_run` is `Some` only while a live driver holds that
-    // deadline; once the scheduler has stopped, every job reads `None`.
-    for job in &runtimes {
-        registry.update_job(&job.name, |i| {
-            i.next_run = None;
-        });
-    }
-
+    state.clear_next_runs();
     tracing::info!(count, "Scheduler driver stopped");
 }

@@ -4,6 +4,7 @@ use testcontainers::core::wait::HttpWaitStrategy;
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::{GenericImage, ImageExt};
 
+use crate::common;
 use crate::service::{DevService, DevServiceSpec};
 
 /// Default image tag. Pinned so the shared-container fingerprint stays stable
@@ -248,19 +249,12 @@ impl DevKeycloak {
 
     async fn token(&self, realm: &str, form: &[(&str, &str)]) -> String {
         let url = format!("{}/realms/{realm}/protocol/openid-connect/token", self.base_url);
-        let response = self
-            .client
-            .post(&url)
-            .timeout(Duration::from_secs(10))
-            .form(form)
-            .send()
-            .await
-            .unwrap_or_else(|e| panic!("Keycloak token request to {url} failed: {e}"));
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            panic!("Keycloak token request to {url} returned {status}: {text}");
-        }
+        let text = common::send_checked_post(
+            "Keycloak token request",
+            &url,
+            self.client.post(&url).form(form),
+        )
+        .await;
         let doc: serde_json::Value = text
             .parse()
             .unwrap_or_else(|e| panic!("Keycloak token response is not JSON: {e}"));

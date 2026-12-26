@@ -196,14 +196,3 @@ fn existing_socket(path: PathBuf, source: &str) -> Result<PathBuf, String> {
         ))
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn protocol_filter_has_the_expected_shape() {
-        let filter = format!("label={}={}\n", common::SCOPE_LABEL, "abc123");
-        assert_eq!(filter, "label=dev.r2e.devservices.scope=abc123\n");
-    }
-}

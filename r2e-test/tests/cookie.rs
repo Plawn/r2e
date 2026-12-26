@@ -134,3 +134,18 @@ fn test_cookies_returns_raw_headers_in_order() {
     assert_eq!(resp.cookies(), vec!["a=1; Path=/", "b=2; Secure"]);
     assert!(cookie_response(&[]).cookies().is_empty());
 }
+
+
+#[test]
+fn test_parse_cookie_preserves_path_and_domain_case() {
+    let resp = cookie_response(&[
+        "session=abc; Path=/Admin/Dashboard; Domain=Auth.Example.COM; Expires=Wed, 21 Oct 2030 07:28:00 GMT",
+    ]);
+    let c = resp.set_cookie("session").unwrap();
+    assert_eq!(c.path.as_deref(), Some("/Admin/Dashboard"));
+    assert_eq!(c.domain.as_deref(), Some("Auth.Example.COM"));
+    assert_eq!(
+        c.expires.as_deref(),
+        Some("Wed, 21 Oct 2030 07:28:00 GMT")
+    );
+}

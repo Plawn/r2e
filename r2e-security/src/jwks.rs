@@ -162,7 +162,8 @@ impl CachedJwk {
 /// Construction failures are retained as validation errors so a malformed key
 /// keeps the same request-time behavior as before instead of silently becoming
 /// an unknown `kid` or invalidating every other key in the JWKS response.
-struct CachedKey {
+#[doc(hidden)]
+pub struct CachedKey {
     kty: String,
     alg: Option<String>,
     key_use: Option<String>,
@@ -171,7 +172,8 @@ struct CachedKey {
 }
 
 impl CachedKey {
-    fn new(jwk: CachedJwk) -> Self {
+    #[doc(hidden)]
+    pub fn new(jwk: CachedJwk) -> Self {
         let decoding_key = jwk
             .to_decoding_key()
             .map(Arc::new)
@@ -186,7 +188,8 @@ impl CachedKey {
         }
     }
 
-    fn decoding_key_checked(
+    #[doc(hidden)]
+    pub fn decoding_key_checked(
         &self,
         algorithm: Algorithm,
     ) -> Result<Arc<DecodingKey>, SecurityError> {
@@ -579,29 +582,5 @@ pub fn can_use_stale(last_refresh: Option<Instant>, ttl: Duration, max_stale: Du
     match last_refresh {
         None => false,
         Some(ts) => ts.elapsed() <= ttl.saturating_add(max_stale),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cached_key_reuses_prebuilt_decoding_key() {
-        let cached = CachedKey::new(CachedJwk {
-            kty: "RSA".into(),
-            alg: Some("RS256".into()),
-            key_use: Some("sig".into()),
-            key_ops: Some(vec!["verify".into()]),
-            n: Some("AQ".into()),
-            e: Some("AQAB".into()),
-            x: None,
-            y: None,
-        });
-
-        let first = cached.decoding_key_checked(Algorithm::RS256).unwrap();
-        let second = cached.decoding_key_checked(Algorithm::RS256).unwrap();
-
-        assert!(Arc::ptr_eq(&first, &second));
     }
 }

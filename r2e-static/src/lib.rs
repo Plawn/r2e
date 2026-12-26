@@ -34,29 +34,20 @@
 //!     .build())
 //! ```
 
+mod protocol;
+
 use std::borrow::Cow;
 use std::sync::Arc;
 
 use r2e_core::http::header::{
-    HeaderMap, ACCEPT_ENCODING, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_ENCODING, CONTENT_LENGTH,
-    CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE, VARY,
+    HeaderMap, HeaderValue, ACCEPT_ENCODING, ACCEPT_RANGES, CACHE_CONTROL, CONTENT_ENCODING,
+    CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG, IF_NONE_MATCH, RANGE, VARY,
 };
 use r2e_core::http::response::IntoResponse;
 use r2e_core::http::{Body, Response, StatusCode};
 pub use rust_embed;
 
-// ── Fast hex encoding ──────────────────────────────────────────────────────
-
-const HEX_LUT: &[u8; 16] = b"0123456789abcdef";
-
-fn bytes_to_hex(bytes: &[u8]) -> String {
-    let mut hex = String::with_capacity(bytes.len() * 2);
-    for &b in bytes {
-        hex.push(HEX_LUT[(b >> 4) as usize] as char);
-        hex.push(HEX_LUT[(b & 0xf) as usize] as char);
-    }
-    hex
-}
+use protocol::{accepts_encoding, bytes_to_hex, etag_matches, parse_byte_range};
 
 // ── File server abstraction ────────────────────────────────────────────────
 
@@ -86,81 +77,6 @@ impl<E: rust_embed::Embed + Send + Sync + 'static> FileServer for EmbedAdapter<E
             hash,
         })
     }
-}
-
-// ── Range parsing ──────────────────────────────────────────────────────────
-
-struct ByteRange {
-    start: u64,
-    end_inclusive: u64,
-}
-
-fn parse_byte_range(header_val: &str, file_size: u64) -> Option<ByteRange> {
-    let s = header_val.strip_prefix("bytes=")?;
-    if s.contains(',') || file_size == 0 {
-        return None;
-    }
-
-    if let Some(suffix) = s.strip_prefix('-') {
-        let n: u64 = suffix.parse().ok()?;
-        if n == 0 || n > file_size {
-            return None;
-        }
-        Some(ByteRange {
-            start: file_size - n,
-            end_inclusive: file_size - 1,
-        })
-    } else if s.ends_with('-') {
-        let start: u64 = s.trim_end_matches('-').parse().ok()?;
-        if start >= file_size {
-            return None;
-        }
-        Some(ByteRange {
-            start,
-            end_inclusive: file_size - 1,
-        })
-    } else {
-        let (start_str, end_str) = s.split_once('-')?;
-        let start: u64 = start_str.parse().ok()?;
-        let end: u64 = end_str.parse().ok()?;
-        if start > end || start >= file_size {
-            return None;
-        }
-        Some(ByteRange {
-            start,
-            end_inclusive: end.min(file_size - 1),
-        })
-    }
-}
-
-// ── Encoding / ETag helpers ────────────────────────────────────────────────
-
-fn accepts_encoding(accept: &str, encoding: &str) -> bool {
-    accept.split(',').any(|part| {
-        let mut iter = part.split(';');
-        let name = iter.next().unwrap_or("").trim();
-        let matches = name.eq_ignore_ascii_case(encoding) || name == "*";
-        if !matches {
-            return false;
-        }
-        for param in iter {
-            let param = param.trim();
-            if let Some(q) = param.strip_prefix("q=")
-                && let Ok(val) = q.trim().parse::<f32>()
-            {
-                return val > 0.0;
-            }
-        }
-        true
-    })
-}
-
-fn etag_matches(if_none_match: &str, etag: &str) -> bool {
-    if_none_match.split(',').any(|candidate| {
-        let trimmed = candidate.trim();
-        let val = trimmed.strip_prefix("W/").unwrap_or(trimmed);
-        val == etag
-    })
 }
 
 // ── Configuration & Builder ────────────────────────────────────────────────
@@ -389,6 +305,24 @@ impl StaticFileHandler {
         self.file_server.get_file(path).map(|f| (f, None))
     }
 
+    /// Attach headers shared across 304, 206, and 200 static responses.
+    fn apply_common_headers(
+        &self,
+        mut response: Response,
+        cache_control: &str,
+        etag: Option<&str>,
+    ) -> Response {
+        let headers = response.headers_mut();
+        headers.insert(CACHE_CONTROL, HeaderValue::from_str(cache_control).unwrap());
+        if let Some(etag_val) = etag {
+            headers.insert(ETAG, HeaderValue::from_str(etag_val).unwrap());
+        }
+        if self.config.compression {
+            headers.insert(VARY, HeaderValue::from_static("Accept-Encoding"));
+        }
+        response
+    }
+
     fn try_serve_file(
         &self,
         path: &str,
@@ -421,14 +355,12 @@ impl StaticFileHandler {
             && let Ok(inm_str) = inm.to_str()
             && (inm_str == "*" || etag_matches(inm_str, etag_val))
         {
-            let mut builder = Response::builder()
+            let response = Response::builder()
                 .status(StatusCode::NOT_MODIFIED)
-                .header(ETAG, etag_val.as_str())
-                .header(CACHE_CONTROL, cache_control);
-            if self.config.compression {
-                builder = builder.header(VARY, "Accept-Encoding");
-            }
-            return Some(builder.body(Body::empty()).unwrap().into_response());
+                .body(Body::empty())
+                .unwrap()
+                .into_response();
+            return Some(self.apply_common_headers(response, cache_control, Some(etag_val)));
         }
 
         let data_len = file.data.len() as u64;
@@ -447,20 +379,16 @@ impl StaticFileHandler {
                         "bytes {}-{}/{}",
                         range.start, range.end_inclusive, data_len,
                     );
-                    let mut builder = Response::builder()
+                    let response = Response::builder()
                         .status(StatusCode::PARTIAL_CONTENT)
                         .header(CONTENT_TYPE, &mime)
                         .header(CONTENT_LENGTH, slice.len().to_string())
                         .header(CONTENT_RANGE, content_range)
                         .header(ACCEPT_RANGES, "bytes")
-                        .header(CACHE_CONTROL, cache_control);
-                    if let Some(ref etag_val) = etag {
-                        builder = builder.header(ETAG, etag_val.as_str());
-                    }
-                    if self.config.compression {
-                        builder = builder.header(VARY, "Accept-Encoding");
-                    }
-                    builder.body(Body::from(slice)).unwrap().into_response()
+                        .body(Body::from(slice))
+                        .unwrap()
+                        .into_response();
+                    self.apply_common_headers(response, cache_control, etag.as_deref())
                 }
                 None => range_not_satisfiable(data_len),
             });
@@ -470,26 +398,18 @@ impl StaticFileHandler {
         let mut builder = Response::builder()
             .status(StatusCode::OK)
             .header(CONTENT_TYPE, mime)
-            .header(CONTENT_LENGTH, data_len.to_string())
-            .header(CACHE_CONTROL, cache_control);
+            .header(CONTENT_LENGTH, data_len.to_string());
 
         if encoding.is_none() {
             builder = builder.header(ACCEPT_RANGES, "bytes");
-        }
-
-        if let Some(ref etag_val) = etag {
-            builder = builder.header(ETAG, etag_val.as_str());
         }
 
         if let Some(enc) = encoding {
             builder = builder.header(CONTENT_ENCODING, enc);
         }
 
-        if self.config.compression {
-            builder = builder.header(VARY, "Accept-Encoding");
-        }
-
-        Some(builder.body(Body::from(file.data)).unwrap().into_response())
+        let response = builder.body(Body::from(file.data)).unwrap().into_response();
+        Some(self.apply_common_headers(response, cache_control, etag.as_deref()))
     }
 }
 

@@ -16,7 +16,8 @@ use crate::inner::KafkaInner;
 
 /// Short retention for instance-private reply topics. These topics are unique
 /// per bus lifetime and would otherwise accumulate after restarts.
-pub(crate) const REPLY_TOPIC_RETENTION_MS: &str = "300000";
+#[doc(hidden)]
+pub const REPLY_TOPIC_RETENTION_MS: &str = "300000";
 
 /// Builder for [`KafkaEventBus`].
 ///
@@ -140,7 +141,8 @@ pub(crate) async fn ensure_topic_exists(
     }
 }
 
-fn topic_definition<'a>(
+#[doc(hidden)]
+pub fn topic_definition<'a>(
     config: &KafkaConfig,
     topic_name: &'a str,
     retention_ms: Option<&'a str>,
@@ -154,21 +156,4 @@ fn topic_definition<'a>(
         topic = topic.set("retention.ms", retention_ms);
     }
     topic
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn reply_topic_retention_is_short() {
-        let config = KafkaConfig::default();
-        let topic = topic_definition(
-            &config,
-            "r2e.replies.instance",
-            Some(REPLY_TOPIC_RETENTION_MS),
-        );
-
-        assert_eq!(topic.config, vec![("retention.ms", "300000")]);
-    }
 }

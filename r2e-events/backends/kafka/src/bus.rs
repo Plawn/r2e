@@ -46,14 +46,15 @@ pub(crate) type SharedTracker = Arc<std::sync::Mutex<KafkaProgress>>;
 /// Completion keys carry the epoch observed at receive time, preventing a slow
 /// handler from an old assignment from acknowledging a redelivery after a
 /// revoke/reassign cycle.
-pub(crate) struct KafkaProgress {
+#[doc(hidden)]
+pub struct KafkaProgress {
     tracker: WatermarkTracker<i32, i64>,
     epochs: HashMap<i32, u64>,
     next_epoch: u64,
 }
 
 impl KafkaProgress {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             tracker: WatermarkTracker::new(),
             epochs: HashMap::new(),
@@ -67,17 +68,17 @@ impl KafkaProgress {
         epoch
     }
 
-    pub(crate) fn assign(&mut self, partition: i32) {
+    pub fn assign(&mut self, partition: i32) {
         let epoch = self.fresh_epoch();
         self.epochs.insert(partition, epoch);
     }
 
-    pub(crate) fn revoke(&mut self, partition: i32) {
+    pub fn revoke(&mut self, partition: i32) {
         self.epochs.remove(&partition);
         self.tracker.remove_partition(&partition);
     }
 
-    pub(crate) fn on_receive(&mut self, partition: i32, offset: i64) -> u64 {
+    pub fn on_receive(&mut self, partition: i32, offset: i64) -> u64 {
         let epoch = match self.epochs.get(&partition).copied() {
             Some(epoch) => epoch,
             None => {
@@ -90,14 +91,14 @@ impl KafkaProgress {
         epoch
     }
 
-    pub(crate) fn on_ack(&mut self, epoch: u64, partition: i32, offset: i64) -> Option<i64> {
+    pub fn on_ack(&mut self, epoch: u64, partition: i32, offset: i64) -> Option<i64> {
         if self.epochs.get(&partition).copied() != Some(epoch) {
             return None;
         }
         self.tracker.on_ack(partition, offset)
     }
 
-    pub(crate) fn on_nack(&mut self, epoch: u64, partition: i32, offset: i64) -> bool {
+    pub fn on_nack(&mut self, epoch: u64, partition: i32, offset: i64) -> bool {
         if self.epochs.get(&partition).copied() != Some(epoch) {
             return false;
         }
@@ -952,37 +953,4 @@ pub(crate) fn kafka_header_pairs(
 /// Extract `EventMetadata` from Kafka message headers.
 fn extract_metadata_from_kafka(msg: &rdkafka::message::BorrowedMessage<'_>) -> EventMetadata {
     decode_metadata(kafka_header_pairs(msg).into_iter())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::KafkaProgress;
-
-    #[test]
-    fn stale_completion_cannot_ack_reassigned_delivery() {
-        let mut progress = KafkaProgress::new();
-        progress.assign(0);
-        let old_epoch = progress.on_receive(0, 42);
-
-        progress.revoke(0);
-        progress.assign(0);
-        let new_epoch = progress.on_receive(0, 42);
-
-        assert_ne!(old_epoch, new_epoch);
-        assert_eq!(progress.on_ack(old_epoch, 0, 42), None);
-        assert_eq!(progress.on_ack(new_epoch, 0, 42), Some(42));
-    }
-
-    #[test]
-    fn stale_nack_cannot_pin_reassigned_partition() {
-        let mut progress = KafkaProgress::new();
-        progress.assign(0);
-        let old_epoch = progress.on_receive(0, 7);
-        progress.revoke(0);
-        progress.assign(0);
-        let new_epoch = progress.on_receive(0, 7);
-
-        assert!(!progress.on_nack(old_epoch, 0, 7));
-        assert_eq!(progress.on_ack(new_epoch, 0, 7), Some(7));
-    }
 }

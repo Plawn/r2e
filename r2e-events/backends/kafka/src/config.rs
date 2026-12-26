@@ -369,21 +369,3 @@ impl KafkaConfigBuilder {
         self.config
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn offset_semantics_cannot_be_overridden() {
-        let config = KafkaConfig::builder()
-            .enable_auto_commit(false)
-            .override_config("enable.auto.commit", "true")
-            .override_config("enable.auto.offset.store", "true")
-            .build()
-            .to_consumer_client_config();
-
-        assert_eq!(config.get("enable.auto.commit"), Some("false"));
-        assert_eq!(config.get("enable.auto.offset.store"), Some("false"));
-    }
-}

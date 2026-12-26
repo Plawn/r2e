@@ -187,3 +187,32 @@ fn resolve_target_dir_falls_back_to_project_target() {
     fs::write(temp.path().join("Cargo.toml"), "not a manifest").unwrap();
     assert_eq!(resolve_target_dir(temp.path()), temp.path().join("target"));
 }
+
+
+#[test]
+fn features_always_include_dev_reload_once() {
+    assert_eq!(
+        r2e_cli::commands::dev::merged_features(vec!["openapi".into(), "dev-reload".into()]),
+        "dev-reload,openapi"
+    );
+}
+
+#[test]
+fn snapshot_detects_cold_file_changes_and_creation() {
+    let temp = tempfile::tempdir().unwrap();
+    fs::create_dir_all(temp.path().join("src")).unwrap();
+    fs::write(temp.path().join("Cargo.toml"), "[package]\n").unwrap();
+
+    let before = r2e_cli::commands::dev::ColdSnapshot::capture(temp.path()).unwrap();
+    fs::write(temp.path().join("src/env.rs"), "pub struct AppEnv;\n").unwrap();
+    let after_create = r2e_cli::commands::dev::ColdSnapshot::capture(temp.path()).unwrap();
+    assert_ne!(before, after_create);
+
+    fs::write(
+        temp.path().join("src/env.rs"),
+        "pub struct AppEnv { pub value: usize }\n",
+    )
+    .unwrap();
+    let after_edit = r2e_cli::commands::dev::ColdSnapshot::capture(temp.path()).unwrap();
+    assert_ne!(after_create, after_edit);
+}

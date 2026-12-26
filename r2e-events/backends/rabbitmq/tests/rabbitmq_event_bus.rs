@@ -404,3 +404,16 @@ async fn live_broker_request_reply_roundtrip() {
         .await
         .unwrap();
 }
+
+
+// ── Publisher confirm validation ─────────────────────────────────────
+
+#[test]
+fn only_a_clean_ack_is_successful() {
+    use lapin::Confirmation;
+    use r2e_events_rabbitmq::require_publisher_ack;
+
+    assert!(require_publisher_ack(Confirmation::Ack(None)).is_ok());
+    assert!(require_publisher_ack(Confirmation::Nack(None)).is_err());
+    assert!(require_publisher_ack(Confirmation::NotRequested).is_err());
+}

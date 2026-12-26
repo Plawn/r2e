@@ -626,6 +626,55 @@ fn identity_required(controller: &str, method: &str) -> Rejection {
     )
 }
 
+/// Shared rate-limit check across [`RateLimitGuard`] and [`PreAuthRateLimitGuard`].
+///
+/// When `allow_user_key` is `true` (post-auth), `RateLimitKeyKind::User` keys
+/// on `identity_sub` and fails closed with 401 when absent. When `false`
+/// (pre-auth), a hand-built `User` key falls back to the global bucket rather
+/// than inventing an `anonymous` bucket.
+#[allow(clippy::too_many_arguments)]
+fn acquire_guard(
+    registry: &RateLimitRegistry,
+    enabled: bool,
+    max: u64,
+    window_secs: u64,
+    kind: RateLimitKeyKind,
+    ip_source: IpSource,
+    controller: &str,
+    method: &str,
+    forwarded_ip: Option<std::net::IpAddr>,
+    peer_ip: Option<std::net::IpAddr>,
+    identity_sub: Option<&str>,
+    allow_user_key: bool,
+) -> Result<(), Rejection> {
+    if !enabled {
+        return Ok(());
+    }
+    let mut key = KeyBuf::new();
+    match kind {
+        RateLimitKeyKind::Global => {
+            let _ = write!(key, "{controller}:{method}:global");
+        }
+        RateLimitKeyKind::User if allow_user_key => {
+            let Some(sub) = identity_sub else {
+                return Err(identity_required(controller, method));
+            };
+            let _ = write!(key, "{controller}:{method}:user:{sub}");
+        }
+        RateLimitKeyKind::User => {
+            let _ = write!(key, "{controller}:{method}:global");
+        }
+        RateLimitKeyKind::Ip => {
+            write_ip_key(&mut key, controller, method, ip_source, forwarded_ip, peer_ip);
+        }
+    }
+    if registry.try_acquire(key.as_str(), max, window_secs) {
+        Ok(())
+    } else {
+        Err(too_many_requests())
+    }
+}
+
 /// Post-authentication rate limit guard.
 ///
 /// Holds the [`RateLimitRegistry`] as a field (resolved once at controller
@@ -649,47 +698,20 @@ impl<I: Identity> Guard<I> for RateLimitGuard {
         &self,
         ctx: &GuardContext<'_, I>,
     ) -> impl std::future::Future<Output = Result<(), r2e_core::Rejection>> + Send {
-        if !self.enabled {
-            return std::future::ready(Ok(()));
-        }
-        let mut key = KeyBuf::new();
-        match self.key {
-            RateLimitKeyKind::Global => {
-                let _ = write!(key, "{}:{}:global", ctx.controller_name, ctx.method_name);
-            }
-            RateLimitKeyKind::User => {
-                let Some(sub) = ctx.identity.map(|i| i.sub()) else {
-                    return std::future::ready(Err(identity_required(
-                        ctx.controller_name,
-                        ctx.method_name,
-                    )));
-                };
-                let _ = write!(
-                    key,
-                    "{}:{}:user:{sub}",
-                    ctx.controller_name, ctx.method_name
-                );
-            }
-            RateLimitKeyKind::Ip => {
-                write_ip_key(
-                    &mut key,
-                    ctx.controller_name,
-                    ctx.method_name,
-                    self.ip_source,
-                    ctx.forwarded_ip(),
-                    ctx.peer_ip(),
-                );
-            }
-        }
-        let result = if self
-            .registry
-            .try_acquire(key.as_str(), self.max, self.window_secs)
-        {
-            Ok(())
-        } else {
-            Err(too_many_requests())
-        };
-        std::future::ready(result)
+        std::future::ready(acquire_guard(
+            &self.registry,
+            self.enabled,
+            self.max,
+            self.window_secs,
+            self.key,
+            self.ip_source,
+            ctx.controller_name,
+            ctx.method_name,
+            ctx.forwarded_ip(),
+            ctx.peer_ip(),
+            ctx.identity.map(Identity::sub),
+            true,
+        ))
     }
 }
 
@@ -717,38 +739,19 @@ impl PreAuthGuard for PreAuthRateLimitGuard {
         &self,
         ctx: &PreAuthGuardContext<'_>,
     ) -> impl std::future::Future<Output = Result<(), r2e_core::Rejection>> + Send {
-        if !self.enabled {
-            return std::future::ready(Ok(()));
-        }
-        let mut key = KeyBuf::new();
-        match self.key {
-            RateLimitKeyKind::Global | RateLimitKeyKind::User => {
-                // No public constructor produces `User` (per-user is `RateLimit` /
-                // `ConfiguredRateLimit`, which are post-auth guards); a
-                // hand-built `PreAuthRateLimitGuard` with `User` has no identity
-                // to key on, so tighten to the global bucket rather than invent
-                // an `anonymous` one.
-                let _ = write!(key, "{}:{}:global", ctx.controller_name, ctx.method_name);
-            }
-            RateLimitKeyKind::Ip => {
-                write_ip_key(
-                    &mut key,
-                    ctx.controller_name,
-                    ctx.method_name,
-                    self.ip_source,
-                    ctx.forwarded_ip(),
-                    ctx.peer_ip(),
-                );
-            }
-        }
-        let result = if self
-            .registry
-            .try_acquire(key.as_str(), self.max, self.window_secs)
-        {
-            Ok(())
-        } else {
-            Err(too_many_requests())
-        };
-        std::future::ready(result)
+        std::future::ready(acquire_guard(
+            &self.registry,
+            self.enabled,
+            self.max,
+            self.window_secs,
+            self.key,
+            self.ip_source,
+            ctx.controller_name,
+            ctx.method_name,
+            ctx.forwarded_ip(),
+            ctx.peer_ip(),
+            None,
+            false,
+        ))
     }
 }

@@ -1,10 +1,13 @@
-use crate::app::{execute_request, parse_set_cookie, RequestParts, TestResponse};
-use crate::TestApp;
-use http::header::{HeaderMap, IntoHeaderName, AUTHORIZATION, CONTENT_TYPE, COOKIE, SET_COOKIE};
-use http::Method;
-use serde::Serialize;
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+
+use http::header::{HeaderMap, IntoHeaderName, AUTHORIZATION, COOKIE, SET_COOKIE};
+use http::Method;
+
+use crate::cookies::parse_set_cookie;
+use crate::request::{RequestBuilder, RequestTarget};
+use crate::response::{execute_request, TestResponse};
+use crate::TestApp;
 
 /// A test session that persists cookies across requests.
 ///
@@ -133,67 +136,34 @@ impl<'a> TestSession<'a> {
         let mut jar = self.cookies.borrow_mut();
         for value in headers.get_all(SET_COOKIE) {
             if let Ok(s) = value.to_str()
-                && let Some((name, val)) = parse_set_cookie(s) {
-                    jar.insert(name.to_string(), val.to_string());
-                }
+                && let Some((name, val)) = parse_set_cookie(s)
+            {
+                jar.insert(name.to_string(), val.to_string());
+            }
         }
     }
 }
 
-/// Builder for constructing and sending a request within a `TestSession`.
-pub struct SessionRequest<'s, 'a> {
-    session: &'s TestSession<'a>,
-    parts: RequestParts,
+impl RequestTarget for &TestSession<'_> {
+    fn test_app(&self) -> &TestApp {
+        self.app
+    }
 }
+
+/// Builder for constructing and sending a request within a [`TestSession`].
+pub type SessionRequest<'s, 'a> = RequestBuilder<&'s TestSession<'a>>;
 
 impl<'s, 'a> SessionRequest<'s, 'a> {
-    fn new(session: &'s TestSession<'a>, method: Method, path: &str) -> Self {
-        Self {
-            session,
-            parts: RequestParts::new(method, path),
-        }
-    }
-
-    impl_request_builders!();
-
-    /// Authenticate this request as `sub` with `roles`, using the app's
-    /// [`TestJwt`](crate::TestJwt) (Quarkus: `@TestSecurity`).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the app has no `TestJwt` (see [`TestApp::test_jwt`]).
-    pub fn as_user(self, sub: &str, roles: &[&str]) -> Self {
-        let token = self.session.app.test_jwt().token(sub, roles);
-        self.bearer(&token)
-    }
-
-    /// Authenticate as `sub` and name the tenant, in both the JWT claim and the
-    /// `x-tenant-id` header (see [`TestRequest::as_tenant_user`]).
-    ///
-    /// # Panics
-    ///
-    /// Panics if the app has no `TestJwt` (see [`TestApp::test_jwt`]).
-    pub fn as_tenant_user(self, sub: &str, tenant: &str, roles: &[&str]) -> Self {
-        let token = self
-            .session
-            .app
-            .test_jwt()
-            .token_builder(sub)
-            .roles(roles)
-            .claim(crate::TENANT_CLAIM, tenant)
-            .build();
-        self.bearer(&token).as_tenant(tenant)
-    }
-
     /// Send the request and return the response.
     ///
     /// Cookies from the session jar are included automatically.
     /// `Set-Cookie` headers from the response update the session jar.
     pub async fn send(self) -> TestResponse {
+        let session = self.target;
         let mut parts = self.parts;
 
         // Start with session defaults, override with per-request headers
-        let mut merged = self.session.default_headers.clone();
+        let mut merged = session.default_headers.clone();
         for (name, value) in std::mem::take(&mut parts.headers) {
             if let Some(name) = name {
                 merged.insert(name, value);
@@ -201,16 +171,16 @@ impl<'s, 'a> SessionRequest<'s, 'a> {
         }
 
         // Add cookies from the session jar
-        if let Some(cookie_value) = self.session.cookie_header_value() {
+        if let Some(cookie_value) = session.cookie_header_value() {
             merged.insert(COOKIE, cookie_value.parse().unwrap());
         }
         parts.headers = merged;
 
         let request = parts.into_request();
-        let response = execute_request(&self.session.app.router, request).await;
+        let response = execute_request(&session.app.router, request).await;
 
         // Capture Set-Cookie headers into the session jar
-        self.session.capture_cookies(&response.headers);
+        session.capture_cookies(&response.headers);
 
         response
     }

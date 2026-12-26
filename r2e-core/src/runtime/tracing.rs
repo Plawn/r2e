@@ -60,7 +60,10 @@ pub(crate) fn install_tracing(
     let options = TracingOptions::from(&tracing);
     match r2e_tracing::install(&options, layers) {
         Ok(()) => {
-            tracing::info!("{}", install_summary(&options, contributed, source));
+            tracing::info!(
+                "{}",
+                r2e_tracing::install_summary(&options, contributed, source)
+            );
             if !captured {
                 tracing::warn!("{NO_BOOT_CAPTURE}");
             }
@@ -126,59 +129,6 @@ const NO_BOOT_CAPTURE: &str = "r2e: no boot-log capture was active: anything log
      before build_state() was dropped. Use r2e::launch (env reads and upstream waits belong \
      in App::setup), or call `let _boot = r2e::capture_boot_logs();` first in main — see \
      docs/migration/tracing-single-path.md";
-
-/// The INFO line `build_state()` logs after installing the subscriber: the
-/// effective options and their provenance.
-///
-/// `source` is `config` when the loaded configuration has at least one
-/// `tracing.*` key (YAML or `R2E_TRACING_*`), `defaults` otherwise (no
-/// configuration, no `tracing` key, or an invalid section). The filter is
-/// the one the install applies: `RUST_LOG` when set and valid (marked
-/// `(RUST_LOG)`), else `tracing.filter`, else `info` when that is invalid.
-/// `ansi=auto:on|off` is the unset default resolved against stdout.
-fn install_summary(options: &TracingOptions, contributed: usize, source: &str) -> String {
-    use r2e_tracing::tracing_subscriber::EnvFilter;
-    use r2e_tracing::{LogFormat, SpanEvents};
-    use std::io::IsTerminal;
-
-    let format = match options.effective_format() {
-        LogFormat::Json if options.json.flatten => "json(flat)",
-        LogFormat::Json => "json",
-        LogFormat::Pretty => "pretty",
-    };
-    let filter = match std::env::var("RUST_LOG") {
-        Ok(env) if EnvFilter::try_from_default_env().is_ok() => format!("{env:?} (RUST_LOG)"),
-        _ if EnvFilter::try_new(&options.filter).is_err() => {
-            format!("\"info\" (invalid {:?})", options.filter)
-        }
-        _ => format!("{:?}", options.filter),
-    };
-    let ansi = match options.ansi {
-        Some(true) => "on",
-        Some(false) => "off",
-        None if std::io::stdout().is_terminal() => "auto:on",
-        None => "auto:off",
-    };
-    let span_events = match options.span_events.clone().unwrap_or_default() {
-        SpanEvents::None => "none",
-        SpanEvents::New => "new",
-        SpanEvents::Close => "close",
-        SpanEvents::Active => "active",
-        SpanEvents::Full => "full",
-    };
-    let mut line = format!(
-        "r2e: tracing installed: format={format} filter={filter} ansi={ansi} \
-         span_events={span_events}"
-    );
-    if !options.console {
-        line.push_str(" console=off");
-    }
-    if contributed > 0 {
-        line.push_str(&format!(" layers={contributed}"));
-    }
-    line.push_str(&format!(" source={source}"));
-    line
-}
 
 // ── Removed entry points (migration diagnostics) ────────────────────────────
 

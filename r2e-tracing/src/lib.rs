@@ -34,7 +34,7 @@ pub use boot::{boot_logs_captured, capture_boot_logs, discard_boot_logs, BootLog
 #[doc(hidden)]
 pub use console::console_layer_with_writer;
 pub use enrich::LogFields;
-pub use install::{install, installed, AlreadyInstalled};
+pub use install::{install, install_summary, installed, AlreadyInstalled};
 pub use noise::Suppress;
 pub use options::{JsonOptions, LogFormat, SpanEvents, TracingOptions};
 
