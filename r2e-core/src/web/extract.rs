@@ -597,6 +597,109 @@ where
     }
 }
 
+// ── Shared pipeline helpers (CT-4) ──────────────────────────────────────
+//
+// Factored out of `#[routes]` macro expansions (`r2e-macros/src/codegen/handlers`)
+// so each endpoint emits compact calls instead of duplicating boilerplate
+// blocks (`ConnectInfo` lookup, `RawPathParams` extraction, guard-context
+// construction, repeated autoref `use` imports).
+
+/// `__R2e`-prefixed re-exports of the autoref specialization traits used by
+/// generated handlers. Imported once per generated function to eliminate
+/// per-parameter `use` boilerplate without colliding with user identifiers.
+#[doc(hidden)]
+pub mod __pipeline_traits {
+    pub use crate::error::projection::{
+        ProjectEnvelope as __R2eProjectEnvelope, ProjectFallback as __R2eProjectFallback,
+    };
+    pub use crate::web::extract::{
+        ExtractBodyPartsStateless as __R2eExtractBodyPartsStateless,
+        ExtractBodyStateless as __R2eExtractBodyStateless,
+        ExtractBodyWithState as __R2eExtractBodyWithState,
+        ExtractPartsStateless as __R2eExtractPartsStateless,
+        ExtractPartsWithState as __R2eExtractPartsWithState,
+        IdentityReuseOpaque as __R2eIdentityReuseOpaque,
+        IdentityReuseTyped as __R2eIdentityReuseTyped,
+        ToRejectionOpaque as __R2eToRejectionOpaque,
+        ToRejectionTyped as __R2eToRejectionTyped,
+    };
+    pub use crate::web::validation::{
+        __DoValidate as __R2eDoValidate, __SkipValidate as __R2eSkipValidate,
+    };
+}
+
+/// Split an incoming HTTP request into `(parts, body, peer_addr)` in one
+/// non-generic call.
+#[doc(hidden)]
+#[inline]
+pub fn split_request(
+    req: crate::http::extract::Request,
+) -> (Parts, crate::http::Body, Option<std::net::SocketAddr>) {
+    let (parts, body) = req.into_parts();
+    let peer_addr = parts
+        .extensions
+        .get::<crate::http::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0);
+    (parts, body, peer_addr)
+}
+
+/// Extract [`RawPathParams`](crate::http::extract::RawPathParams) once in
+/// `r2e-core` (non-generic, stateless `&()`).
+#[doc(hidden)]
+#[inline]
+pub async fn extract_raw_path_params(
+    parts: &mut Parts,
+) -> Result<crate::http::extract::RawPathParams, Rejection> {
+    extract_parts_unit::<crate::http::extract::RawPathParams>(parts)
+        .await
+        .map_err(|err| (&ToRejection::for_err(&err)).convert(err))
+}
+
+/// Run one [`PreAuthGuard`](crate::PreAuthGuard) with its context built in
+/// place.
+#[doc(hidden)]
+#[inline]
+pub async fn check_pre_guard<G: crate::PreAuthGuard>(
+    guard: &G,
+    parts: &Parts,
+    peer_addr: Option<std::net::SocketAddr>,
+    controller_name: &'static str,
+    method_name: &'static str,
+) -> Result<(), Rejection> {
+    let ctx = crate::PreAuthGuardContext {
+        method_name,
+        controller_name,
+        headers: &parts.headers,
+        uri: &parts.uri,
+        peer_addr,
+        path_params: crate::PathParams::EMPTY,
+    };
+    guard.check(&ctx).await
+}
+
+/// Run one post-auth [`Guard`](crate::Guard) with its context built in place.
+#[doc(hidden)]
+#[inline]
+pub async fn check_guard<G: crate::Guard<I>, I: crate::Identity>(
+    guard: &G,
+    parts: &Parts,
+    peer_addr: Option<std::net::SocketAddr>,
+    controller_name: &'static str,
+    method_name: &'static str,
+    identity: Option<&I>,
+    path_params: crate::PathParams<'_>,
+) -> Result<(), Rejection> {
+    let mut ctx = crate::GuardContext::from_parts(
+        parts,
+        method_name,
+        controller_name,
+        identity,
+        path_params,
+    );
+    ctx.peer_addr = peer_addr;
+    guard.check(&ctx).await
+}
+
 /// Compile-time probe asserting that `T` has exactly one extraction route
 /// (one inferable marker `M`) **against the state `S`**.
 ///

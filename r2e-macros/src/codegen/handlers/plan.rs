@@ -79,9 +79,9 @@ impl Projection {
         }
     }
 
-    /// A `return <projected response>;` statement for a `Rejection` expression.
-    /// `state` is an expression of type `&S` (`S: BeanLookup`).
-    pub(super) fn return_stmt(
+    /// A projected `Response` expression for a `Rejection` expression (used
+    /// once at the tail of an entry function, CT-4). `state` is `&S`.
+    pub(super) fn project_expr(
         &self,
         krate: &TokenStream,
         rejection: TokenStream,
@@ -91,19 +91,27 @@ impl Projection {
             Self::Probe(ty) => quote! {
                 {
                     #[allow(unused_imports)]
-                    use #krate::error::projection::ProjectEnvelope as _;
-                    #[allow(unused_imports)]
-                    use #krate::error::projection::ProjectFallback as _;
-                    return (&#krate::error::projection::ProjectionProbe::<#ty>::new())
-                        .project(#rejection, #state);
+                    use #krate::error::projection::{ProjectEnvelope as _, ProjectFallback as _};
+                    (&#krate::error::projection::ProjectionProbe::<#ty>::new())
+                        .project(#rejection, #state)
                 }
             },
             Self::Default => quote! {
-                {
-                    return #krate::error::projection::project_default(#rejection, #state);
-                }
+                #krate::error::projection::project_default(#rejection, #state)
             },
         }
+    }
+
+    /// A `return <projected response>;` statement for a `Rejection` expression.
+    /// `state` is an expression of type `&S` (`S: BeanLookup`).
+    pub(super) fn return_stmt(
+        &self,
+        krate: &TokenStream,
+        rejection: TokenStream,
+        state: &TokenStream,
+    ) -> TokenStream {
+        let expr = self.project_expr(krate, rejection, state);
+        quote! { { return #expr; } }
     }
 }
 
