@@ -30,7 +30,7 @@ Facade features (`r2e/Cargo.toml` `[features]` is the source of truth):
 
 - **default** = `yaml`, `validation`, `events`, `utils` (`security` is opt-in so services without JWT avoid pulling `jsonwebtoken` + `aws-lc-rs` + `reqwest`).
 - **full** = default + `security`, `scheduler`, `executor`, `cache`, `rate-limit`, `openapi`, `oidc`, `prometheus`, `observability`, `ws`, `multipart`, `grpc`, `grpc-reflection`, `grpc-web`, `static`, `tenant`, `mcp`.
-- **Core sub-features (on by default, opt-out via `default-features = false`):** `yaml` (`serde_yaml` / `application.yaml` / `R2eConfig::from_yaml_str`), `validation` (`garde` request & config validation).
+- **Core sub-features (on by default, opt-out via `default-features = false`):** `yaml` (`yaml-rust2` / `application.yaml` / `R2eConfig::from_yaml_str`), `validation` (`garde` request & config validation).
 - **One per crate:** `security`, `scheduler` (implies `executor`), `executor`, `cache`, `rate-limit`, `oidc`, `openapi`, `prometheus`, `openfga`, `observability`, `grpc`, `mcp`, `static`, `tenant`, `data-sqlx`, `data-diesel`; `events-{iggy,kafka,pulsar,rabbitmq}` (imply `events`).
 - **Sub-features:** `grpc-reflection`, `grpc-web`; `mcp-loopback` (in-process MCP sessions); `ws`, `multipart`, `json-sonic` (r2e-core); `sqlx-{sqlite,postgres,mysql}`, `diesel-{sqlite,postgres,mysql}` (driver; `sqlite`/`postgres`/`mysql` are aliases of the sqlx ones); `tenant-sqlx`, `tenant-diesel` (per-tenant pools).
 - **Not in `full`, deliberately:** `metrics-facade` (a stack choice, `docs/claude/metrics-stacks.md`), `openfga`, `quic` (heavy crypto deps), `dev-reload` (never in production), `test-util` (paused clocks; leaks timer behaviour through feature unification), `data-sqlx`/`data-diesel` and their drivers.

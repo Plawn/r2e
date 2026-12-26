@@ -45,6 +45,9 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   by storing effects in direct typed buckets.
 - Colocated `runtime/http_trace.rs` next to `builtins/http_trace/` (keeping
   `r2e_core::runtime::http_trace` re-exports intact).
+- Replaced the deprecated `serde_yaml` (`unsafe-libyaml` C backend) behind the
+  `yaml` feature with pure-Rust `yaml-rust2` (`default-features = false`),
+  removing C compilation from default `r2e` builds.
 
 ### Breaking
 

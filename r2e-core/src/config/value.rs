@@ -65,24 +65,23 @@ impl Hash for ConfigValue {
 
 #[cfg(feature = "yaml")]
 impl ConfigValue {
-    pub(crate) fn from_yaml(value: &serde_yaml::Value) -> Self {
+    pub(crate) fn from_yaml(value: &yaml_rust2::Yaml) -> Self {
         match value {
-            serde_yaml::Value::Bool(b) => ConfigValue::Bool(*b),
-            serde_yaml::Value::Number(n) => {
-                if let Some(i) = n.as_i64() {
-                    ConfigValue::Integer(i)
-                } else if let Some(f) = n.as_f64() {
+            yaml_rust2::Yaml::Boolean(b) => ConfigValue::Bool(*b),
+            yaml_rust2::Yaml::Integer(i) => ConfigValue::Integer(*i),
+            yaml_rust2::Yaml::Real(s) => {
+                if let Some(f) = value.as_f64() {
                     ConfigValue::Float(f)
                 } else {
-                    ConfigValue::String(n.to_string())
+                    ConfigValue::String(s.clone())
                 }
             }
-            serde_yaml::Value::String(s) => ConfigValue::String(s.clone()),
-            serde_yaml::Value::Null => ConfigValue::Null,
-            serde_yaml::Value::Sequence(seq) => {
+            yaml_rust2::Yaml::String(s) => ConfigValue::String(s.clone()),
+            yaml_rust2::Yaml::Null => ConfigValue::Null,
+            yaml_rust2::Yaml::Array(seq) => {
                 ConfigValue::List(seq.iter().map(ConfigValue::from_yaml).collect())
             }
-            serde_yaml::Value::Mapping(map) => {
+            yaml_rust2::Yaml::Hash(map) => {
                 let mut result = HashMap::new();
                 for (k, v) in map {
                     result.insert(super::loader::mapping_key(k), ConfigValue::from_yaml(v));

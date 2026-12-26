@@ -128,3 +128,27 @@ fn profile_overlay_keeps_dotted_map_keys_and_empty_tables() {
     assert_eq!(config.get::<i64>("models.gpt-4.1.timeout").unwrap(), 5);
     assert!(matches!(config.tree(Some("limits")), Some(ConfigValue::Map(m)) if m.is_empty()));
 }
+
+#[test]
+fn empty_and_comment_only_yaml_loads_as_empty_config() {
+    let empty = R2eConfig::from_yaml_str("").unwrap();
+    assert!(empty.tree(None).is_none());
+
+    let comments = R2eConfig::from_yaml_str("# just a comment\n   \n").unwrap();
+    assert!(comments.tree(None).is_none());
+}
+
+#[test]
+fn multi_document_yaml_is_rejected() {
+    let err = R2eConfig::from_yaml_str("a: 1\n---\nb: 2\n").unwrap_err();
+    assert!(
+        matches!(&err, ConfigError::Load(msg) if msg.contains("more than one document")),
+        "expected multi-document Load error, got: {err}"
+    );
+}
+
+#[test]
+fn malformed_yaml_returns_load_error() {
+    let err = R2eConfig::from_yaml_str("a: [1, 2\n").unwrap_err();
+    assert!(matches!(err, ConfigError::Load(_)));
+}
