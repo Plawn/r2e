@@ -221,7 +221,7 @@ dialoguer = "0.12"
 termimad = "0.31"
 
 # Proc-macro
-syn = { version = "2", features = ["full", "extra-traits", "visit", "visit-mut"] }
+syn = { version = "2", features = ["full", "visit", "visit-mut"] }
 quote = "1"
 proc-macro2 = "1"
 proc-macro-crate = "3"
