@@ -1,7 +1,8 @@
 # Runtime & Compile-Time Performance Audit (2026-12-26)
 
-Status: **IN PROGRESS — Wave 1 & Wave 2 shipped** (`perf/audit-2026-12`). Wave 3
-(`RT-7`, `CT-2` part 2, `CT-4`, `CT-5`) remains open.
+Status: **ALL NON-BREAKING ITEMS SHIPPED (Waves 1–3)** (`perf/audit-2026-12`).
+Only **CT-5** (breaking `ProvisionIndex::Index` change) and **CT-3** optional
+parts remain deferred for a future planned `r2e-core` minor bump.
 
 ## Relationship to prior audits
 
@@ -39,17 +40,17 @@ Everything below is **remaining headroom** after those baselines.
 | **RT-4** | `r2e-rate-limit` | `InMemoryRateLimiter` & `RateLimiter` allocate key on every hit + `guard.rs` formatting | Medium (rate-limited routes) | Low | No | **Done** (`3d5bfb48`) |
 | **RT-5** | `r2e-security` | Optional bounded cache of validated JWTs | **Very High** (auth APIs) | Medium | No (opt-in) | **Done** (`0f84f8f4`) |
 | **RT-6** | `r2e-cache` | `InMemoryStore` boxes a `Future` per lookup & has no capacity bound | Medium (cached routes) | Med | No | **Done** (`b86e5dc8`) |
-| **RT-7** | `r2e-http` | Own hyper accept loop (`hyper_util::auto::Builder` tuning) | Medium (high-QPS / H1/H2) | Medium | No | Pending (Wave 3) |
+| **RT-7** | `r2e-http` | Own hyper accept loop (`hyper_util::auto::Builder` tuning) | Medium (high-QPS / H1/H2) | Medium | No | **Done** (`f37f42b2`) |
 
 ### Compile-Time Opportunities
 
 | ID | Crate | Area | Est. Impact | Effort | Breaking? | Status |
 |---|---|---|---|---|---|---|
 | **CT-1** | `r2e-macros` | Split `__r2e_invoke_*` to stop monomorphizing full handler bodies over HList `__R2eS` | **Very High** (incremental + dev/rel) | Med–High | `r2e-macros` patch | **Done** (`ef95477f`) |
-| **CT-2** | `r2e-macros` | Check `syn/extra-traits` & feature-gate proc-macro sub-generators (`cron`, gRPC, MCP) | Medium (cold builds) | Low–Med | No (with defaults) | **Part 1 done** (`40e6d132`); part 2 pending (Wave 3) |
+| **CT-2** | `r2e-macros` | Check `syn/extra-traits` & feature-gate proc-macro sub-generators (`cron`, gRPC, MCP) | Medium (cold builds) | Low–Med | No (with defaults) | **Done** (`40e6d132`, `2b7d288a`) |
 | **CT-3** | `r2e-core` / `r2e` | Trim unconditional deps (`futures-util` outside `ws`; evaluate `garde`/`serde_yaml`) | Medium (cold builds) | Low–Med | No / Minor if feature-gated | **Part 1 done** (`30cf3232`); rest deferred |
-| **CT-4** | `r2e-macros` | Gate `register_meta` / reduce per-param autoref probe expansion | Low–Med (check time) | Medium | No / `r2e-macros` patch | Pending (Wave 3) |
-| **CT-5** | `r2e-core` | Hierarchical / wider `ProvisionIndex` (>250 beans, `recursion_limit`) | Medium (large apps >250 beans) | Medium | **Yes** (`ProvisionIndex::Index`) | Pending (Wave 3) |
+| **CT-4** | `r2e-macros` | Gate `register_meta` / reduce per-param autoref probe expansion | Low–Med (check time) | Medium | No / `r2e-macros` patch | **Done** (`24213d8c`) |
+| **CT-5** | `r2e-core` | Hierarchical / wider `ProvisionIndex` (>250 beans, `recursion_limit`) | Medium (large apps >250 beans) | Medium | **Yes** (`ProvisionIndex::Index`) | Deferred (breaking — next `r2e-core` minor) |
 | **CT-6** | Workspace | `[profile.dev.package."*"] debug = false` (or `line-tables-only`) | Medium–High (dev link time) | Trivial | No | **Done** (`76bc5424`) |
 
 ---
@@ -359,7 +360,8 @@ debug = false
    - [x] **RT-6** (`b86e5dc8`): Non-breaking sync fast paths (`try_get_sync` / `try_set_sync` / `try_remove_sync` / `try_remove_by_prefix_sync`) on `CacheStore` wired into `r2e-utils` `Cache`/`CacheInvalidate` interceptors + optional `with_max_entries` / `shared_with_max_entries` on `InMemoryStore` (`CacheInvalidate::group`: 1 alloc / 32 B → **0 allocs / 0 B**)
    - [x] **CT-1** (`ef95477f`): Split `__r2e_invoke_*` into thin state-generic shell + non-generic `__r2e_pre_*` / `__r2e_guards_*` / `__r2e_exec_*` helpers, plus 2/3-tier autoref stateless extraction probes (`ExtractPartsProbe` / `ExtractBodyProbe` -> `()`) in `r2e-core::web::extract`
 
-3. **Wave 3 — Deeper / breaking / optional**
-   - **RT-7**: Own hyper accept loop in `r2e-http/src/server.rs` (`hyper_util::auto::Builder` tuning)
-   - **CT-2 (part 2)** & **CT-4**: Feature-gate `r2e-macros` sub-generators & factor `pipeline.rs` helpers
-   - **CT-5**: Wider/hierarchical `ProvisionIndex` (next breaking `r2e-core` minor)
+3. **Wave 3 — Deeper / breaking / optional** ✅ **NON-BREAKING ITEMS DONE**
+   - [x] **RT-7** (`f37f42b2`): Own hyper accept loop in `r2e-http/src/server.rs` using `hyper_util::server::conn::auto::Builder` (built once per server), `GracefulShutdown`, `ConnectInfoService`, `serve_connection_with_upgrades`, `enable_connect_protocol`, transient accept backoff, and HTTP/1 & HTTP/2 knobs on `ServeOptions`; retired `axum::serve` boundary (`src-baseline-axum-serve.txt`: 4 → 0)
+   - [x] **CT-2 (part 2)** (`2b7d288a`): Added optional `scheduler` (`dep:cron`), `grpc`, `mcp`, `multipart` features to `r2e-macros` (all in `default`), `default-features = false` in consumers (`r2e-core`, `r2e`, `r2e-executor`, `r2e-openapi`) with feature forwarding from `r2e-scheduler` / `r2e-grpc` / `r2e-mcp` / `r2e` (`cron` removed from default `r2e` dep tree)
+   - [x] **CT-4** (`24213d8c`): Factored shared pipeline helpers in `r2e-core::web::extract` (`__pipeline_traits`, `split_request`, `extract_raw_path_params`, `check_pre_guard`, `check_guard`), hoisted single `use __pipeline_traits::*` per generated fn, and collapsed per-route `ProjectionProbe` emission from 5–12× to 1× via `?` error propagation into a single tail projection
+   - [ ] **CT-5** *(deferred — breaking)*: Wider/hierarchical `ProvisionIndex` (schedule with next planned `r2e-core` minor bump)
