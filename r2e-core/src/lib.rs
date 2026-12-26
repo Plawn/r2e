@@ -179,8 +179,8 @@ pub use runtime::worker::{
 pub use runtime::worker_local::{WorkerLocal, WorkerLocalGuard};
 pub use runtime::worker_set::{WorkerSet, WorkerSlot, WorkerSnapshot, WorkerState};
 pub use type_list::{
-    AllGroupsSatisfied, AllSatisfied, BeanAccess, BeanLookup, BeanState, Contains, HCons, HNil,
-    HasBean, Here, TAppend, TCons, TNil, There,
+    AllGroupsSatisfied, AllSatisfied, BeanAccess, BeanLookup, BeanState, Contains, HBlock, HCons,
+    HNil, HasBean, Here, TAppend, TCons, TNil, There,
 };
 pub use web::extract::{
     assert_unambiguous_extractor, BeanExtract, FromRequestPartsVia, OptionalFromRequestPartsVia,

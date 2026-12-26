@@ -92,12 +92,11 @@ dependencies already compiled):
 ## What is left
 
 - The cost of checking **distinct required types** still grows superlinearly.
-- With 16-stride unrolling of `BuildHList`, `AllGroupsSatisfied`, and
-  `BeanLookup` (and dropping the redundant `Clone` bound on
-  `BuildHList::Output`), trait recursion depth is now $N/16$ (and $N/128$ for
-  `SuperBlock` lookup). Auto-trait checking (`Send`/`Sync`) on the nested
-  `HCons` state still walks one cell per bean, so apps with >~125 beans still
-  need `#![recursion_limit = "256"]` (or `"512"` above ~250 beans).
+- With 16-slot `HBlock` materialization in `BuildHList::Output`, `Send`/`Sync`
+  auto-trait depth, `HasBean`, `Contains`, and `BeanLookup` on `BeanState<L>`
+  all scale as $N/16$ (while `ProvisionIndex` on `TCons` scales as $N/128$), so
+  graphs well above 150 beans compile and resolve `state.get::<T>()` under
+  rustc's default `recursion_limit = 128` without needing `#![recursion_limit]`.
 
 Run `cargo test -p r2e-core --test builder --test di` and
 `cargo test -p r2e-compile-tests --test compile_tests -- compile_fail`.

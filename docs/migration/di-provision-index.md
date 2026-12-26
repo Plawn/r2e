@@ -38,7 +38,12 @@ concatenating it into a flat list.
    receive further registrations, use a provision list ending in `TNil` (and an
    HList ending in `HNil`) so every partial block can be indexed.
    `BuildHList::Output` no longer requires `Clone` (because `BeanState<L>` wraps
-   `Arc<L>` and implements `Clone` for any `L`).
+   `Arc<L>` and implements `Clone` for any `L`), and materializes states of 16+
+   beans into 16-slot `HBlock<(T0..T15), Tail>` blocks (ending in `HNil` or a
+   short `<16` `HCons` chain) instead of flat `HCons` chains. Both `HasBean`
+   and `Contains` on `HBlock` share the same inferred block witnesses, so
+   `state.get::<T>()` and `register_controller()` work unchanged while cutting
+   `Send`/`Sync` auto-trait and `HasBean` recursion depth from $N$ to $N/16$.
 4. Let Rust infer the lookup witness at concrete call sites. Runtime factories,
    construction order, and hooks use the bean registry.
 

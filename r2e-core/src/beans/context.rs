@@ -304,9 +304,34 @@ impl<
     > BuildHList
     for ctx_tlist_ty!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15 => Tail)
 {
-    type Output = ctx_hlist_ty!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15 => Tail::Output);
+    type Output = crate::type_list::HBlock<
+        (
+            T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15,
+        ),
+        Tail::Output,
+    >;
 
     fn build_hlist(ctx: &BeanContext) -> Self::Output {
-        ctx_build_hlist_val!(ctx; T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15 => Tail::build_hlist(ctx))
+        crate::type_list::HBlock {
+            slots: (
+                ctx.get::<T0>(),
+                ctx.get::<T1>(),
+                ctx.get::<T2>(),
+                ctx.get::<T3>(),
+                ctx.get::<T4>(),
+                ctx.get::<T5>(),
+                ctx.get::<T6>(),
+                ctx.get::<T7>(),
+                ctx.get::<T8>(),
+                ctx.get::<T9>(),
+                ctx.get::<T10>(),
+                ctx.get::<T11>(),
+                ctx.get::<T12>(),
+                ctx.get::<T13>(),
+                ctx.get::<T14>(),
+                ctx.get::<T15>(),
+            ),
+            tail: Tail::build_hlist(ctx),
+        }
     }
 }

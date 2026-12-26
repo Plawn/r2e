@@ -23,13 +23,18 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   `default-features = false` must opt into `validation` and/or `yaml` if they use
   `garde::Validate`, `From<garde::Report> for Rejection`, `application.yaml`, or
   `R2eConfig::from_yaml_str`.
-- `ProvisionIndex` (CT-5): widened to a two-tier 16×8 (128-slot `SuperBlock` over
-  16-slot `Block`) index for `TCons` provisions and 16-slot `StateBlock` for `HCons`
-  state, with 16-stride unrolling of `BuildHList`, `AllGroupsSatisfied`, and
-  `BeanLookup` (and `BuildHList::Output` no longer requires `Clone` since `BeanState<L>`
-  wraps `Arc<L>`). Fluent `AppBuilder` chains and `Here`/`There` state witnesses are
-  unaffected; generic code spelling `ProvisionIndex::Index` directly or wrapping a
-  non-`TNil`/`HNil`-terminated custom tail should follow `docs/migration/di-provision-index.md`.
+- `ProvisionIndex` (CT-5) & chunked `HBlock` state: widened `ProvisionIndex` to a
+  two-tier 16×8 (128-slot `SuperBlock` over 16-slot `Block`) index for `TCons`
+  provisions and 16-slot `StateBlock` for `HCons` state, with 16-stride unrolling
+  of `BuildHList`, `AllGroupsSatisfied`, and `BeanLookup` (and `BuildHList::Output`
+  no longer requires `Clone` since `BeanState<L>` wraps `Arc<L>`). `BuildHList`
+  now materializes states of 16+ beans into 16-slot `HBlock<(T0..T15), Tail>`
+  blocks instead of flat `HCons` chains, reducing `Send`/`Sync` auto-trait and
+  `HasBean` depth from $N$ to $N/16$ (eliminating the ~125-bean `#![recursion_limit]`
+  ceiling). Fluent `AppBuilder` chains and `state.get::<T>()` are unaffected;
+  generic code spelling `BuildHList::Output` as flat `HCons`, spelling
+  `ProvisionIndex::Index` directly, or wrapping a non-`TNil`/`HNil`-terminated
+  custom tail should follow `docs/migration/di-provision-index.md`.
 - Unified the two `ParamLocation` enums (`r2e_core::di::meta::ParamLocation` and
   `r2e_core::web::params::ParamLocation`) into a single type defined in
   `r2e_core::web::params` and re-exported at `r2e_core::di::meta::ParamLocation`

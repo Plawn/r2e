@@ -467,4 +467,10 @@ async fn superblock_graph_builds_above_150_beans() {
 
     let app = b.try_build_state().await.unwrap();
     assert_eq!(app.state().bean::<CheckTiers>().unwrap().0, 0 + 64 + 127 + 128 + 155);
+    // Compile-time `HasBean` access (`state.get::<T>()`) also works at >150 beans
+    // under the default `recursion_limit = 128` thanks to `HBlock` chunking.
+    assert_eq!(app.state().get::<SlotBean<0>>(), SlotBean::<0>(0));
+    assert_eq!(app.state().get::<SlotBean<127>>(), SlotBean::<127>(127));
+    assert_eq!(app.state().get::<SlotBean<155>>(), SlotBean::<155>(155));
+    assert_eq!(app.state().get::<CheckTiers>().0, 0 + 64 + 127 + 128 + 155);
 }

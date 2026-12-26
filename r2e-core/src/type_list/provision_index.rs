@@ -10,7 +10,7 @@
 //!   that preserve the public [`Here`]/[`There`] witnesses shared with
 //!   [`HasBean`](super::HasBean).
 
-use super::{Contains, HCons, HNil, Here, TCons, TNil, There};
+use super::{Contains, HBlock, HCons, HNil, Here, TCons, TNil, There};
 use std::marker::PhantomData;
 
 /// Groups the provision list and the materialized HList into wide/hierarchical
@@ -319,4 +319,29 @@ impl<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15, Tail:
         (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15),
         Tail::Index,
     >;
+}
+
+// ── Chunked value-level state (`HBlock`) ─────────────────────────────────
+//
+// `HBlock` is already chunked into 16-slot tuples, so `Contains` resolves
+// directly on `HBlock` with the same `Slot<N>` / `Next<I>` witnesses that
+// `HasBean` uses on `HBlock`. `ProvisionIndex` preserves the `HBlock` spine
+// and indexes any tail (e.g. a trailing `HCons` chain).
+
+#[diagnostic::do_not_recommend]
+impl<Slots, Tail, Bean, const N: usize> Contains<Bean, Slot<N>> for HBlock<Slots, Tail>
+where
+    Slots: HasSlot<Bean, N>,
+{
+}
+
+#[diagnostic::do_not_recommend]
+impl<Slots, Tail, Bean, I> Contains<Bean, Next<I>> for HBlock<Slots, Tail>
+where
+    Tail: Contains<Bean, I>,
+{
+}
+
+impl<Slots, Tail: ProvisionIndex> ProvisionIndex for HBlock<Slots, Tail> {
+    type Index = HBlock<Slots, Tail::Index>;
 }
