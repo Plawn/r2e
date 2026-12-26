@@ -1,7 +1,7 @@
 # Runtime & Compile-Time Performance Audit (2026-12-26)
 
-Status: **IN PROGRESS — Wave 1 shipped** (`perf/audit-2026-12`). Wave 2 (`RT-2`,
-`RT-5`, `RT-6`, `CT-1`) and Wave 3 remain open.
+Status: **IN PROGRESS — Wave 1 & Wave 2 shipped** (`perf/audit-2026-12`). Wave 3
+(`RT-7`, `CT-2` part 2, `CT-4`, `CT-5`) remains open.
 
 ## Relationship to prior audits
 
@@ -34,18 +34,18 @@ Everything below is **remaining headroom** after those baselines.
 | ID | Crate | Area | Est. Impact | Effort | Breaking? | Status |
 |---|---|---|---|---|---|---|
 | **RT-1** | `r2e-core` | `HttpTraceLayer` + `RequestId` per-request allocs & per-poll `Arc::clone` | Medium–High (every HTTP req) | Low–Med | No | **Done** (`cb0221cd`) |
-| **RT-2** | `r2e-core` | `GraphKeepAlive` re-boxes every response body | Medium (every HTTP req) | Low | No | Pending (Wave 2) |
+| **RT-2** | `r2e-core` | `GraphKeepAlive` re-boxes every response body | Medium (every HTTP req) | Low | No | **Done** (`24cfd927`) |
 | **RT-3** | `r2e-core` | `CatchPanicLayer` (×2): future size (~240 B) & redundant `Arc` clones | Low–Med (every HTTP req) | Low | No | **Done** (`8199418b`) |
 | **RT-4** | `r2e-rate-limit` | `InMemoryRateLimiter` & `RateLimiter` allocate key on every hit + `guard.rs` formatting | Medium (rate-limited routes) | Low | No | **Done** (`3d5bfb48`) |
-| **RT-5** | `r2e-security` | Optional bounded cache of validated JWTs | **Very High** (auth APIs) | Medium | No (opt-in) | Pending (Wave 2) |
-| **RT-6** | `r2e-cache` | `InMemoryStore` boxes a `Future` per lookup & has no capacity bound | Medium (cached routes) | Med | Maybe (if trait changes) | Pending (Wave 2) |
+| **RT-5** | `r2e-security` | Optional bounded cache of validated JWTs | **Very High** (auth APIs) | Medium | No (opt-in) | **Done** (`0f84f8f4`) |
+| **RT-6** | `r2e-cache` | `InMemoryStore` boxes a `Future` per lookup & has no capacity bound | Medium (cached routes) | Med | No | **Done** (`b86e5dc8`) |
 | **RT-7** | `r2e-http` | Own hyper accept loop (`hyper_util::auto::Builder` tuning) | Medium (high-QPS / H1/H2) | Medium | No | Pending (Wave 3) |
 
 ### Compile-Time Opportunities
 
 | ID | Crate | Area | Est. Impact | Effort | Breaking? | Status |
 |---|---|---|---|---|---|---|
-| **CT-1** | `r2e-macros` | Split `__r2e_invoke_*` to stop monomorphizing full handler bodies over HList `__R2eS` | **Very High** (incremental + dev/rel) | Med–High | `r2e-macros` patch | Pending (Wave 2) |
+| **CT-1** | `r2e-macros` | Split `__r2e_invoke_*` to stop monomorphizing full handler bodies over HList `__R2eS` | **Very High** (incremental + dev/rel) | Med–High | `r2e-macros` patch | **Done** (`ef95477f`) |
 | **CT-2** | `r2e-macros` | Check `syn/extra-traits` & feature-gate proc-macro sub-generators (`cron`, gRPC, MCP) | Medium (cold builds) | Low–Med | No (with defaults) | **Part 1 done** (`40e6d132`); part 2 pending (Wave 3) |
 | **CT-3** | `r2e-core` / `r2e` | Trim unconditional deps (`futures-util` outside `ws`; evaluate `garde`/`serde_yaml`) | Medium (cold builds) | Low–Med | No / Minor if feature-gated | **Part 1 done** (`30cf3232`); rest deferred |
 | **CT-4** | `r2e-macros` | Gate `register_meta` / reduce per-param autoref probe expansion | Low–Med (check time) | Medium | No / `r2e-macros` patch | Pending (Wave 3) |
@@ -353,11 +353,11 @@ debug = false
    - [x] **CT-2 (part 1)** (`40e6d132`): Dropped unused `syn/extra-traits` from workspace `Cargo.toml`
    - [x] **CT-6** (`76bc5424`): Added `[profile.dev.package."*"] debug = false` in root `Cargo.toml` (no workspace test depends on dependency backtrace line numbers)
 
-2. **Wave 2 — High-impact non-breaking refactors**
-   - **RT-2**: `GraphKeepAlive` skip re-boxing for materialized/non-streaming bodies
-   - **RT-5**: Opt-in bounded validated-JWT cache in `r2e-security`
-   - **RT-6**: `CacheStore::try_get_sync` fast-path + optional bounded eviction on `InMemoryStore`
-   - **CT-1**: Split `__r2e_invoke_*` generic shell vs non-generic body in `r2e-macros`
+2. **Wave 2 — High-impact non-breaking refactors** ✅ **DONE**
+   - [x] **RT-2** (`24cfd927`): `GraphKeepAliveFuture` bypasses `GraphBody` re-boxing when `is_end_stream()` or `size_hint().exact().is_some()`, preserving `GraphBody` for streaming bodies (`built router with owning beans`: 27 allocs / 2803 B → **26 allocs / 2779 B**)
+   - [x] **RT-5** (`0f84f8f4`): Opt-in bounded validated-JWT cache (`TokenCacheConfig` + `JwtClaimsValidator::with_token_cache` / `validate_shared` / `clear_token_cache`), SHA-256 keys, `min(exp + leeway, now + ttl)` expiry clamping, bounded eviction, zero breaking change on `SecurityConfig`
+   - [x] **RT-6** (`b86e5dc8`): Non-breaking sync fast paths (`try_get_sync` / `try_set_sync` / `try_remove_sync` / `try_remove_by_prefix_sync`) on `CacheStore` wired into `r2e-utils` `Cache`/`CacheInvalidate` interceptors + optional `with_max_entries` / `shared_with_max_entries` on `InMemoryStore` (`CacheInvalidate::group`: 1 alloc / 32 B → **0 allocs / 0 B**)
+   - [x] **CT-1** (`ef95477f`): Split `__r2e_invoke_*` into thin state-generic shell + non-generic `__r2e_pre_*` / `__r2e_guards_*` / `__r2e_exec_*` helpers, plus 2/3-tier autoref stateless extraction probes (`ExtractPartsProbe` / `ExtractBodyProbe` -> `()`) in `r2e-core::web::extract`
 
 3. **Wave 3 — Deeper / breaking / optional**
    - **RT-7**: Own hyper accept loop in `r2e-http/src/server.rs` (`hyper_util::auto::Builder` tuning)
