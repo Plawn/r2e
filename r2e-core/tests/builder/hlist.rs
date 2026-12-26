@@ -348,8 +348,9 @@ async fn requirement_groups_compose_through_generic_helpers() {
     use r2e_core::di::module::PushPluginCtrls;
     use r2e_core::plugin::PluginInstall;
     use r2e_core::type_list::{
-        AllGroupsSatisfied, BeanState, BuildHList, ProvisionIndex, PushRequired, TAppend,
+        AllGroupsSatisfied, BeanState, ProvisionIndex, PushRequired, TAppend,
     };
+    use r2e_core::BuildHList;
 
     #[r2e_macros::producer]
     fn sum(a: u8, b: u16) -> u32 {

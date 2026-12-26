@@ -61,9 +61,8 @@ impl DeferredAction {
     }
 }
 
-/// A boxed async shutdown hook.
-pub type AsyncShutdownHook =
-    Box<dyn FnOnce() -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>> + Send>;
+/// A boxed async shutdown hook (defined in [`crate::beans::AsyncShutdownHook`]).
+pub use crate::beans::AsyncShutdownHook;
 
 /// The band an HTTP layer sits in — what decides its position in the stack,
 /// instead of the order of the `.plugin()` calls.

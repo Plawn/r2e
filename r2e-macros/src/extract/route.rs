@@ -407,17 +407,7 @@ pub fn is_deprecated(attrs: &[syn::Attribute]) -> bool {
     attrs.iter().any(|a| a.path().is_ident("deprecated"))
 }
 
-/// One `#[ws]` size limit (`max_message_size` / `max_frame_size`).
-pub enum WsLimit {
-    /// `max_message_size = 64 * 1024` — any expression of type `usize`.
-    Expr(syn::Expr),
-    /// `max_message_size = "method"` — a sync `&self -> usize` method of the
-    /// same impl block (plain, or a `#[request_helper]`), called at each
-    /// upgrade: the value comes from a `#[config]` field, an injected bean,
-    /// or the request — the method may borrow the route's own parameters
-    /// (`&Path<..>`, the identity), matched by type.
-    Method(syn::LitStr),
-}
+pub use crate::model::types::WsLimit;
 
 /// A parsed `#[ws("/path")]` /
 /// `#[ws("/path", protocols = [..], max_message_size = .., max_frame_size = ..)]`.

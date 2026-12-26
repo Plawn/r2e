@@ -10,7 +10,7 @@
 
 use std::borrow::Cow;
 
-use crate::di::meta::{RequestBodySchema, ResponseBodySchema, ResponseContent, OCTET_STREAM};
+use crate::meta::{RequestBodySchema, ResponseBodySchema, ResponseContent, OCTET_STREAM};
 use crate::error::RejectionKind;
 use crate::http::{Bytes, Form, HeaderMap, Html, Redirect, Sse, StatusCode};
 
@@ -24,7 +24,7 @@ impl<T: schemars::JsonSchema> RequestBodySchema for Json<T> {
         "application/json"
     }
     fn body_schema() -> Option<(String, serde_json::Value)> {
-        Some(crate::di::meta::schema_of::<T>())
+        Some(crate::meta::schema_of::<T>())
     }
     fn rejection_kinds() -> Vec<RejectionKind> {
         json_kinds()
@@ -101,7 +101,7 @@ impl RequestBodySchema for crate::web::multipart::Multipart {
 }
 
 #[cfg(feature = "multipart")]
-impl<T: crate::di::meta::MultipartSchema> RequestBodySchema
+impl<T: crate::meta::MultipartSchema> RequestBodySchema
     for crate::web::multipart::TypedMultipart<T>
 {
     fn content_type() -> &'static str {
@@ -131,7 +131,7 @@ fn multipart_kinds() -> Vec<RejectionKind> {
 #[cfg(feature = "openapi")]
 impl<T: schemars::JsonSchema> ResponseBodySchema for Json<T> {
     fn response_contents() -> Vec<ResponseContent> {
-        vec![ResponseContent::json(Some(crate::di::meta::schema_of::<T>()))]
+        vec![ResponseContent::json(Some(crate::meta::schema_of::<T>()))]
     }
 }
 

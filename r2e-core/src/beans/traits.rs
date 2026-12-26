@@ -4,6 +4,22 @@ use std::any::TypeId;
 use std::future::Future;
 use std::pin::Pin;
 
+/// Boxed future returned by fallible lifecycle methods
+/// ([`PostConstruct::post_construct`]).
+pub type LifecycleFuture<'a> =
+    Pin<Box<dyn Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send + 'a>>;
+
+/// A boxed async shutdown hook.
+pub type AsyncShutdownHook = Box<dyn FnOnce() -> Pin<Box<dyn Future<Output = ()> + Send>> + Send>;
+
+/// Trait implemented by beans and controller cores that hold a shared
+/// decorator slot filled once from the resolved [`BeanContext`].
+pub trait BeanDecoFill: Send + Sync + 'static {
+    /// Build every intercepted method's decorator set from `ctx` and fill the
+    /// bean's shared decorator slot. Called once per bean type, at registration.
+    fn __r2e_fill_decos(&self, ctx: &BeanContext);
+}
+
 // ── Traits ──────────────────────────────────────────────────────────────────
 
 /// Marker trait for types that can be auto-constructed from a [`BeanContext`].
@@ -290,7 +306,7 @@ pub type BeanFingerprints = Vec<(TypeId, &'static str, u64)>;
 /// while a controller core — which is not `Clone` — impls this trait too and is
 /// run from its own `Arc` at startup.
 pub trait PostConstruct: Send + Sync + 'static {
-    fn post_construct(&self) -> crate::runtime::lifecycle::LifecycleFuture<'_>;
+    fn post_construct(&self) -> LifecycleFuture<'_>;
 }
 
 /// Disposal hook, the symmetric counterpart of [`PostConstruct`].

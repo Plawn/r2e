@@ -132,6 +132,7 @@ Dependency flow: `r2e-rt`, `r2e-tracing` ← `r2e-http` ← `r2e-macros` ← `r2
 - **tokio**: go through `r2e_core::rt` (or `r2e_rt` below core), never `tokio`/`tokio-util`/`tokio-stream`. By-design exceptions: `r2e-rt`, `r2e-test`, `r2e-devservices`.
 
 Enforced by `scripts/check-dep-boundary.sh` + `scripts/check-source-boundary.sh` (baselines only ever shrink).
+Internal module layering inside `r2e-core` and `r2e-macros` (`L0..=L5` strict DAG, zero cycles) is documented in `docs/claude/layering-invariants.md` and enforced by `scripts/check-layering.py` — place every new feature piece in the lowest layer whose dependencies it needs.
 
 ### Core Concepts (summary — full detail: `docs/claude/core-concepts.md`)
 
@@ -169,6 +170,7 @@ impl UserController {
 | If your task involves… | Read this file |
 |---|---|
 | workspace layout, crate responsibilities in detail, dependency flow, axum/json/tokio boundary baselines and bridge points, checked-in generated code (OpenFGA proto client), `scripts/` inventory | `docs/claude/architecture.md` |
+| intra-crate module layering invariants (`L0..=L5` DAG for `r2e-core` and `r2e-macros`), where to place a new module/type/trait, `scripts/check-layering.py` | `docs/claude/layering-invariants.md` |
 | test layout, adding a test target/module, `tests/<name>/main.rs` grouping, fixtures, `env_lock()` | `docs/claude/testing-conventions.md` |
 | mutation testing, `cargo mutants`, `.cargo/mutants.toml`, missed/unviable mutants, `mutants.yml` CI | `docs/claude/mutation-testing.md` |
 | injection scopes detail, `#[anonymous]` rules, generated items (`__r2e_meta`, façade, request-data extractor), lifecycle hook semantics (`#[post_construct]`/`#[on_start]`/`#[pre_destroy]`), r2e-macros internal layout | `docs/claude/core-concepts.md` |

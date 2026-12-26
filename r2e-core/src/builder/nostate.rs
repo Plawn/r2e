@@ -575,7 +575,7 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
     /// AppBuilder::new()
     ///     .load_config::<AppConfig>()
     /// ```
-    pub fn load_config<C: crate::config::LoadableConfig>(
+    pub fn load_config<C: crate::beans::LoadableConfig>(
         mut self,
     ) -> WithLoadedConfig<C, P, R, Mods>
     where

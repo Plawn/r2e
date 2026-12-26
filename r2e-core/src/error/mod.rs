@@ -1,10 +1,13 @@
+pub mod panic;
 pub mod projection;
 mod rejection;
 mod schema;
+pub mod validation;
 
 pub use projection::{project_default, ErrorProjector};
 pub use rejection::{Rejection, RejectionKind};
 pub use schema::{ErrorSchema, ErrorSchemaInfo};
+pub use validation::{FieldError, ValidationErrorResponse};
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -54,7 +57,7 @@ pub enum HttpError {
     /// `status_of(Validation)` (e.g. 422) instead of a fixed 400.
     Validation {
         status: StatusCode,
-        response: crate::web::validation::ValidationErrorResponse,
+        response: ValidationErrorResponse,
     },
     Custom {
         status: StatusCode,
@@ -95,7 +98,7 @@ impl HttpError {
     }
 
     /// Shortcut for a 400 `HttpError::Validation` with the given field errors.
-    pub fn validation(response: crate::web::validation::ValidationErrorResponse) -> Self {
+    pub fn validation(response: ValidationErrorResponse) -> Self {
         HttpError::Validation {
             status: StatusCode::BAD_REQUEST,
             response,
@@ -361,13 +364,13 @@ impl From<Rejection> for HttpError {
         } = rejection;
         match (kind, details) {
             (RejectionKind::Validation, Some(details)) => {
-                match serde_json::from_value::<Vec<crate::web::validation::FieldError>>(details) {
+                match serde_json::from_value::<Vec<FieldError>>(details) {
                     // Keep the (possibly remapped) status: an envelope that
                     // delegates to `HttpError` must render its own
                     // `status_of(Validation)`, not a fixed 400.
                     Ok(errors) => HttpError::Validation {
                         status,
-                        response: crate::web::validation::ValidationErrorResponse { errors },
+                        response: ValidationErrorResponse { errors },
                     },
                     Err(_) => HttpError::from_status(status, message),
                 }

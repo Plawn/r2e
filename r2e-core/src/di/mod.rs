@@ -2,9 +2,9 @@
 //! bean-generated transverse traits, and the metadata registry.
 
 pub mod bundle;
-pub mod event_subscriber;
-pub mod late;
-pub mod lazy;
-pub mod meta;
+pub use crate::beans::event_subscriber;
+pub use crate::beans::late;
+pub use crate::beans::lazy;
+pub use crate::meta;
 pub mod module;
-pub mod scheduled_source;
+pub use crate::beans::scheduled_source;

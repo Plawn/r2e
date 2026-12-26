@@ -70,5 +70,4 @@ impl StopHandle {
 
 /// Boxed future returned by fallible lifecycle methods
 /// ([`PostConstruct::post_construct`](crate::beans::PostConstruct::post_construct)).
-pub type LifecycleFuture<'a> =
-    Pin<Box<dyn Future<Output = Result<(), Box<dyn std::error::Error + Send + Sync>>> + Send + 'a>>;
+pub use crate::beans::LifecycleFuture;

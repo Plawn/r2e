@@ -67,21 +67,21 @@ impl BeanRegistry {
             plugin_owner: None,
             bean_owner: None,
             plugin_owners: HashMap::new(),
-            graph_handle: crate::plugin::GraphHandle::new(),
+            graph_handle: super::GraphHandle::new(),
             panic_hook_slot: Default::default(),
         }
     }
 
     /// Share the app's panic-hook slot with this registry (see the field doc).
     /// Called once by `AppBuilder::new`.
-    pub(crate) fn set_panic_hook_slot(&mut self, slot: crate::runtime::panic::PanicHookSlot) {
+    pub(crate) fn set_panic_hook_slot(&mut self, slot: crate::error::panic::PanicHookSlot) {
         self.panic_hook_slot = slot;
     }
 
     /// The deferred-fill graph handle tied to this registry. The builder
     /// grabs it before `resolve()` consumes the registry and fills it once
     /// the resolved context is wrapped in its final `Arc`.
-    pub fn graph_handle(&self) -> crate::plugin::GraphHandle {
+    pub fn graph_handle(&self) -> super::GraphHandle {
         self.graph_handle.clone()
     }
 
@@ -219,7 +219,7 @@ impl BeanRegistry {
             self.lazy_beans.push(LazyBeanRegistration {
                 eager,
                 slot_factory: || {
-                    Arc::new(crate::di::lazy::LazySlot::new(|ctx| {
+                    Arc::new(super::lazy::LazySlot::new(|ctx| {
                         Box::pin(async move { unwrap_lazy::<T, _>(T::build(&ctx)) })
                     }))
                 },
@@ -270,7 +270,7 @@ impl BeanRegistry {
             self.lazy_beans.push(LazyBeanRegistration {
                 eager,
                 slot_factory: || {
-                    Arc::new(crate::di::lazy::LazySlot::new(|ctx| {
+                    Arc::new(super::lazy::LazySlot::new(|ctx| {
                         Box::pin(async move { unwrap_lazy::<T, _>(T::build(&ctx).await) })
                     }))
                 },
@@ -340,7 +340,7 @@ impl BeanRegistry {
     /// default/override pattern) keeps a single hook — resolve dedups the
     /// registrations to one instance, and its tasks must not be scheduled
     /// twice.
-    pub fn register_scheduled_source<T: crate::di::scheduled_source::ScheduledSource>(&mut self) {
+    pub fn register_scheduled_source<T: super::scheduled_source::ScheduledSource>(&mut self) {
         let tid = TypeId::of::<T>();
         if self.scheduled_sources.iter().any(|(t, _, _)| *t == tid) {
             return;
@@ -438,12 +438,12 @@ impl BeanRegistry {
         self.service_sources.push((
             tid,
             type_name::<T>(),
-            crate::runtime::service::StopSpec::of::<T>(),
+            super::service::StopSpec::of::<T>(),
             Box::new(|ctx: &BeanContext, shutdown| {
                 let service = T::from_context(ctx);
                 // The global `services.enabled` switch. `R2eConfig` is a bean
                 // whenever the app loaded a config; absent → services enabled.
-                let globally_enabled = crate::runtime::service::services_enabled(
+                let globally_enabled = super::service::services_enabled(
                     ctx.try_get::<crate::config::R2eConfig>().as_ref(),
                 );
                 Box::pin(async move {
@@ -451,11 +451,11 @@ impl BeanRegistry {
                     // moment (the task is about to run) — see
                     // `ServiceComponent::enabled`.
                     if !globally_enabled {
-                        crate::runtime::service::log_services_globally_disabled();
+                        super::service::log_services_globally_disabled();
                         return;
                     }
                     if !service.enabled() {
-                        crate::runtime::service::log_service_disabled(
+                        super::service::log_service_disabled(
                             type_name::<T>(),
                             T::enabled_gate(),
                         );
@@ -495,7 +495,7 @@ impl BeanRegistry {
     /// Idempotent per type (default/override registers twice, fills once);
     /// pinning the bean itself skips registration, so the slot stays empty and
     /// methods run undecorated — same as a skipped `#[post_construct]`.
-    pub fn register_deco_fill<T: crate::decorators::decorator::BeanDecoFill + Clone>(&mut self) {
+    pub fn register_deco_fill<T: super::BeanDecoFill + Clone>(&mut self) {
         let tid = TypeId::of::<T>();
         if self.deco_fills.iter().any(|(t, _)| *t == tid) {
             return;
@@ -543,7 +543,7 @@ impl BeanRegistry {
         &mut self,
     ) -> Vec<(
         &'static str,
-        crate::runtime::service::StopSpec,
+        super::service::StopSpec,
         ServiceSourceHook,
     )> {
         std::mem::take(&mut self.service_sources)
@@ -563,7 +563,7 @@ impl BeanRegistry {
             Box::new(move || {
                 Box::pin(async move { bean.pre_destroy().await })
                     as Pin<Box<dyn Future<Output = ()> + Send>>
-            }) as crate::plugin::AsyncShutdownHook
+            }) as super::AsyncShutdownHook
         }));
     }
 

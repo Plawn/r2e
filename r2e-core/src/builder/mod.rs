@@ -24,7 +24,8 @@ pub use app::{boot_error_report, exit_on_boot_error, launch, App};
 pub use bootable::BootableApp;
 pub use prepared::{PreparedApp, PER_WORKER_REQUIRES_SHARDING_MSG};
 pub use registration::{
-    RegisterController, RegisterControllers, RegisterModule, RegisterModules, SpawnService,
+    ControllerTuple, RegisterController, RegisterControllers, RegisterModule, RegisterModules,
+    SpawnService,
 };
 pub use running::RunningApp;
 pub use task_registry::{ScheduledTaskMarker, TaskRegistryHandle};
@@ -32,6 +33,7 @@ pub use task_registry::{ScheduledTaskMarker, TaskRegistryHandle};
 pub use ws_sessions::WsSessions;
 
 use crate::beans::{AsyncBean, Bean, BeanRegistry, Producer, Registrable};
+use crate::beans::BuildHList;
 use crate::controller::Controller;
 use crate::di::meta::MetaRegistry;
 use crate::di::module::{
@@ -43,7 +45,7 @@ use crate::plugin::{DeferredAction, DeferredContext, PluginInstall, RoutesEffect
 use crate::rt::CancelToken;
 use crate::runtime::lifecycle::{DrainHook, ShutdownHook, StartupHook, StopHandle};
 use crate::runtime::service::{ServiceComponent, StopPhase};
-use crate::type_list::{AllGroupsSatisfied, AllSatisfied, BeanState, BuildHList, ProvisionIndex, PushRequired, TAppend, TCons, TNil};
+use crate::type_list::{AllGroupsSatisfied, AllSatisfied, BeanState, ProvisionIndex, PushRequired, TAppend, TCons, TNil};
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::marker::PhantomData;
@@ -76,7 +78,7 @@ pub type WithLoadedConfig<C, P, R, Mods> = AppBuilder<
             crate::config::LiveConfigRegistry,
             TCons<
                 crate::config::R2eConfig,
-                <<C as crate::config::LoadableConfig>::Children as TAppend<P>>::Output,
+                <<C as crate::beans::LoadableConfig>::Children as TAppend<P>>::Output,
             >,
         >,
     >,
@@ -176,127 +178,8 @@ pub struct ServeHook {
     pub(crate) each_cycle: bool,
 }
 
-/// A listener handed out by [`ServeContext::bind_tcp`].
-///
-/// `handover` is cancelled when a later dev-reload cycle takes the same
-/// socket (never in production). Serve through [`into_incoming`]: the
-/// stream checks the handover before every accept and, when it ends (or is
-/// dropped) — or when [`stop_signal`] resolves — tells the store this holder
-/// has released the socket. The next cycle's `bind_tcp` waits for that
-/// acknowledgement before it gets the socket (bounded: a holder that has
-/// not acknowledged after 5 s is logged and overridden), so barring that
-/// fail-open no connection is accepted by the previous server once the new
-/// one is serving.
-///
-/// [`stop_signal`]: BoundListener::stop_signal
-///
-/// [`into_incoming`]: BoundListener::into_incoming
-pub struct BoundListener {
-    /// The bound socket.
-    pub listener: crate::rt::TcpListener,
-    /// Fires when a later cycle takes over the socket.
-    pub handover: CancelToken,
-    /// Cancelled on drop: "this holder no longer accepts".
-    pub(crate) release: ReleaseGuard,
-}
-
-/// Fires its token on drop — the holder's acknowledgement that it stopped
-/// accepting (whether it exited cleanly, was dropped, or never served).
-pub(crate) struct ReleaseGuard(pub(crate) CancelToken);
-
-impl Drop for ReleaseGuard {
-    fn drop(&mut self) {
-        self.0.cancel();
-    }
-}
-
-impl BoundListener {
-    /// A future that resolves when either the given shutdown token or the
-    /// handover token fires — the signal to stop accepting connections.
-    ///
-    /// Its resolution **is** the holder's acknowledgement: the moment it
-    /// resolves the socket is released to the next dev-reload holder, so the
-    /// caller must not accept after awaiting it. This is what a
-    /// `select!`-style accept loop (tonic's) needs — it may take the signal
-    /// branch, break, and keep the incoming stream alive while draining
-    /// connections; the release must not wait for that drain.
-    pub fn stop_signal(
-        &self,
-        shutdown: CancelToken,
-    ) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
-        let handover = self.handover.clone();
-        let released = self.release.0.clone();
-        async move {
-            crate::rt::select! {
-                _ = shutdown.cancelled() => {}
-                _ = handover.cancelled() => {}
-            }
-            released.cancel();
-        }
-    }
-
-    /// Turn the listener into an accept stream that ends on `shutdown` or on
-    /// the handover, checking those *before* every accept — so a queued
-    /// connection is never taken once the stop was signalled — and releases
-    /// the socket to the next holder when it ends or is dropped. Feed it to
-    /// `serve_with_incoming_shutdown` (tonic) together with
-    /// [`stop_signal`](Self::stop_signal), or drive it from any accept loop.
-    pub fn into_incoming(self, shutdown: CancelToken) -> HandoverIncoming {
-        let stop = Box::pin(self.stop_signal(shutdown));
-        HandoverIncoming {
-            listener: self.listener,
-            stop,
-            release: Some(self.release),
-            done: false,
-        }
-    }
-}
-
-/// Accept stream of a [`BoundListener`] — see [`BoundListener::into_incoming`].
-///
-/// Yields `Result<TcpStream, io::Error>`; ends (`None`) once the stop signal
-/// fired. Ending, or dropping the stream, releases the socket to the next
-/// dev-reload holder.
-pub struct HandoverIncoming {
-    listener: crate::rt::TcpListener,
-    stop: std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>,
-    release: Option<ReleaseGuard>,
-    done: bool,
-}
-
-impl HandoverIncoming {
-    /// Local address of the underlying socket.
-    pub fn local_addr(&self) -> std::io::Result<std::net::SocketAddr> {
-        self.listener.local_addr()
-    }
-}
-
-impl futures_core::Stream for HandoverIncoming {
-    type Item = Result<crate::rt::TcpStream, std::io::Error>;
-
-    fn poll_next(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-    ) -> std::task::Poll<Option<Self::Item>> {
-        use std::task::Poll;
-        if self.done {
-            return Poll::Ready(None);
-        }
-        // Stop signal first, then accept: never take a connection once the
-        // stop (shutdown or handover) is observable.
-        if self.stop.as_mut().poll(cx).is_ready() {
-            self.done = true;
-            // Acknowledge: the next holder may start serving now.
-            drop(self.release.take());
-            return Poll::Ready(None);
-        }
-        match self.listener.poll_accept(cx) {
-            Poll::Pending => Poll::Pending,
-            Poll::Ready(Ok((stream, _))) => Poll::Ready(Some(Ok(stream))),
-            Poll::Ready(Err(e)) => Poll::Ready(Some(Err(e))),
-        }
-    }
-}
+pub use crate::runtime::listener::{BoundListener, HandoverIncoming};
+pub(crate) use crate::runtime::listener::ReleaseGuard;
 
 /// Context handed to serve hooks ([`DeferredContext::on_serve`]) when the
 /// server starts.

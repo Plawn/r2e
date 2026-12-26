@@ -127,7 +127,7 @@ pub trait Controller<T: Clone + Send + Sync + 'static, W = ()>: Send + Sync + 's
     /// Push metadata about this controller's routes into the registry.
     ///
     /// Called by `register_controller()`. The default implementation is a no-op.
-    fn register_meta(_registry: &mut crate::di::meta::MetaRegistry) {}
+    fn register_meta(_registry: &mut crate::meta::MetaRegistry) {}
 
     /// Register event consumers for this controller.
     ///

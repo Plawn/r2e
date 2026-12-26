@@ -26,7 +26,7 @@ pub(super) fn reuse_clone_of<T: Clone + Send + Sync + 'static>(
 /// hook is never consulted — but the field is a plain fn pointer and needs a
 /// value. Returning `None` keeps any accidental call safe (treated as "cannot
 /// reuse, rebuild").
-pub(super) fn reuse_clone_none(_ctx: &BeanContext) -> Option<Box<dyn Any + Send + Sync>> {
+pub(crate) fn reuse_clone_none(_ctx: &BeanContext) -> Option<Box<dyn Any + Send + Sync>> {
     None
 }
 

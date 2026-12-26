@@ -4,8 +4,9 @@
 //! `BeanState` wrapper that holds the whole list behind one `Arc`.
 
 use r2e_core::type_list::{
-    AllSatisfied, BeanAccess, BeanLookup, BeanState, BuildHList, HCons, HNil, HasBean, TCons, TNil,
+    AllSatisfied, BeanAccess, BeanLookup, BeanState, HCons, HNil, HasBean, TCons, TNil,
 };
+use r2e_core::BuildHList;
 use r2e_core::BeanRegistry;
 
 #[derive(Clone, Debug, PartialEq)]

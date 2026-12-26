@@ -66,7 +66,7 @@ struct StoredListener {
 #[cfg(feature = "dev-reload")]
 #[doc(hidden)]
 pub struct DevBind {
-    pub bound: crate::builder::BoundListener,
+    pub bound: super::listener::BoundListener,
     pub previous_released: Option<crate::rt::CancelToken>,
 }
 
@@ -88,7 +88,7 @@ const HANDOVER_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs
 pub async fn bind_listener(
     owner: &'static str,
     addr: String,
-) -> Result<crate::builder::BoundListener, crate::beans::BootError> {
+) -> Result<super::listener::BoundListener, crate::beans::BootError> {
     let DevBind {
         bound,
         previous_released,
@@ -263,10 +263,10 @@ pub fn get_or_bind_listener(
         (cloned, None)
     };
     Ok(DevBind {
-        bound: crate::builder::BoundListener {
+        bound: super::listener::BoundListener {
             listener: crate::rt::TcpListener::from_std(std_listener)?,
             handover,
-            release: crate::builder::ReleaseGuard(released),
+            release: super::listener::ReleaseGuard(released),
         },
         previous_released,
     })

@@ -210,7 +210,7 @@ impl BeanRegistry {
         // stash them on the context. Reversed so disposal runs in reverse
         // registration order (last registered disposes first).
         if !disposer_builders.is_empty() {
-            let mut hooks: Vec<crate::plugin::AsyncShutdownHook> =
+            let mut hooks: Vec<super::AsyncShutdownHook> =
                 disposer_builders.into_iter().map(|d| d(&ctx)).collect();
             hooks.reverse();
             ctx.disposers = std::sync::Mutex::new(hooks);

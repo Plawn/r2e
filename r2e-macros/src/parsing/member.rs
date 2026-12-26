@@ -12,28 +12,9 @@
 
 use crate::extract::plugins::{RoutePlugin, GRPC_PLUGINS, HTTP_PLUGINS, MCP_PLUGINS};
 use crate::extract::strip_known_attrs;
+pub use crate::model::types::MemberDef;
 use crate::model::types::{IdentityParam, MethodDecorators};
 use crate::parsing::identity_param::{parse_identity_param, strip_identity_param_attrs};
-
-/// One parsed transport member: what every transport reads off a method,
-/// before its own shape (HTTP path, MCP arguments, gRPC trait method) is
-/// layered on top.
-pub struct MemberDef {
-    /// The method name.
-    pub name: syn::Ident,
-    /// The method item, decorator/marker attributes and the identity
-    /// parameter's marker stripped.
-    pub fn_item: syn::ImplItemFn,
-    /// Parsed decorator attributes, restricted to the transport's plugins.
-    pub decorators: MethodDecorators,
-    /// The `#[inject(identity)]` handler parameter, if any.
-    pub identity_param: Option<IdentityParam>,
-    /// The doc comment, verbatim (line structure preserved).
-    pub doc: Option<String>,
-    /// Whether the method carries `#[deprecated]` (a standard attribute,
-    /// left on the method).
-    pub deprecated: bool,
-}
 
 /// Per-transport parsing rules for [`parse_member`] and friends.
 pub struct MemberRules {

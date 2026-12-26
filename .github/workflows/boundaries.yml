@@ -21,6 +21,9 @@ jobs:
       - name: Source boundary (src/ occurrences)
         run: ./scripts/check-source-boundary.sh
 
+      - name: Intra-crate layering invariants (r2e-core & r2e-macros)
+        run: python3 scripts/check-layering.py
+
   openfga-proto:
     name: OpenFGA generated client is in sync
     runs-on: ubuntu-latest

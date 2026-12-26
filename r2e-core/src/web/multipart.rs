@@ -253,6 +253,26 @@ impl MultipartFields {
     }
 }
 
+impl From<MultipartError> for crate::error::Rejection {
+    fn from(e: MultipartError) -> Self {
+        use crate::error::RejectionKind;
+        let kind = match &e {
+            MultipartError::FieldTooLarge { .. } | MultipartError::PayloadTooLarge { .. } => {
+                RejectionKind::PayloadTooLarge
+            }
+            // A missing/unparsable field answered 400 in 0.4; `MalformedBody`
+            // keeps that status (and keeps the spec's inferred status right).
+            MultipartError::MissingField(_)
+            | MultipartError::ParseError { .. }
+            | MultipartError::AxumError(_)
+            | MultipartError::ReadError(_) => RejectionKind::MalformedBody,
+        };
+        let mut rejection = Self::new(kind, e.to_string());
+        rejection.source = Some(std::sync::Arc::new(e));
+        rejection
+    }
+}
+
 // ── FromMultipart trait ──────────────────────────────────────────────────────
 
 /// Trait for types that can be constructed from multipart form fields.
@@ -265,9 +285,9 @@ pub trait FromMultipart: Sized {
 
 // ── MultipartSchema trait ────────────────────────────────────────────────────
 
-/// OpenAPI form schema for `FromMultipart` types. Defined in [`crate::di::meta`]
+/// OpenAPI form schema for `FromMultipart` types. Defined in [`crate::meta`]
 /// (always compiled); re-exported here as the user-facing path.
-pub use crate::di::meta::MultipartSchema;
+pub use crate::meta::MultipartSchema;
 
 // ── TypedMultipart extractor ─────────────────────────────────────────────────
 

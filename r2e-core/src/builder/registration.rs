@@ -21,7 +21,6 @@
 //! Both traits are exported from the prelude.
 
 use super::*;
-use crate::type_list::ControllerTuple;
 
 /// Registers a [`FeatureModule`] on the NoState builder, inferring the
 /// encapsulation-check witnesses.
@@ -328,3 +327,199 @@ where
         Tup::register_all(self)
     }
 }
+
+// ── Batch controller registration ────────────────────────────────────────
+
+/// Registers a tuple of controllers in one call.
+///
+/// Implemented for tuples of 1 to 16 controllers (arity 1–16). Every
+/// element must implement [`Controller<T, Wi>`](crate::controller::Controller)
+/// with its dependency list satisfied by the state, so a non-controller in the
+/// tuple — or a controller with a missing bean — is a clear compile error.
+///
+/// `W` collects one `(Wi, Di)` witness pair per element (extraction markers +
+/// dependency indices); it is always inferred.
+///
+/// ```ignore
+/// app.register_controllers::<(UserController, AccountController, DataController)>()
+/// ```
+pub trait ControllerTuple<T: Clone + Send + Sync + 'static, W> {
+    /// Fold every controller in the tuple through
+    /// `register_controller`, in tuple order.
+    fn register_all(builder: AppBuilder<T>) -> AppBuilder<T>;
+}
+
+macro_rules! impl_controller_tuple {
+    ($(($C:ident, $W:ident, $D:ident)),+) => {
+        impl<T, $($C, $W, $D),+> ControllerTuple<T, ($(($W, $D),)+)> for ($($C,)+)
+        where
+            T: Clone + Send + Sync + 'static,
+            $(
+                $C: crate::controller::Controller<T, $W>,
+                <$C as crate::controller::Controller<T, $W>>::Deps: AllSatisfied<T, $D>,
+            )+
+        {
+            fn register_all(
+                builder: AppBuilder<T>,
+            ) -> AppBuilder<T> {
+                builder
+                    $(.register_controller_impl::<$C, $W, $D>())+
+            }
+        }
+    };
+}
+
+impl_controller_tuple!((C0, W0, D0));
+impl_controller_tuple!((C0, W0, D0), (C1, W1, D1));
+impl_controller_tuple!((C0, W0, D0), (C1, W1, D1), (C2, W2, D2));
+impl_controller_tuple!((C0, W0, D0), (C1, W1, D1), (C2, W2, D2), (C3, W3, D3));
+impl_controller_tuple!(
+    (C0, W0, D0),
+    (C1, W1, D1),
+    (C2, W2, D2),
+    (C3, W3, D3),
+    (C4, W4, D4)
+);
+impl_controller_tuple!(
+    (C0, W0, D0),
+    (C1, W1, D1),
+    (C2, W2, D2),
+    (C3, W3, D3),
+    (C4, W4, D4),
+    (C5, W5, D5)
+);
+impl_controller_tuple!(
+    (C0, W0, D0),
+    (C1, W1, D1),
+    (C2, W2, D2),
+    (C3, W3, D3),
+    (C4, W4, D4),
+    (C5, W5, D5),
+    (C6, W6, D6)
+);
+impl_controller_tuple!(
+    (C0, W0, D0),
+    (C1, W1, D1),
+    (C2, W2, D2),
+    (C3, W3, D3),
+    (C4, W4, D4),
+    (C5, W5, D5),
+    (C6, W6, D6),
+    (C7, W7, D7)
+);
+impl_controller_tuple!(
+    (C0, W0, D0),
+    (C1, W1, D1),
+    (C2, W2, D2),
+    (C3, W3, D3),
+    (C4, W4, D4),
+    (C5, W5, D5),
+    (C6, W6, D6),
+    (C7, W7, D7),
+    (C8, W8, D8)
+);
+impl_controller_tuple!(
+    (C0, W0, D0),
+    (C1, W1, D1),
+    (C2, W2, D2),
+    (C3, W3, D3),
+    (C4, W4, D4),
+    (C5, W5, D5),
+    (C6, W6, D6),
+    (C7, W7, D7),
+    (C8, W8, D8),
+    (C9, W9, D9)
+);
+impl_controller_tuple!(
+    (C0, W0, D0),
+    (C1, W1, D1),
+    (C2, W2, D2),
+    (C3, W3, D3),
+    (C4, W4, D4),
+    (C5, W5, D5),
+    (C6, W6, D6),
+    (C7, W7, D7),
+    (C8, W8, D8),
+    (C9, W9, D9),
+    (C10, W10, D10)
+);
+impl_controller_tuple!(
+    (C0, W0, D0),
+    (C1, W1, D1),
+    (C2, W2, D2),
+    (C3, W3, D3),
+    (C4, W4, D4),
+    (C5, W5, D5),
+    (C6, W6, D6),
+    (C7, W7, D7),
+    (C8, W8, D8),
+    (C9, W9, D9),
+    (C10, W10, D10),
+    (C11, W11, D11)
+);
+impl_controller_tuple!(
+    (C0, W0, D0),
+    (C1, W1, D1),
+    (C2, W2, D2),
+    (C3, W3, D3),
+    (C4, W4, D4),
+    (C5, W5, D5),
+    (C6, W6, D6),
+    (C7, W7, D7),
+    (C8, W8, D8),
+    (C9, W9, D9),
+    (C10, W10, D10),
+    (C11, W11, D11),
+    (C12, W12, D12)
+);
+impl_controller_tuple!(
+    (C0, W0, D0),
+    (C1, W1, D1),
+    (C2, W2, D2),
+    (C3, W3, D3),
+    (C4, W4, D4),
+    (C5, W5, D5),
+    (C6, W6, D6),
+    (C7, W7, D7),
+    (C8, W8, D8),
+    (C9, W9, D9),
+    (C10, W10, D10),
+    (C11, W11, D11),
+    (C12, W12, D12),
+    (C13, W13, D13)
+);
+impl_controller_tuple!(
+    (C0, W0, D0),
+    (C1, W1, D1),
+    (C2, W2, D2),
+    (C3, W3, D3),
+    (C4, W4, D4),
+    (C5, W5, D5),
+    (C6, W6, D6),
+    (C7, W7, D7),
+    (C8, W8, D8),
+    (C9, W9, D9),
+    (C10, W10, D10),
+    (C11, W11, D11),
+    (C12, W12, D12),
+    (C13, W13, D13),
+    (C14, W14, D14)
+);
+impl_controller_tuple!(
+    (C0, W0, D0),
+    (C1, W1, D1),
+    (C2, W2, D2),
+    (C3, W3, D3),
+    (C4, W4, D4),
+    (C5, W5, D5),
+    (C6, W6, D6),
+    (C7, W7, D7),
+    (C8, W8, D8),
+    (C9, W9, D9),
+    (C10, W10, D10),
+    (C11, W11, D11),
+    (C12, W12, D12),
+    (C13, W13, D13),
+    (C14, W14, D14),
+    (C15, W15, D15)
+);

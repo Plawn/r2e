@@ -1,6 +1,6 @@
-use super::{DeferredAction, EffectsSlot, PluginBuildContext, PluginSetupContext};
+use super::{DeferredAction, EffectsSlot, PluginBuildContext, PluginDeps, PluginSetupContext};
 use crate::builder::{AppBuilder, NoState};
-use crate::type_list::{PluginDeps, PluginProvisions, TAppend};
+use crate::type_list::{PluginProvisions, TAppend};
 
 // ── Pre-state Plugin traits ────────────────────────────────────────────────
 
@@ -162,7 +162,7 @@ pub trait Plugin: Send + Sized + 'static {
     /// ```ignore
     /// type Deps = ();
     /// ```
-    type Deps: crate::type_list::PluginDeps;
+    type Deps: PluginDeps;
 
     /// The plugin's typed configuration section.
     ///

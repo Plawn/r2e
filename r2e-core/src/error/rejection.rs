@@ -698,49 +698,6 @@ impl From<crate::http::multipart::MultipartRejection> for Rejection {
     }
 }
 
-#[cfg(feature = "multipart")]
-impl From<crate::web::multipart::MultipartError> for Rejection {
-    fn from(e: crate::web::multipart::MultipartError) -> Self {
-        use crate::web::multipart::MultipartError as M;
-        let kind = match &e {
-            M::FieldTooLarge { .. } | M::PayloadTooLarge { .. } => RejectionKind::PayloadTooLarge,
-            // A missing/unparsable field answered 400 in 0.4; `MalformedBody`
-            // keeps that status (and keeps the spec's inferred status right).
-            M::MissingField(_) | M::ParseError { .. } | M::AxumError(_) | M::ReadError(_) => {
-                RejectionKind::MalformedBody
-            }
-        };
-        let mut rejection = Self::new(kind, e.to_string());
-        rejection.source = Some(Arc::new(e));
-        rejection
-    }
-}
-
-impl From<crate::web::params::ParamError> for Rejection {
-    fn from(e: crate::web::params::ParamError) -> Self {
-        Self::new(e.location.rejection_kind(), e.message)
-    }
-}
-
-impl From<crate::web::validation::ValidationErrorResponse> for Rejection {
-    fn from(v: crate::web::validation::ValidationErrorResponse) -> Self {
-        let details = serde_json::to_value(&v.errors).unwrap_or(serde_json::Value::Null);
-        Self::new(RejectionKind::Validation, "Validation failed").with_details(details)
-    }
-}
-
-impl From<&garde::Report> for Rejection {
-    fn from(report: &garde::Report) -> Self {
-        crate::web::validation::ValidationErrorResponse::from_report(report).into()
-    }
-}
-
-impl From<garde::Report> for Rejection {
-    fn from(report: garde::Report) -> Self {
-        Self::from(&report)
-    }
-}
-
 /// Body read failures of the raw-body extractors (`Bytes`, `String`): a 413
 /// over the body limit, otherwise a 400 (`BodyRead`); invalid UTF-8 in a
 /// `String` body is `MalformedBody`.
@@ -849,12 +806,6 @@ impl From<crate::http::ws::WebSocketUpgradeRejection> for Rejection {
         let mut rejection = Self::from_status(r.status(), r.body_text());
         rejection.source = Some(Arc::new(r));
         rejection
-    }
-}
-
-impl From<crate::decorators::guards::GuardError> for Rejection {
-    fn from(e: crate::decorators::guards::GuardError) -> Self {
-        Self::from_status(e.status, e.message)
     }
 }
 

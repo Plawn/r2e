@@ -1,7 +1,4 @@
-#[allow(unused_imports)] // referenced by intra-doc links
-use super::{Plugin, PluginBuildContext};
-
-// ── Plugin build machinery ─────────────────────────────────────────────────
+// ── GraphHandle ────────────────────────────────────────────────────────────
 
 /// A cheap, cloneable, **deferred-fill** handle on the final resolved bean
 /// graph.
@@ -76,7 +73,7 @@ use super::{Plugin, PluginBuildContext};
 /// Code that may outlive the graph should treat `None` as "the app is shutting
 /// down", not as a bug.
 #[derive(Clone, Default)]
-pub struct GraphHandle(crate::di::late::Late<std::sync::Weak<crate::beans::BeanContext>>);
+pub struct GraphHandle(super::late::Late<std::sync::Weak<super::BeanContext>>);
 
 impl GraphHandle {
     /// Create an empty (unfilled) handle. Internal — the builder owns filling.
