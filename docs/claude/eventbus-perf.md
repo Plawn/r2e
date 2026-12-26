@@ -37,15 +37,18 @@ distributed backends (`backends/iggy`, `backends/kafka`, `backends/pulsar`,
       `bus.rs:789`) — N types = N connections + fetch loops. Optionally
       multiplex several topics onto one consumer with a topic→type dispatch
       map. **Measure before doing.**
-- [ ] **Kafka: blocking `commit_consumer_state(CommitMode::Sync)` in the
-      consumer drain tail** (`backends/kafka/src/bus.rs:898`). The shutdown
-      producer flush was moved to `spawn_blocking` (`bus.rs:739`) but this
-      final commit still blocks the async drain; moving it needs care around
-      the `StreamConsumer` borrow + manual-commit invariants.
-- [ ] **Iggy: real producer batching for `emit_nowait`.** Currently a
-      spawn-per-emit backed by a oneshot (`backends/iggy/src/bus.rs:451`).
-      A channel + background flush batcher coalescing same-topic messages was
-      deferred until spawn-per-emit throughput is shown insufficient.
+- [x] **Kafka: blocking `commit_consumer_state(CommitMode::Sync)` in the
+      consumer drain tail** (`backends/kafka/src/bus.rs`,
+      `backends/kafka/src/request.rs`). Moved into
+      `commit_final_offsets_blocking` (`rt::spawn_blocking`) so final
+      synchronous offset commits and consumer close never stall async runtime
+      worker threads.
+- [x] **Iggy: real producer batching for `emit_nowait`.** Replaced
+      spawn-per-emit in `backends/iggy/src/bus.rs` with a lazily-started
+      bounded channel + background coalescing batcher
+      (`backends/iggy/src/batcher.rs`) that groups same-`(topic, partition_key)`
+      messages into a single `send_messages` RPC (bounded by batch size and a
+      short linger window) and drains cleanly on `shutdown()`.
 
 ## Verification gaps (still open)
 

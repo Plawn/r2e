@@ -888,11 +888,36 @@ async fn run_consumer_inner(
 
     // Final synchronous commit of everything stored during the drain, so a
     // clean shutdown does not needlessly redeliver acked messages. Only needed
-    // when librdkafka's periodic committer is off.
-    if manual_commit
-        && let Err(e) = consumer.commit_consumer_state(CommitMode::Sync) {
-            tracing::debug!(topic = %topic_name, "final commit skipped: {e}");
+    // when librdkafka's periodic committer is off. Run on the blocking pool so
+    // `CommitMode::Sync` (and consumer close) never stalls an async worker.
+    if manual_commit {
+        commit_final_offsets_blocking(consumer, topic_name, "final commit").await;
+    }
+}
+
+/// Run the final `CommitMode::Sync` offset commit on the blocking pool so
+/// consumer drain/shutdown never stalls an async runtime worker thread.
+pub(crate) async fn commit_final_offsets_blocking(
+    consumer: StreamConsumer<R2eConsumerContext>,
+    topic_name: &str,
+    label: &'static str,
+) {
+    let topic = topic_name.to_owned();
+    match rt::spawn_blocking(move || {
+        let res = consumer.commit_consumer_state(CommitMode::Sync);
+        drop(consumer);
+        res
+    })
+    .await
+    {
+        Ok(Ok(())) => {}
+        Ok(Err(e)) => {
+            tracing::debug!(topic = %topic, "{label} skipped: {e}");
         }
+        Err(join_err) => {
+            tracing::warn!(topic = %topic, error = %join_err, "kafka {label} task failed during shutdown");
+        }
+    }
 }
 
 /// Apply a single completion decision to the tracker and consumer.

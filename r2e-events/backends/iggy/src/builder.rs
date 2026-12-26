@@ -6,6 +6,7 @@ use r2e_core::rt;
 use r2e_events::backend::{instance_id, reply_topic, BackendState, PendingRequests, TopicRegistry};
 use r2e_events::{DlqPublisher, EventBusError};
 
+use crate::batcher::BatcherSlot;
 use crate::bus::IggyEventBus;
 use crate::config::{IggyConfig, Transport};
 use crate::error::map_iggy_error;
@@ -106,6 +107,7 @@ impl IggyEventBusBuilder {
                 pending: Arc::new(PendingRequests::new()),
                 request_cancel: rt::CancelToken::new(),
                 rr_cancels: std::sync::Mutex::new(Default::default()),
+                batcher: std::sync::Mutex::new(BatcherSlot::default()),
             }
         });
 

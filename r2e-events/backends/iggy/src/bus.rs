@@ -20,6 +20,7 @@ use r2e_events::{
     RequestOptions, ResponderHandle, SubscriptionHandle,
 };
 
+use crate::batcher::{BatchKey, BatcherSlot, IggyTarget, PendingEmit};
 use crate::builder::IggyEventBusBuilder;
 use crate::config::IggyConfig;
 use crate::error::map_iggy_error;
@@ -232,6 +233,59 @@ impl IggyEventBus {
         });
 
         Ok(())
+    }
+
+    /// Enqueue a serialized event onto the background producer batcher so
+    /// concurrent `emit_nowait` calls targeting the same `(topic, partition_key)`
+    /// coalesce into a single `send_messages` RPC instead of spawning a task
+    /// per message.
+    async fn enqueue_emit(
+        &self,
+        topic_name: Arc<str>,
+        payload: Vec<u8>,
+        metadata: EventMetadata,
+    ) -> Result<EmitReceipt, EventBusError> {
+        let headers = Self::build_headers(&metadata)?;
+        self.ensure_topic(&topic_name).await?;
+
+        let topic_id = self.resolve_topic_id(&topic_name)?;
+        let partitioning = match metadata.partition_key.as_deref() {
+            Some(key) => Partitioning::messages_key_str(key)
+                .map_err(|e| EventBusError::Serialization(e.to_string()))?,
+            None => Partitioning::balanced(),
+        };
+        let message = IggyMessage::builder()
+            .payload(bytes::Bytes::from(payload))
+            .user_headers(headers)
+            .build()
+            .map_err(|e| EventBusError::Serialization(e.to_string()))?;
+
+        let tx = BatcherSlot::sender(
+            &self.inner.batcher,
+            &self.inner.client,
+            &self.inner.stream_id,
+        )?;
+        let (receipt_tx, receipt_rx) = rt::sync::oneshot::channel();
+        let item = PendingEmit {
+            key: BatchKey {
+                topic: topic_name,
+                partition_key: metadata.partition_key,
+            },
+            target: IggyTarget {
+                topic_id,
+                partitioning,
+            },
+            message,
+            receipt: receipt_tx,
+        };
+
+        tx.send(item).await.map_err(|_| EventBusError::Shutdown)?;
+
+        Ok(EmitReceipt::new(async move {
+            receipt_rx
+                .await
+                .map_err(|_| EventBusError::Other("iggy producer batcher dropped".to_string()))?
+        }))
     }
 }
 
@@ -459,37 +513,8 @@ impl EventBus for IggyEventBus {
             let payload = r2e_core::json::to_vec(&event)
                 .map_err(|e| EventBusError::Serialization(e.to_string()))?;
             let topic_name = bus.resolve_topic::<E>();
-            let metadata = EventMetadata::new();
-
-            let headers = Self::build_headers(&metadata)?;
-            bus.ensure_topic(&topic_name).await?;
-
-            let stream_id = bus.inner.stream_id.clone();
-            let topic_id = bus.resolve_topic_id(&topic_name)?;
-            let partitioning = match metadata.partition_key.as_deref() {
-                Some(key) => Partitioning::messages_key_str(key)
-                    .map_err(|e| EventBusError::Serialization(e.to_string()))?,
-                None => Partitioning::balanced(),
-            };
-            let msg = IggyMessage::builder()
-                .payload(bytes::Bytes::from(payload))
-                .user_headers(headers)
-                .build()
-                .map_err(|e| EventBusError::Serialization(e.to_string()))?;
-
-            let client = bus.inner.client.clone();
-            let (tx, rx) = rt::sync::oneshot::channel();
-            rt::spawn(async move {
-                let result = client
-                    .send_messages(&stream_id, &topic_id, &partitioning, &mut [msg])
-                    .await;
-                let _ = tx.send(result.map_err(map_iggy_error));
-            });
-
-            Ok(EmitReceipt::new(async move {
-                rx.await
-                    .map_err(|_| EventBusError::Other("iggy send task dropped".to_string()))?
-            }))
+            bus.enqueue_emit(topic_name, payload, EventMetadata::new())
+                .await
         }
     }
 
@@ -508,36 +533,7 @@ impl EventBus for IggyEventBus {
             let payload = r2e_core::json::to_vec(&event)
                 .map_err(|e| EventBusError::Serialization(e.to_string()))?;
             let topic_name = bus.resolve_topic::<E>();
-
-            let headers = Self::build_headers(&metadata)?;
-            bus.ensure_topic(&topic_name).await?;
-
-            let stream_id = bus.inner.stream_id.clone();
-            let topic_id = bus.resolve_topic_id(&topic_name)?;
-            let partitioning = match metadata.partition_key.as_deref() {
-                Some(key) => Partitioning::messages_key_str(key)
-                    .map_err(|e| EventBusError::Serialization(e.to_string()))?,
-                None => Partitioning::balanced(),
-            };
-            let msg = IggyMessage::builder()
-                .payload(bytes::Bytes::from(payload))
-                .user_headers(headers)
-                .build()
-                .map_err(|e| EventBusError::Serialization(e.to_string()))?;
-
-            let client = bus.inner.client.clone();
-            let (tx, rx) = rt::sync::oneshot::channel();
-            rt::spawn(async move {
-                let result = client
-                    .send_messages(&stream_id, &topic_id, &partitioning, &mut [msg])
-                    .await;
-                let _ = tx.send(result.map_err(map_iggy_error));
-            });
-
-            Ok(EmitReceipt::new(async move {
-                rx.await
-                    .map_err(|_| EventBusError::Other("iggy send task dropped".to_string()))?
-            }))
+            bus.enqueue_emit(topic_name, payload, metadata).await
         }
     }
 
@@ -711,6 +707,9 @@ impl EventBus for IggyEventBus {
 
             // Clear handlers
             inner.state.handlers.write().await.clear();
+
+            // Flush any queued `emit_nowait` batches before disconnecting the client.
+            BatcherSlot::close_and_drain(&inner.batcher, timeout).await;
 
             // Disconnect client
             if let Err(e) = inner.client.shutdown().await {
