@@ -6387,6 +6387,7 @@ dependencies = [
 name = "r2e-prometheus"
 version = "0.13.0"
 dependencies = [
+ "dashmap",
  "http",
  "metrics",
  "metrics-util",
