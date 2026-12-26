@@ -28,6 +28,7 @@ http = {workspace = true}
 metrics = {workspace = true, optional = true}
 
 [dev-dependencies]
+r2e-core = {workspace = true, features = ["yaml"]}
 tokio = {workspace = true, features = ["macros", "rt-multi-thread"]}
 tower = {workspace = true, features = ["util"]}
 metrics = {workspace = true}

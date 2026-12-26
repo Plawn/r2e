@@ -7,6 +7,7 @@ use super::{
     ResponseBodySchema, ResponseContent,
 };
 use crate::error::RejectionKind;
+#[cfg(feature = "validation")]
 use garde::Validate;
 use serde_json::Value;
 use std::marker::PhantomData;
@@ -39,6 +40,7 @@ impl<T: ParamsMetadata> Probe<T> {
     }
 }
 
+#[cfg(feature = "validation")]
 impl<T: Validate> Probe<T>
 where
     T::Context: Default,

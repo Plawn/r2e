@@ -5,7 +5,9 @@ pub(crate) mod cacheable_derive;
 pub(crate) mod config_derive;
 pub(crate) mod decorator_bean_derive;
 pub(crate) mod from_config_value_derive;
+#[cfg(feature = "multipart")]
 pub(crate) mod from_multipart;
+#[cfg(feature = "mcp")]
 pub(crate) mod object_params_derive;
 pub(crate) mod params_derive;
 pub(crate) mod provide_bundle_derive;

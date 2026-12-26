@@ -1,3 +1,4 @@
+use std::fmt::Write as _;
 use std::sync::Once;
 use std::time::Duration;
 
@@ -55,31 +56,99 @@ fn warn_unresolved_ip(controller: &str, method: &str) {
     });
 }
 
-/// Resolve the bucket key fragment for an IP-keyed limit.
+/// Stack-backed string buffer for formatting composite rate-limit bucket keys
+/// without heap allocation in the common case (keys up to 256 bytes).
+/// Spills to a single heap `String` if a key exceeds the inline buffer.
+struct KeyBuf {
+    buf: [u8; 256],
+    len: usize,
+    overflow: Option<String>,
+}
+
+impl KeyBuf {
+    #[inline]
+    fn new() -> Self {
+        Self {
+            buf: [0u8; 256],
+            len: 0,
+            overflow: None,
+        }
+    }
+
+    #[inline]
+    fn as_str(&self) -> &str {
+        match &self.overflow {
+            Some(s) => s.as_str(),
+            None => std::str::from_utf8(&self.buf[..self.len])
+                .expect("KeyBuf contains only UTF-8 slices written via Write::write_str"),
+        }
+    }
+}
+
+impl std::fmt::Write for KeyBuf {
+    fn write_str(&mut self, s: &str) -> std::fmt::Result {
+        if let Some(overflow) = &mut self.overflow {
+            overflow.push_str(s);
+            return Ok(());
+        }
+        let bytes = s.as_bytes();
+        if self.len + bytes.len() <= self.buf.len() {
+            self.buf[self.len..self.len + bytes.len()].copy_from_slice(bytes);
+            self.len += bytes.len();
+        } else {
+            let mut owned = String::with_capacity(self.len + bytes.len());
+            owned.push_str(
+                std::str::from_utf8(&self.buf[..self.len])
+                    .expect("KeyBuf contains only UTF-8 slices written via Write::write_str"),
+            );
+            owned.push_str(s);
+            self.overflow = Some(owned);
+        }
+        Ok(())
+    }
+}
+
+/// Resolve the client IP for an IP-keyed limit, warning once if unresolved.
 ///
 /// `forwarded` is the **parsed** leftmost `X-Forwarded-For` entry: a malformed
 /// header value arrives here as `None`, so it can never suppress the peer
 /// fallback nor mint a bucket of its own. Both sources render through
 /// [`IpAddr`]'s `Display`, which canonicalizes IPv6 aliases — one address, one
 /// bucket.
-fn ip_fragment(
+fn resolve_ip(
     source: IpSource,
     forwarded: Option<std::net::IpAddr>,
     peer: Option<std::net::IpAddr>,
     controller: &str,
     method: &str,
-) -> String {
+) -> Option<ClientIp> {
     let resolved = match source {
         IpSource::ForwardedThenPeer => forwarded
             .map(ClientIp::Forwarded)
             .or_else(|| peer.map(ClientIp::Peer)),
         IpSource::Peer => peer.map(ClientIp::Peer),
     };
-    match resolved {
-        Some(ip) => ip.to_string(),
+    if resolved.is_none() {
+        warn_unresolved_ip(controller, method);
+    }
+    resolved
+}
+
+/// Format an IP-keyed bucket key directly into `out`.
+fn write_ip_key(
+    out: &mut KeyBuf,
+    controller: &str,
+    method: &str,
+    source: IpSource,
+    forwarded: Option<std::net::IpAddr>,
+    peer: Option<std::net::IpAddr>,
+) {
+    match resolve_ip(source, forwarded, peer, controller, method) {
+        Some(ip) => {
+            let _ = write!(out, "{controller}:{method}:ip:{ip}");
+        }
         None => {
-            warn_unresolved_ip(controller, method);
-            "unknown".to_string()
+            let _ = write!(out, "{controller}:{method}:ip:unknown");
         }
     }
 }
@@ -583,9 +652,11 @@ impl<I: Identity> Guard<I> for RateLimitGuard {
         if !self.enabled {
             return std::future::ready(Ok(()));
         }
-        let scope = format!("{}:{}", ctx.controller_name, ctx.method_name);
-        let key = match self.key {
-            RateLimitKeyKind::Global => format!("{scope}:global"),
+        let mut key = KeyBuf::new();
+        match self.key {
+            RateLimitKeyKind::Global => {
+                let _ = write!(key, "{}:{}:global", ctx.controller_name, ctx.method_name);
+            }
             RateLimitKeyKind::User => {
                 let Some(sub) = ctx.identity.map(|i| i.sub()) else {
                     return std::future::ready(Err(identity_required(
@@ -593,20 +664,27 @@ impl<I: Identity> Guard<I> for RateLimitGuard {
                         ctx.method_name,
                     )));
                 };
-                format!("{scope}:user:{sub}")
+                let _ = write!(
+                    key,
+                    "{}:{}:user:{sub}",
+                    ctx.controller_name, ctx.method_name
+                );
             }
             RateLimitKeyKind::Ip => {
-                let ip = ip_fragment(
+                write_ip_key(
+                    &mut key,
+                    ctx.controller_name,
+                    ctx.method_name,
                     self.ip_source,
                     ctx.forwarded_ip(),
                     ctx.peer_ip(),
-                    ctx.controller_name,
-                    ctx.method_name,
                 );
-                format!("{scope}:ip:{ip}")
             }
-        };
-        let result = if self.registry.try_acquire(&key, self.max, self.window_secs) {
+        }
+        let result = if self
+            .registry
+            .try_acquire(key.as_str(), self.max, self.window_secs)
+        {
             Ok(())
         } else {
             Err(too_many_requests())
@@ -642,29 +720,31 @@ impl PreAuthGuard for PreAuthRateLimitGuard {
         if !self.enabled {
             return std::future::ready(Ok(()));
         }
-        let scope = format!("{}:{}", ctx.controller_name, ctx.method_name);
-        let key = match self.key {
-            RateLimitKeyKind::Global => format!("{scope}:global"),
-            RateLimitKeyKind::Ip => {
-                let ip = ip_fragment(
-                    self.ip_source,
-                    ctx.forwarded_ip(),
-                    ctx.peer_ip(),
-                    ctx.controller_name,
-                    ctx.method_name,
-                );
-                format!("{scope}:ip:{ip}")
-            }
-            RateLimitKeyKind::User => {
-                // No public constructor produces this (per-user is `RateLimit` /
+        let mut key = KeyBuf::new();
+        match self.key {
+            RateLimitKeyKind::Global | RateLimitKeyKind::User => {
+                // No public constructor produces `User` (per-user is `RateLimit` /
                 // `ConfiguredRateLimit`, which are post-auth guards); a
                 // hand-built `PreAuthRateLimitGuard` with `User` has no identity
                 // to key on, so tighten to the global bucket rather than invent
                 // an `anonymous` one.
-                format!("{scope}:global")
+                let _ = write!(key, "{}:{}:global", ctx.controller_name, ctx.method_name);
             }
-        };
-        let result = if self.registry.try_acquire(&key, self.max, self.window_secs) {
+            RateLimitKeyKind::Ip => {
+                write_ip_key(
+                    &mut key,
+                    ctx.controller_name,
+                    ctx.method_name,
+                    self.ip_source,
+                    ctx.forwarded_ip(),
+                    ctx.peer_ip(),
+                );
+            }
+        }
+        let result = if self
+            .registry
+            .try_acquire(key.as_str(), self.max, self.window_secs)
+        {
             Ok(())
         } else {
             Err(too_many_requests())

@@ -17,6 +17,19 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Breaking
 
+- Feature-gated `garde` behind `validation` and `serde_yaml` behind `yaml` (CT-3).
+  Both are enabled in `r2e-core`'s `default = ["validation", "yaml"]`, so default
+  consumers are unaffected; crates depending on `r2e-core` with
+  `default-features = false` must opt into `validation` and/or `yaml` if they use
+  `garde::Validate`, `From<garde::Report> for Rejection`, `application.yaml`, or
+  `R2eConfig::from_yaml_str`.
+- `ProvisionIndex` (CT-5): widened to a two-tier 16×8 (128-slot `SuperBlock` over
+  16-slot `Block`) index for `TCons` provisions and 16-slot `StateBlock` for `HCons`
+  state, with 16-stride unrolling of `BuildHList`, `AllGroupsSatisfied`, and
+  `BeanLookup` (and `BuildHList::Output` no longer requires `Clone` since `BeanState<L>`
+  wraps `Arc<L>`). Fluent `AppBuilder` chains and `Here`/`There` state witnesses are
+  unaffected; generic code spelling `ProvisionIndex::Index` directly or wrapping a
+  non-`TNil`/`HNil`-terminated custom tail should follow `docs/migration/di-provision-index.md`.
 - Unified the two `ParamLocation` enums (`r2e_core::di::meta::ParamLocation` and
   `r2e_core::web::params::ParamLocation`) into a single type defined in
   `r2e_core::web::params` and re-exported at `r2e_core::di::meta::ParamLocation`

@@ -124,6 +124,17 @@ impl<K: Eq + Hash + Clone> RateLimiter<K> {
     ///
     /// Returns `true` if the request is allowed, `false` if rate-limited.
     pub fn try_acquire(&self, key: &K) -> bool {
+        // Fast path: mutate the existing bucket in place without cloning `K`.
+        if let Some(mut entry) = self.buckets.get_mut(key) {
+            let bucket = entry.value_mut();
+            return refill_and_try_consume(
+                &mut bucket.tokens,
+                &mut bucket.last_refill,
+                self.max_tokens,
+                self.window,
+            );
+        }
+
         let mut entry = self
             .buckets
             .entry(key.clone())
@@ -193,10 +204,32 @@ impl Default for InMemoryRateLimiter {
     }
 }
 
+#[inline]
+fn acquire_configured(bucket: &mut ConfiguredBucket, max_tokens: f64, window: Duration) -> bool {
+    // Re-tune the bucket when the caller's budget differs from the one it
+    // was created with (config-resolved budgets can change at any time).
+    if bucket.max_tokens != max_tokens {
+        bucket.max_tokens = max_tokens;
+        bucket.tokens = bucket.tokens.min(max_tokens);
+    }
+    bucket.window = window;
+    refill_and_try_consume(
+        &mut bucket.tokens,
+        &mut bucket.last_refill,
+        bucket.max_tokens,
+        bucket.window,
+    )
+}
+
 impl RateLimitBackend for InMemoryRateLimiter {
     fn try_acquire(&self, key: &str, max: u64, window_secs: u64) -> bool {
         let max_tokens = max as f64;
         let window = Duration::from_secs(window_secs);
+
+        // Fast path: existing bucket found by `&str` borrow — zero allocation.
+        if let Some(mut bucket) = self.buckets.get_mut(key) {
+            return acquire_configured(&mut bucket, max_tokens, window);
+        }
 
         let mut entry = self
             .buckets
@@ -208,20 +241,7 @@ impl RateLimitBackend for InMemoryRateLimiter {
                 last_refill: Instant::now(),
             });
 
-        let bucket = entry.value_mut();
-        // Re-tune the bucket when the caller's budget differs from the one it
-        // was created with (config-resolved budgets can change at any time).
-        if bucket.max_tokens != max_tokens {
-            bucket.max_tokens = max_tokens;
-            bucket.tokens = bucket.tokens.min(max_tokens);
-        }
-        bucket.window = window;
-        refill_and_try_consume(
-            &mut bucket.tokens,
-            &mut bucket.last_refill,
-            bucket.max_tokens,
-            bucket.window,
-        )
+        acquire_configured(entry.value_mut(), max_tokens, window)
     }
 }
 

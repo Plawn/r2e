@@ -25,6 +25,8 @@ quic = ["dep:quinn", "dep:h3", "dep:h3-quinn", "dep:rustls", "dep:rustls-pemfile
 axum = {workspace = true}
 bytes = {workspace = true}
 http = {workspace = true}
+hyper = {workspace = true, features = ["server", "http1", "http2"]}
+hyper-util = {workspace = true, features = ["server-auto", "server-graceful", "service", "tokio"]}
 serde = {workspace = true}
 # The dynamic-tree crate (`Value`, `json!`) and the default codec backend.
 # Never optional: `JsonError: From<serde_json::Error>` keeps the `Value`

@@ -26,6 +26,7 @@ pub trait __DoValidate {
     fn __maybe_validate(&self) -> Result<(), Rejection>;
 }
 
+#[cfg(feature = "validation")]
 impl<T: garde::Validate> __DoValidate for __AutoValidator<'_, T>
 where
     T::Context: Default,
@@ -47,4 +48,5 @@ impl<T> __SkipValidate for &__AutoValidator<'_, T> {
 }
 
 // Re-export garde::Validate for convenience.
+#[cfg(feature = "validation")]
 pub use garde::Validate;

@@ -10,6 +10,7 @@ use crate::error::{msg, SecurityError};
 use crate::identity::{DefaultIdentityBuilder, IdentityBuilder, IdentityBuilderWith};
 use crate::jwks::JwksCache;
 use crate::openid::RoleExtractor;
+use crate::token_cache::{TokenCache, TokenCacheConfig};
 
 /// Source of decoding keys: either a JWKS cache or a static key for testing.
 enum KeySource {
@@ -77,6 +78,9 @@ pub struct JwtClaimsValidator {
     /// path. The allow-list is small and fixed, so the narrowed variants are
     /// materialized up front and borrowed per validation instead.
     validations: Vec<(jsonwebtoken::Algorithm, Validation)>,
+    /// Optional bounded cache of validated [`StandardClaims`], keyed by the
+    /// SHA-256 digest of the raw bearer token. Disabled (`None`) by default.
+    token_cache: Option<TokenCache>,
 }
 
 impl JwtClaimsValidator {
@@ -126,21 +130,52 @@ impl JwtClaimsValidator {
     /// Create a new validator backed by a JWKS cache.
     pub fn new(jwks: Arc<JwksCache>, config: SecurityConfig) -> Self {
         let validations = Self::build_validations(&config);
+        let token_cache = config.token_cache.and_then(TokenCache::new);
         Self {
             key_source: KeySource::Jwks(jwks),
             config,
             validations,
+            token_cache,
         }
     }
 
     /// Create a new validator with a static decoding key (useful for testing).
     pub fn new_with_static_key(key: DecodingKey, config: SecurityConfig) -> Self {
         let validations = Self::build_validations(&config);
+        let token_cache = config.token_cache.and_then(TokenCache::new);
         Self {
             key_source: KeySource::Static(Arc::new(key)),
             config,
             validations,
+            token_cache,
         }
+    }
+
+    /// Enable the opt-in bounded cache of validated JWT claims.
+    ///
+    /// Repeated validations of the same bearer token via [`validate`](Self::validate)
+    /// or [`validate_shared`](Self::validate_shared) skip signature verification
+    /// and JSON deserialization until `min(token.exp + leeway, now + ttl)`.
+    /// Passing a disabled [`TokenCacheConfig`] (zero `ttl` or zero `max_entries`)
+    /// leaves caching disabled.
+    #[must_use]
+    pub fn with_token_cache(mut self, config: TokenCacheConfig) -> Self {
+        self.config.token_cache = config.is_enabled().then_some(config);
+        self.token_cache = TokenCache::new(config);
+        self
+    }
+
+    /// Clear all cached validated JWTs (a no-op when the token cache is disabled).
+    pub fn clear_token_cache(&self) {
+        if let Some(cache) = &self.token_cache {
+            cache.clear();
+        }
+    }
+
+    /// Number of entries currently held in the validated-token cache (0 when disabled).
+    #[doc(hidden)]
+    pub fn token_cache_len(&self) -> usize {
+        self.token_cache.as_ref().map_or(0, TokenCache::len)
     }
 
     /// Returns the security configuration.
@@ -161,7 +196,28 @@ impl JwtClaimsValidator {
     /// set of your own (or a fully dynamic `serde_json::Value`), use
     /// [`validate_as`](Self::validate_as).
     pub async fn validate(&self, token: &str) -> Result<StandardClaims, SecurityError> {
+        if self.token_cache.is_some() {
+            return self.validate_shared(token).await.map(|arc| (*arc).clone());
+        }
         self.validate_as(token).await
+    }
+
+    /// Validate a JWT token and return shared [`StandardClaims`] behind an `Arc`.
+    ///
+    /// When [`with_token_cache`](Self::with_token_cache) is enabled, cache hits
+    /// return an `Arc::clone` without re-verifying the signature or cloning the
+    /// claims tree.
+    pub async fn validate_shared(&self, token: &str) -> Result<Arc<StandardClaims>, SecurityError> {
+        if let Some(cache) = &self.token_cache {
+            let key = TokenCache::key(token);
+            if let Some(claims) = cache.get(&key) {
+                return Ok(claims);
+            }
+            let claims = Arc::new(self.validate_as::<StandardClaims>(token).await?);
+            cache.insert(key, Arc::clone(&claims), self.config.leeway_secs);
+            return Ok(claims);
+        }
+        Ok(Arc::new(self.validate_as::<StandardClaims>(token).await?))
     }
 
     /// Validate a JWT token and deserialize it into an application claim set.

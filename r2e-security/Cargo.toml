@@ -17,10 +17,12 @@ description = "JWT/OIDC security module for R2E - token validation, JWKS cache, 
 grpc = ["dep:r2e-grpc"]
 
 [dependencies]
+dashmap = {workspace = true}
 jsonwebtoken = {workspace = true}
 reqwest = {workspace = true, features = ["json", "rustls"]}
 serde = {workspace = true}
 serde_json = {workspace = true}
+sha2 = {workspace = true}
 tracing = {workspace = true}
 r2e-core = {workspace = true}
 r2e-grpc = {workspace = true, optional = true}
@@ -30,6 +32,7 @@ name = "grpc"
 required-features = ["grpc"]
 
 [dev-dependencies]
+r2e-core = {workspace = true, features = ["yaml"]}
 tonic = {workspace = true}
 http-body-util = {workspace = true}
 tokio = {workspace = true, features = ["full"]}

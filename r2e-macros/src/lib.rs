@@ -50,6 +50,20 @@
 //! controller internals are described in
 //! [`docs/claude/core-concepts.md`](https://github.com/plawn/r2e/blob/master/docs/claude/core-concepts.md).
 
+// Shared internal parsing/codegen helpers may only be reached when optional
+// transport features (`grpc`, `mcp`, `multipart`, `scheduler`) are enabled.
+// Keep `dead_code` active under the default full feature set so genuinely
+// unused helpers are still flagged during development.
+#![cfg_attr(
+    not(all(
+        feature = "scheduler",
+        feature = "grpc",
+        feature = "mcp",
+        feature = "multipart"
+    )),
+    allow(dead_code)
+)]
+
 extern crate proc_macro;
 use proc_macro::TokenStream;
 
@@ -57,7 +71,9 @@ pub(crate) mod attrs;
 pub(crate) mod codegen;
 pub(crate) mod derives;
 pub(crate) mod extract;
+#[cfg(feature = "grpc")]
 pub(crate) mod grpc_codegen;
+#[cfg(feature = "mcp")]
 pub(crate) mod mcp_codegen;
 pub(crate) mod model;
 pub(crate) mod parsing;
@@ -66,11 +82,15 @@ pub(crate) mod util;
 use attrs::{
     bean_attr, controller_attr, main_attr, module_attr, producer_attr, routes_attr, test_suite_attr,
 };
+#[cfg(feature = "multipart")]
+use derives::from_multipart;
+#[cfg(feature = "mcp")]
+use derives::object_params_derive;
 use derives::{
     api_error_derive, bean_derive, bg_service_derive, cacheable_derive, config_derive,
-    decorator_bean_derive, from_config_value_derive, from_multipart, object_params_derive,
-    params_derive, provide_bundle_derive,
+    decorator_bean_derive, from_config_value_derive, params_derive, provide_bundle_derive,
 };
+#[cfg(feature = "grpc")]
 use parsing::grpc_routes_parsing;
 
 /// Safety net for the controller-level decorator family (`#[guard]`,
@@ -1106,7 +1126,20 @@ pub fn managed(_args: TokenStream, input: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_derive(FromMultipart)]
 pub fn derive_from_multipart(input: TokenStream) -> TokenStream {
-    from_multipart::expand(input)
+    #[cfg(feature = "multipart")]
+    {
+        from_multipart::expand(input)
+    }
+    #[cfg(not(feature = "multipart"))]
+    {
+        let _ = input;
+        syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "#[derive(FromMultipart)] requires the `multipart` feature on `r2e` (or `r2e-core` / `r2e-macros`)",
+        )
+        .to_compile_error()
+        .into()
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1689,11 +1722,24 @@ pub fn derive_from_config_value(input: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_attribute]
 pub fn grpc_routes(args: TokenStream, input: TokenStream) -> TokenStream {
-    let args = syn::parse_macro_input!(args as grpc_routes_parsing::GrpcRoutesArgs);
-    let item = syn::parse_macro_input!(input as syn::ItemImpl);
-    match grpc_routes_parsing::parse(args, item) {
-        Ok(def) => grpc_codegen::generate(&def).into(),
-        Err(err) => err.to_compile_error().into(),
+    #[cfg(feature = "grpc")]
+    {
+        let args = syn::parse_macro_input!(args as grpc_routes_parsing::GrpcRoutesArgs);
+        let item = syn::parse_macro_input!(input as syn::ItemImpl);
+        match grpc_routes_parsing::parse(args, item) {
+            Ok(def) => grpc_codegen::generate(&def).into(),
+            Err(err) => err.to_compile_error().into(),
+        }
+    }
+    #[cfg(not(feature = "grpc"))]
+    {
+        let _ = (args, input);
+        syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "#[grpc_routes] requires the `grpc` feature on `r2e` (or `r2e-macros`)",
+        )
+        .to_compile_error()
+        .into()
     }
 }
 
@@ -1768,7 +1814,20 @@ pub fn method(_args: TokenStream, input: TokenStream) -> TokenStream {
 /// `serde::Deserialize` and `schemars::JsonSchema`.
 #[proc_macro_derive(ObjectParams)]
 pub fn derive_object_params(input: TokenStream) -> TokenStream {
-    object_params_derive::expand(input)
+    #[cfg(feature = "mcp")]
+    {
+        object_params_derive::expand(input)
+    }
+    #[cfg(not(feature = "mcp"))]
+    {
+        let _ = input;
+        syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "#[derive(ObjectParams)] requires the `mcp` feature on `r2e` (or `r2e-macros`)",
+        )
+        .to_compile_error()
+        .into()
+    }
 }
 
 // ---------------------------------------------------------------------------

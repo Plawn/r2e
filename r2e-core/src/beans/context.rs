@@ -191,10 +191,11 @@ impl crate::type_list::BeanLookup for BeanContext {
 /// value-level [`HCons`](crate::type_list::HCons) list by pulling each bean out
 /// of the resolved [`BeanContext`].
 ///
-/// Called once at the end of `AppBuilder::build_state()`.
+/// Implemented in 16-cell strides so large bean graphs stay well under the
+/// trait recursion limit. Called once at the end of `AppBuilder::build_state()`.
 pub trait BuildHList {
     /// The materialized value-level HList type.
-    type Output: Clone + Send + Sync + 'static;
+    type Output: Send + Sync + 'static;
 
     /// Pull every slot from the context, preserving list order.
     ///
@@ -215,6 +216,49 @@ pub trait BuildHList {
     }
 }
 
+macro_rules! ctx_hlist_ty {
+    ($head:ident => $tail:ty) => { crate::type_list::HCons<$head, $tail> };
+    ($head:ident, $($rest:ident),+ => $tail:ty) => {
+        crate::type_list::HCons<$head, ctx_hlist_ty!($($rest),+ => $tail)>
+    };
+}
+
+macro_rules! ctx_tlist_ty {
+    ($head:ident => $tail:ty) => { crate::type_list::TCons<$head, $tail> };
+    ($head:ident, $($rest:ident),+ => $tail:ty) => {
+        crate::type_list::TCons<$head, ctx_tlist_ty!($($rest),+ => $tail)>
+    };
+}
+
+macro_rules! ctx_build_hlist_val {
+    ($ctx:expr; $head:ident => $tail:expr) => {
+        crate::type_list::HCons {
+            head: $ctx.get::<$head>(),
+            tail: $tail,
+        }
+    };
+    ($ctx:expr; $head:ident, $($rest:ident),+ => $tail:expr) => {
+        crate::type_list::HCons {
+            head: $ctx.get::<$head>(),
+            tail: ctx_build_hlist_val!($ctx; $($rest),+ => $tail),
+        }
+    };
+}
+
+macro_rules! short_build_hlist {
+    ($($T:ident),+) => {
+        impl<$($T: Clone + Send + Sync + 'static),+> BuildHList
+            for ctx_tlist_ty!($($T),+ => crate::type_list::TNil)
+        {
+            type Output = ctx_hlist_ty!($($T),+ => crate::type_list::HNil);
+
+            fn build_hlist(ctx: &BeanContext) -> Self::Output {
+                ctx_build_hlist_val!(ctx; $($T),+ => crate::type_list::HNil)
+            }
+        }
+    };
+}
+
 impl BuildHList for crate::type_list::TNil {
     type Output = crate::type_list::HNil;
 
@@ -223,17 +267,46 @@ impl BuildHList for crate::type_list::TNil {
     }
 }
 
-impl<H, T> BuildHList for crate::type_list::TCons<H, T>
-where
-    H: Clone + Send + Sync + 'static,
-    T: BuildHList,
+short_build_hlist!(T0);
+short_build_hlist!(T0, T1);
+short_build_hlist!(T0, T1, T2);
+short_build_hlist!(T0, T1, T2, T3);
+short_build_hlist!(T0, T1, T2, T3, T4);
+short_build_hlist!(T0, T1, T2, T3, T4, T5);
+short_build_hlist!(T0, T1, T2, T3, T4, T5, T6);
+short_build_hlist!(T0, T1, T2, T3, T4, T5, T6, T7);
+short_build_hlist!(T0, T1, T2, T3, T4, T5, T6, T7, T8);
+short_build_hlist!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9);
+short_build_hlist!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10);
+short_build_hlist!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11);
+short_build_hlist!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12);
+short_build_hlist!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13);
+short_build_hlist!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14);
+
+impl<
+        T0: Clone + Send + Sync + 'static,
+        T1: Clone + Send + Sync + 'static,
+        T2: Clone + Send + Sync + 'static,
+        T3: Clone + Send + Sync + 'static,
+        T4: Clone + Send + Sync + 'static,
+        T5: Clone + Send + Sync + 'static,
+        T6: Clone + Send + Sync + 'static,
+        T7: Clone + Send + Sync + 'static,
+        T8: Clone + Send + Sync + 'static,
+        T9: Clone + Send + Sync + 'static,
+        T10: Clone + Send + Sync + 'static,
+        T11: Clone + Send + Sync + 'static,
+        T12: Clone + Send + Sync + 'static,
+        T13: Clone + Send + Sync + 'static,
+        T14: Clone + Send + Sync + 'static,
+        T15: Clone + Send + Sync + 'static,
+        Tail: BuildHList,
+    > BuildHList
+    for ctx_tlist_ty!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15 => Tail)
 {
-    type Output = crate::type_list::HCons<H, T::Output>;
+    type Output = ctx_hlist_ty!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15 => Tail::Output);
 
     fn build_hlist(ctx: &BeanContext) -> Self::Output {
-        crate::type_list::HCons {
-            head: ctx.get::<H>(),
-            tail: T::build_hlist(ctx),
-        }
+        ctx_build_hlist_val!(ctx; T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15 => Tail::build_hlist(ctx))
     }
 }

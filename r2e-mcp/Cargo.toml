@@ -24,6 +24,7 @@ loopback = ["rmcp/client", "dep:futures-util", "dep:futures-channel"]
 
 [dependencies]
 r2e-core = { workspace = true }
+r2e-macros = { workspace = true, features = ["mcp"] }
 # Only for the adapter implementing rmcp's `#[async_trait] SessionStore`.
 async-trait = { workspace = true }
 # OAuth resource-server layer (mcp.auth.*): JWT validation, JWKS cache,
@@ -56,6 +57,7 @@ serde_json = { workspace = true }
 tracing = { workspace = true }
 
 [dev-dependencies]
+r2e-core = { workspace = true, features = ["yaml"] }
 # TestJwt: offline HS256 tokens for the auth target (the `testing` feature's
 # `pin_mcp_validator` additionally needs `--features testing`).
 r2e-test = { workspace = true }

@@ -329,3 +329,38 @@ async fn the_report_route_label_is_the_matched_template() {
     assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
     assert_eq!(seen.lock().unwrap().as_slice(), ["/panic/{id}"]);
 }
+
+/// RT-3: `CatchPanicFuture` boxes its cold synchronous-unwind `Response` and
+/// shares `hook` + `projector` in a single `Arc` so the future stays compact
+/// across both install slots.
+#[test]
+fn catch_panic_future_does_not_embed_response_inline() {
+    let future_overhead =
+        std::mem::size_of::<r2e_core::runtime::panic::CatchPanicFuture<()>>();
+    let response_size = std::mem::size_of::<Response>();
+    assert!(
+        future_overhead < response_size,
+        "CatchPanicFuture<()> ({future_overhead} B) should stay smaller than Response ({response_size} B)"
+    );
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn a_synchronous_unwind_in_service_call_returns_500() {
+    use tower::{Layer, ServiceExt};
+
+    let svc = r2e_core::runtime::panic::CatchPanicLayer::new().layer(tower::service_fn(
+        |_req: r2e_core::http::Request| -> std::future::Ready<Result<Response, std::convert::Infallible>> {
+            panic!("sync boom");
+        },
+    ));
+    let req = r2e_core::http::Request::builder()
+        .uri("/sync")
+        .body(r2e_core::http::Body::empty())
+        .unwrap();
+    let response = svc.oneshot(req).await.expect("infallible");
+    assert_eq!(response.status(), StatusCode::INTERNAL_SERVER_ERROR);
+    assert_eq!(
+        body_string(response).await,
+        r#"{"error":"Internal server error"}"#
+    );
+}

@@ -5,7 +5,7 @@ use syn::spanned::Spanned;
 use super::pipeline::Pipeline;
 use super::plan::{plan_endpoint, sse_returns_result, Projection};
 use super::{
-    entry_generics, extract_sig_params, invocation_ident_for, receiver_ty_for,
+    entry_generics, exec_ident_for, extract_sig_params, invocation_ident_for, receiver_ty_for,
     ws_session_ident_for, RequestParams,
 };
 use crate::codegen::decorators;
@@ -74,65 +74,160 @@ pub(super) fn generate_single_handler(def: &RoutesImplDef, rm: &RouteMethod) -> 
     };
 
     let has_managed = !rm.managed_params.is_empty();
-    let has_guards = plan.has_guards();
     let has_body = !extracted.is_empty();
-    let needs_head = has_guards || has_managed;
-    // The `RequestHead` kept for managed acquisition must survive the body
-    // extraction (which consumes `__parts`), so the head values are cloned out
-    // first — the same four clones the former axum head extractors made.
-    // Guards alone borrow `__parts` and release it before any extractor runs.
-    let head_owned = has_managed && has_body;
 
     let open = pipeline.open();
-    let pre_auth = pipeline.pre_auth_guards();
+    let traits_import = pipeline.pipeline_traits_import();
+    let (pre_auth_helper, pre_auth) = pipeline.pre_auth_split();
     let bind = pipeline.bind_receiver();
     let identity = pipeline.identity_param(&all_params);
-    let head = needs_head.then(|| pipeline.head_bindings(head_owned));
-    let request_head = has_managed.then(|| pipeline.request_head());
-    let guards = pipeline.guards();
     let params = pipeline.params(extracted, request.last_consumes_body);
     let body_sink = (!has_body).then(|| quote! { let _ = __body; });
-    let validation = pipeline.validation(extracted);
 
     let fn_name_str = fn_ident.to_string();
     let controller_name_str = controller_name.to_string();
-    let inner = if plan.has_intercepts() {
-        if has_managed {
-            // Managed lifecycle inside the interceptor closure (see the
-            // invariant above). `__state_ref` is `Copy`, so the nested
-            // closures can capture it for acquisition and projection.
-            let state_ref = quote! { __state_ref };
-            let acquire = pipeline.managed_acquire(&rm.managed_params, &state_ref);
-            let finalize = pipeline.call_and_finalize(&call, &rm.managed_params, &state_ref);
-            let wrapped = decorators::wrap_with_interceptor_refs(
-                quote! { #acquire #finalize },
-                &fn_name_str,
-                &controller_name_str,
-                &plan.interceptor_refs(),
-                &krate,
-            );
-            quote! {
-                {
-                    let __state_ref: &__R2eS = &__state;
-                    #wrapped
-                }
+    let (guards_helper, head, request_head, guards, validation, exec_helper, inner) =
+        if !has_managed {
+            // Non-managed route (the common case): split guards, validation,
+            // interceptors, user handler call and `IntoResponse` out of the
+            // state-generic `__r2e_invoke_*` shell into non-generic helpers
+            // so changing the bean HList does not re-monomorphize route bodies
+            // (CT-1).
+            let (guards_helper, guards_call) = pipeline.guards_split();
+            let receiver_ty = receiver_ty_for(plan.anonymous, controller_name);
+            let exec_ident = exec_ident_for(controller_name, fn_ident);
+
+            let mut exec_deco_params = Vec::new();
+            let mut exec_deco_args = Vec::new();
+            if !plan.ctrl_intercept_fields().is_empty() {
+                let cs = plan
+                    .ctrl_set
+                    .as_ref()
+                    .expect("ctrl_intercept_fields implies ctrl_set");
+                let ty = &cs.struct_ident;
+                exec_deco_params.push(quote! { __ctrl_deco: &#ty });
+                exec_deco_args.push(quote! { __ctrl_deco });
             }
+            if !plan.method_intercept_fields().is_empty() {
+                let ds = plan
+                    .deco_set
+                    .as_ref()
+                    .expect("method_intercept_fields implies deco_set");
+                let ty = ds.ty();
+                exec_deco_params.push(quote! { __deco: &#ty });
+                exec_deco_args.push(quote! { __deco });
+            }
+
+            let exec_val_params: Vec<TokenStream> = all_params
+                .iter()
+                .map(|(i, pt)| {
+                    let arg = format_ident!("__arg_{}", i);
+                    let ty = &pt.ty;
+                    quote! { #arg: #ty }
+                })
+                .collect();
+            let exec_val_args: Vec<TokenStream> = all_params
+                .iter()
+                .map(|(i, _)| {
+                    let arg = format_ident!("__arg_{}", i);
+                    quote! { #arg }
+                })
+                .collect();
+
+            let validation_in_exec = pipeline.validation_or_err(extracted);
+            let exec_traits = (!extracted.is_empty()).then(|| pipeline.pipeline_traits_import());
+            let exec_body = if plan.has_intercepts() {
+                let wrapped = decorators::wrap_with_interceptor_refs(
+                    call.clone(),
+                    &fn_name_str,
+                    &controller_name_str,
+                    &plan.interceptor_refs(),
+                    &krate,
+                );
+                quote! { #krate::http::response::IntoResponse::into_response(#wrapped) }
+            } else {
+                quote! { #krate::http::response::IntoResponse::into_response(#call) }
+            };
+
+            let exec_helper = quote! {
+                #[allow(non_snake_case, unused_variables, unused_mut)]
+                #[allow(clippy::too_many_arguments)]
+                async fn #exec_ident(
+                    __ctrl: &#receiver_ty,
+                    #(#exec_deco_params,)*
+                    #(#exec_val_params,)*
+                ) -> ::core::result::Result<#krate::http::response::Response, #krate::Rejection> {
+                    #exec_traits
+                    #validation_in_exec
+                    ::core::result::Result::Ok(#exec_body)
+                }
+            };
+            let exec_call = quote! {
+                #exec_ident(
+                    __ctrl,
+                    #(#exec_deco_args,)*
+                    #(#exec_val_args,)*
+                ).await
+            };
+            (
+                guards_helper,
+                None,
+                None,
+                guards_call,
+                quote! {},
+                exec_helper,
+                exec_call,
+            )
         } else {
-            let wrapped = decorators::wrap_with_interceptor_refs(
-                call.clone(),
-                &fn_name_str,
-                &controller_name_str,
-                &plan.interceptor_refs(),
-                &krate,
-            );
-            quote! { #krate::http::response::IntoResponse::into_response(#wrapped) }
-        }
-    } else {
-        let state = quote! { &__state };
-        let acquire = pipeline.managed_acquire(&rm.managed_params, &state);
-        let finalize = pipeline.call_and_finalize(&call, &rm.managed_params, &state);
-        quote! { #acquire #finalize }
-    };
+            // `#[managed]` route: acquisition and finalisation depend on
+            // `&__state`. The `RequestHead` kept for acquisition must survive
+            // body extraction (which consumes `__parts`), so head values are
+            // cloned out first when the route also extracts params.
+            let head_owned = has_body;
+            let head = Some(pipeline.head_bindings(head_owned));
+            let request_head = Some(pipeline.request_head());
+            let guards = pipeline.guards();
+            let validation = pipeline.validation_or_err(extracted);
+            let inner = if plan.has_intercepts() {
+                // Managed lifecycle inside the interceptor closure (see the
+                // invariant above). `__state_ref` is `Copy`, so the nested
+                // closures can capture it for acquisition and projection.
+                let state_ref = quote! { __state_ref };
+                let acquire = pipeline.managed_acquire(&rm.managed_params, &state_ref, false);
+                let finalize =
+                    pipeline.call_and_finalize(&call, &rm.managed_params, &state_ref, false);
+                let wrapped = decorators::wrap_with_interceptor_refs(
+                    quote! { #acquire #finalize },
+                    &fn_name_str,
+                    &controller_name_str,
+                    &plan.interceptor_refs(),
+                    &krate,
+                );
+                quote! {
+                    ::core::result::Result::Ok({
+                        let __state_ref: &__R2eS = &__state;
+                        #wrapped
+                    })
+                }
+            } else {
+                let state = quote! { &__state };
+                let acquire = pipeline.managed_acquire(&rm.managed_params, &state, true);
+                let finalize = pipeline.call_and_finalize(&call, &rm.managed_params, &state, true);
+                quote! {
+                    #acquire
+                    #finalize
+                }
+            };
+            (
+                quote! {},
+                head,
+                request_head,
+                guards,
+                validation,
+                quote! {},
+                inner,
+            )
+        };
 
     let (generics, where_clause) = entry_generics(
         def,
@@ -148,10 +243,14 @@ pub(super) fn generate_single_handler(def: &RoutesImplDef, rm: &RouteMethod) -> 
     let predeco_items = &plan.predeco_items;
     let invocation = invocation_ident_for(controller_name, fn_ident);
     let core_ty = quote! { ::std::sync::Arc<#controller_name> };
+    let project_tail = pipeline.project_expr(quote! { __rej });
 
     quote! {
         #deco_items
         #predeco_items
+        #pre_auth_helper
+        #guards_helper
+        #exec_helper
 
         #[allow(non_snake_case, unused_variables, unused_mut)]
         #[allow(clippy::too_many_arguments)]
@@ -161,17 +260,24 @@ pub(super) fn generate_single_handler(def: &RoutesImplDef, rm: &RouteMethod) -> 
             #(#deco_params,)*
             __core: #core_ty,
         ) -> #krate::http::response::Response #where_clause {
-            #open
-            #pre_auth
-            #bind
-            #identity
-            #head
-            #request_head
-            #guards
-            #params
-            #body_sink
-            #validation
-            #inner
+            let __res: ::core::result::Result<#krate::http::response::Response, #krate::Rejection> = async {
+                #traits_import
+                #open
+                #pre_auth
+                #bind
+                #identity
+                #head
+                #request_head
+                #guards
+                #params
+                #body_sink
+                #validation
+                #inner
+            }.await;
+            match __res {
+                ::core::result::Result::Ok(__resp) => __resp,
+                ::core::result::Result::Err(__rej) => #project_tail,
+            }
         }
     }
 }
@@ -244,7 +350,9 @@ pub(super) fn generate_sse_handler(def: &RoutesImplDef, sm: &SseMethod) -> Token
             match #call {
                 ::core::result::Result::Ok(__stream) => __stream,
                 ::core::result::Result::Err(__err) => {
-                    return #krate::http::response::IntoResponse::into_response(__err);
+                    return ::core::result::Result::Ok(
+                        #krate::http::response::IntoResponse::into_response(__err),
+                    );
                 }
             }
         }
@@ -254,14 +362,50 @@ pub(super) fn generate_sse_handler(def: &RoutesImplDef, sm: &SseMethod) -> Token
 
     let has_body = !extracted.is_empty();
     let open = pipeline.open();
-    let pre_auth = pipeline.pre_auth_guards();
+    let traits_import = pipeline.pipeline_traits_import();
+    let (pre_auth_helper, pre_auth) = pipeline.pre_auth_split();
     let bind = pipeline.bind_receiver();
     let identity = pipeline.identity_param(&all_params);
-    let head = plan.has_guards().then(|| pipeline.head_bindings(false));
-    let guards = pipeline.guards();
+    let (guards_helper, guards) = pipeline.guards_split();
     let params = pipeline.params(extracted, request.last_consumes_body);
     let body_sink = (!has_body).then(|| quote! { let _ = __body; });
-    let validation = pipeline.validation(extracted);
+
+    let receiver_ty = receiver_ty_for(plan.anonymous, controller_name);
+    let exec_ident = exec_ident_for(controller_name, fn_ident);
+    let exec_val_params: Vec<TokenStream> = all_params
+        .iter()
+        .map(|(i, pt)| {
+            let arg = format_ident!("__arg_{}", i);
+            let ty = &pt.ty;
+            quote! { #arg: #ty }
+        })
+        .collect();
+    let exec_val_args: Vec<TokenStream> = all_params
+        .iter()
+        .map(|(i, _)| {
+            let arg = format_ident!("__arg_{}", i);
+            quote! { #arg }
+        })
+        .collect();
+    let validation_in_exec = pipeline.validation_or_err(extracted);
+    let exec_traits = (!extracted.is_empty()).then(|| pipeline.pipeline_traits_import());
+    let exec_helper = quote! {
+        #[allow(non_snake_case, unused_variables, unused_mut)]
+        #[allow(clippy::too_many_arguments)]
+        async fn #exec_ident(
+            __ctrl: &#receiver_ty,
+            #(#exec_val_params,)*
+            __r2e_shutdown: ::core::option::Option<#krate::rt::ShutdownToken>,
+        ) -> ::core::result::Result<#krate::http::response::Response, #krate::Rejection> {
+            #exec_traits
+            #validation_in_exec
+            let __stream = #krate::web::sse::until_shutdown(#stream, __r2e_shutdown);
+            ::core::result::Result::Ok(
+                #krate::http::response::IntoResponse::into_response(#keep_alive),
+            )
+        }
+    };
+    let project_tail = pipeline.project_expr(quote! { __rej });
 
     let (generics, where_clause) = entry_generics(
         def,
@@ -281,6 +425,9 @@ pub(super) fn generate_sse_handler(def: &RoutesImplDef, sm: &SseMethod) -> Token
     quote! {
         #deco_items
         #predeco_items
+        #pre_auth_helper
+        #guards_helper
+        #exec_helper
 
         #[allow(non_snake_case, unused_variables, unused_mut)]
         #[allow(clippy::too_many_arguments)]
@@ -291,17 +438,21 @@ pub(super) fn generate_sse_handler(def: &RoutesImplDef, sm: &SseMethod) -> Token
             __core: #core_ty,
             __r2e_shutdown: ::core::option::Option<#krate::rt::ShutdownToken>,
         ) -> #krate::http::response::Response #where_clause {
-            #open
-            #pre_auth
-            #bind
-            #identity
-            #head
-            #guards
-            #params
-            #body_sink
-            #validation
-            let __stream = #krate::web::sse::until_shutdown(#stream, __r2e_shutdown);
-            #krate::http::response::IntoResponse::into_response(#keep_alive)
+            let __res: ::core::result::Result<#krate::http::response::Response, #krate::Rejection> = async {
+                #traits_import
+                #open
+                #pre_auth
+                #bind
+                #identity
+                #guards
+                #params
+                #body_sink
+                #exec_ident(__ctrl, #(#exec_val_args,)* __r2e_shutdown).await
+            }.await;
+            match __res {
+                ::core::result::Result::Ok(__resp) => __resp,
+                ::core::result::Result::Err(__rej) => #project_tail,
+            }
         }
     }
 }
@@ -438,38 +589,26 @@ pub(super) fn generate_ws_handler(def: &RoutesImplDef, wm: &WsMethod) -> TokenSt
     };
 
     let open = pipeline.open();
-    let pre_auth = pipeline.pre_auth_guards();
+    let traits_import = pipeline.pipeline_traits_import();
+    let (pre_auth_helper, pre_auth) = pipeline.pre_auth_split();
     let bind = pipeline.bind_receiver();
     let identity = pipeline.identity_param(&all_params);
-    let head = plan.has_guards().then(|| pipeline.head_bindings(false));
-    let guards = pipeline.guards();
+    let (guards_helper, guards) = pipeline.guards_split();
     let params = pipeline.params(extracted, request.last_consumes_body);
-    let validation = pipeline.validation(extracted);
+    let validation = pipeline.validation_or_err(extracted);
     // The handshake is judged before everything else (#1526); only a missing
     // upgrade state on the connection (426 — not the client's fault, and the
     // in-process `TestApp` case) is deferred until after the pipeline.
-    let upgrade = {
-        let project = pipeline.project(quote! { __rej });
-        quote! {
-            let __ws_handshake = match #krate::web::ws::__judge_handshake(
-                <#krate::http::ws::WebSocketUpgrade as #krate::http::extract::FromRequestParts<__R2eS>>
-                    ::from_request_parts(&mut __parts, &__state).await,
-            ) {
-                Ok(__v) => __v,
-                #[allow(unreachable_code)]
-                Err(__rej) => #project
-            };
-        }
+    let upgrade = quote! {
+        let __ws_handshake = #krate::web::ws::__judge_handshake(
+            #krate::web::extract::extract_parts_unit::<#krate::http::ws::WebSocketUpgrade>(
+                &mut __parts,
+            )
+            .await,
+        )?;
     };
-    let upgrade_ready = {
-        let project = pipeline.project(quote! { __rej });
-        quote! {
-            let __ws_upgrade = match __ws_handshake {
-                Ok(__v) => __v,
-                #[allow(unreachable_code)]
-                Err(__rej) => #project
-            };
-        }
+    let upgrade_ready = quote! {
+        let __ws_upgrade = __ws_handshake?;
     };
     // `protocols = [..]`: negotiate the subprotocol on the upgrade. The first
     // entry of the route's list that the client also offered is echoed back in
@@ -555,10 +694,13 @@ pub(super) fn generate_ws_handler(def: &RoutesImplDef, wm: &WsMethod) -> TokenSt
     let invocation = invocation_ident_for(controller_name, fn_ident);
     let session = ws_session_ident_for(controller_name, fn_ident);
     let core_ty = quote! { ::std::sync::Arc<#controller_name> };
+    let project_tail = pipeline.project_expr(quote! { __rej });
 
     quote! {
         #deco_items
         #predeco_items
+        #pre_auth_helper
+        #guards_helper
 
         #[allow(non_snake_case, unused_variables)]
         #[allow(clippy::too_many_arguments)]
@@ -580,39 +722,47 @@ pub(super) fn generate_ws_handler(def: &RoutesImplDef, wm: &WsMethod) -> TokenSt
             __core: #core_ty,
             __ws_sessions: #krate::builder::WsSessions,
         ) -> #krate::http::response::Response #where_clause {
-            #open
-            // Handshake first (#1526): a non-upgrade request is refused
-            // before anything with a side effect runs for it.
-            #upgrade
-            #pre_auth
-            #bind
-            #identity
-            #head
-            #guards
-            #params
-            #validation
-            #upgrade_ready
-            #negotiate
-            #limits
-            let _ = __body;
-            #owned_receiver
-            #krate::http::response::IntoResponse::into_response(
-                __ws_upgrade.on_upgrade(move |__socket| async move {
-                    // The session body does NOT run in this detached task when
-                    // the app is served through `run()`: `run_session` moves it
-                    // to the tracked lane, so shutdown joins it under
-                    // `shutdown_grace_period` instead of killing it with the
-                    // runtime. Unserved apps (`TestApp`) run it right here.
-                    __ws_sessions.run_session(#session_label, move |__shutdown| async move {
-                        #session(
-                            &__owned,
-                            #(#forwarded_args,)*
-                            __socket,
-                            __shutdown,
-                        ).await
-                    }).await
-                })
-            )
+            let __res: ::core::result::Result<#krate::http::response::Response, #krate::Rejection> = async {
+                #traits_import
+                #open
+                // Handshake first (#1526): a non-upgrade request is refused
+                // before anything with a side effect runs for it.
+                #upgrade
+                #pre_auth
+                #bind
+                #identity
+                #guards
+                #params
+                #validation
+                #upgrade_ready
+                #negotiate
+                #limits
+                let _ = __body;
+                #owned_receiver
+                ::core::result::Result::Ok(
+                    #krate::http::response::IntoResponse::into_response(
+                        __ws_upgrade.on_upgrade(move |__socket| async move {
+                            // The session body does NOT run in this detached task when
+                            // the app is served through `run()`: `run_session` moves it
+                            // to the tracked lane, so shutdown joins it under
+                            // `shutdown_grace_period` instead of killing it with the
+                            // runtime. Unserved apps (`TestApp`) run it right here.
+                            __ws_sessions.run_session(#session_label, move |__shutdown| async move {
+                                #session(
+                                    &__owned,
+                                    #(#forwarded_args,)*
+                                    __socket,
+                                    __shutdown,
+                                ).await
+                            }).await
+                        })
+                    )
+                )
+            }.await;
+            match __res {
+                ::core::result::Result::Ok(__resp) => __resp,
+                ::core::result::Result::Err(__rej) => #project_tail,
+            }
         }
     }
 }

@@ -169,6 +169,7 @@ pub use crate::http::response::{
 // Middleware
 pub use crate::http::middleware::Next;
 
+#[cfg(feature = "validation")]
 pub use crate::web::validation::Validate;
 pub use r2e_macros::Params;
 

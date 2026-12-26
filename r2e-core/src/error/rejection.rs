@@ -320,7 +320,15 @@ impl Rejection {
     pub fn from_rendered(response: Response) -> Self {
         let (parts, body) = response.into_parts();
         let read = crate::http::body::to_bytes(body, 64 * 1024);
-        let message = futures_util::FutureExt::now_or_never(read)
+        let ready = {
+            let mut fut = std::pin::pin!(read);
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            match std::future::Future::poll(fut.as_mut(), &mut cx) {
+                std::task::Poll::Ready(val) => Some(val),
+                std::task::Poll::Pending => None,
+            }
+        };
+        let message = ready
             .and_then(Result::ok)
             .and_then(|bytes| crate::json::from_slice::<serde_json::Value>(&bytes).ok())
             .and_then(|value| value.get("error")?.as_str().map(str::to_owned))
@@ -697,6 +705,7 @@ impl From<crate::http::multipart::MultipartRejection> for Rejection {
         rejection
     }
 }
+
 
 /// Body read failures of the raw-body extractors (`Bytes`, `String`): a 413
 /// over the body limit, otherwise a 400 (`BodyRead`); invalid UTF-8 in a

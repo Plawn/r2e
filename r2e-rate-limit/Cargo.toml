@@ -17,4 +17,5 @@ r2e-core = {workspace = true}
 tracing = {workspace = true}
 
 [dev-dependencies]
+r2e-core = {workspace = true, features = ["yaml"]}
 tokio = {workspace = true, features = ["full"]}

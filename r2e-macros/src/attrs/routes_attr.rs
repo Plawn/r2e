@@ -19,7 +19,9 @@ use proc_macro2::TokenStream;
 
 use crate::codegen;
 use crate::extract::route::{is_fallback_attr, is_route_attr};
+#[cfg(feature = "mcp")]
 use crate::mcp_codegen;
+#[cfg(feature = "mcp")]
 use crate::parsing::mcp_routes_parsing;
 use crate::parsing::member::MCP_MEMBER_MARKERS;
 use crate::parsing::routes_parsing;
@@ -49,6 +51,7 @@ pub fn expand(args: TokenStream, input: proc_macro::TokenStream) -> TokenStream 
 }
 
 fn expand_impl(args: TokenStream, item: syn::ItemImpl) -> syn::Result<TokenStream> {
+    #[cfg(feature = "mcp")]
     let group = mcp_routes_parsing::parse_impl_args(args.clone())?;
 
     let methods = || {
@@ -72,9 +75,21 @@ fn expand_impl(args: TokenStream, item: syn::ItemImpl) -> syn::Result<TokenStrea
         ));
     }
 
-    if !has_http && first_mcp.is_some() {
-        let def = mcp_routes_parsing::parse(item, group)?;
-        return Ok(mcp_codegen::generate(&def));
+    if !has_http && let Some(mcp_attr) = first_mcp {
+        #[cfg(feature = "mcp")]
+        {
+            let _ = mcp_attr;
+            let def = mcp_routes_parsing::parse(item, group)?;
+            return Ok(mcp_codegen::generate(&def));
+        }
+        #[cfg(not(feature = "mcp"))]
+        {
+            return Err(syn::Error::new_spanned(
+                mcp_attr,
+                "MCP members (`#[tool]`/`#[resource]`/`#[prompt]`/`#[completion]`/`#[method]`) \
+                 require the `mcp` feature on `r2e` (or `r2e-macros`)",
+            ));
+        }
     }
 
     // Any argument — including a parsed-away `opt_in = false` — is MCP-only.

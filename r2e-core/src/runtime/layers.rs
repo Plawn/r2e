@@ -82,10 +82,15 @@ pub fn framework_fallbacks(
 /// to drop the connection service while a response body is still streaming.
 ///
 /// So the `Arc` is cloned into each request: [`GraphKeepAliveFuture`] carries it
-/// alongside the inner future, then hands it to the response **body**, which
-/// keeps it alive until the last frame has been produced. The guarantee is:
-/// *the graph outlives every request future and every response body derived
-/// from this router*, plus the router itself.
+/// alongside the inner future, then hands it to the response **body** whenever
+/// the body is streaming (unknown length and not already at end-of-stream),
+/// which keeps it alive until the last frame has been produced. Already
+/// materialized fixed-length / empty responses (`is_end_stream()` or
+/// `size_hint().exact().is_some()`, i.e. `Empty` and `Full<Bytes>` produced by
+/// `Json`, `String`, `Bytes`, errors, …) are returned directly without
+/// re-boxing in [`GraphBody`]. The guarantee is: *the graph outlives every
+/// request future and every streaming response body derived from this router*,
+/// plus the router itself.
 ///
 /// Installed once in `build_inner`, so every entry point that produces a
 /// router — `build()`, `build_with_consumers()`, `prepare()`/`serve()` — keeps
@@ -137,11 +142,24 @@ where
         let Some(graph) = this.graph.take() else {
             return Poll::Ready(Ok(response));
         };
-        // The response body outlives this future — hyper splits the response
-        // into head and body and may stream the body long after the service
-        // (and its future) are gone. Response *extensions* would not do: they
-        // travel with the head, which hyper drops independently. So the `Arc`
-        // rides inside the body itself.
+        // Fast path (RT-2): empty and already-materialized fixed-length bodies
+        // (`Empty`, `Full<Bytes>` from `Json`, `String`, `Bytes`, errors, …)
+        // hold buffered bytes and never run bean / `GraphHandle` logic during
+        // framing. Returning `response` directly avoids re-boxing `Body` via
+        // `Body::new(GraphBody { .. })` on every non-streaming HTTP response.
+        // Streaming bodies (`Body::from_stream`, SSE, chunked responses) have
+        // `is_end_stream() == false` and `size_hint().exact() == None`, so they
+        // still get wrapped in `GraphBody` to keep the graph alive until drain.
+        if http_body::Body::is_end_stream(response.body())
+            || http_body::Body::size_hint(response.body()).exact().is_some()
+        {
+            return Poll::Ready(Ok(response));
+        }
+        // The streaming response body outlives this future — hyper splits the
+        // response into head and body and may stream the body long after the
+        // service (and its future) are gone. Response *extensions* would not
+        // do: they travel with the head, which hyper drops independently. So
+        // the `Arc` rides inside the body itself.
         Poll::Ready(Ok(response.map(move |body| {
             crate::http::Body::new(GraphBody { inner: body, graph })
         })))

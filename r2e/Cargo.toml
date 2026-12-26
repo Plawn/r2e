@@ -21,8 +21,10 @@ description = "Quarkus-like ergonomic layer over Axum — declarative controller
 features = ["full"]
 
 [features]
-default = ["security", "events", "utils"]
-full = ["security", "events", "utils", "scheduler", "executor", "cache", "rate-limit", "openapi", "oidc", "prometheus", "observability", "ws", "multipart", "grpc", "grpc-reflection", "grpc-web", "static", "tenant", "mcp"]
+default = ["yaml", "validation", "events", "utils"]
+full = ["yaml", "validation", "security", "events", "utils", "scheduler", "executor", "cache", "rate-limit", "openapi", "oidc", "prometheus", "observability", "ws", "multipart", "grpc", "grpc-reflection", "grpc-web", "static", "tenant", "mcp"]
+yaml = ["r2e-core/yaml"]
+validation = ["r2e-core/validation"]
 security = ["dep:r2e-security"]
 events = ["dep:r2e-events"]
 utils = ["dep:r2e-utils"]
@@ -48,7 +50,7 @@ events-iggy = ["events", "dep:r2e-events-iggy"]
 events-kafka = ["events", "dep:r2e-events-kafka"]
 events-pulsar = ["events", "dep:r2e-events-pulsar"]
 events-rabbitmq = ["events", "dep:r2e-events-rabbitmq"]
-scheduler = ["dep:r2e-scheduler", "executor"]
+scheduler = ["dep:r2e-scheduler", "executor", "r2e-macros/scheduler"]
 # Scheduler test helpers (`r2e::r2e_scheduler::testing::SchedulerTestExt`,
 # `app.scheduler().run("job")`). Dev-graph only (pulls r2e-test) — enable it
 # from [dev-dependencies], not [dependencies].
@@ -66,8 +68,8 @@ prometheus = ["dep:r2e-prometheus"]
 metrics-facade = ["prometheus", "r2e-prometheus/metrics-facade"]
 openfga = ["dep:r2e-openfga"]
 observability = ["dep:r2e-observability"]
-grpc = ["dep:r2e-grpc", "r2e-security?/grpc"]
-mcp = ["dep:r2e-mcp"]
+grpc = ["dep:r2e-grpc", "r2e-security?/grpc", "r2e-macros/grpc"]
+mcp = ["dep:r2e-mcp", "r2e-macros/mcp"]
 # MCP test helpers (`r2e::r2e_mcp::testing::pin_mcp_validator`). Dev-graph
 # only (pulls r2e-test) — enable it from [dev-dependencies], not [dependencies].
 mcp-testing = ["mcp", "r2e-mcp/testing"]

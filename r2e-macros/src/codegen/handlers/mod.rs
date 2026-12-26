@@ -54,6 +54,24 @@ pub(super) fn invocation_ident_for(controller: &syn::Ident, method: &syn::Ident)
     format_ident!("__r2e_invoke_{}_{}", controller, method)
 }
 
+/// Non-state-generic execution body of a route / SSE endpoint (validation,
+/// interceptors, user method call, `IntoResponse`). Split out of
+/// `__r2e_invoke_*` (CT-1) so adding/reordering beans in the state HList does
+/// not re-monomorphize handler bodies.
+pub(super) fn exec_ident_for(controller: &syn::Ident, method: &syn::Ident) -> syn::Ident {
+    format_ident!("__r2e_exec_{}_{}", controller, method)
+}
+
+/// Non-state-generic pre-auth guard runner for an endpoint (CT-1).
+pub(super) fn pre_auth_ident_for(controller: &syn::Ident, method: &syn::Ident) -> syn::Ident {
+    format_ident!("__r2e_pre_{}_{}", controller, method)
+}
+
+/// Non-state-generic post-auth guard runner for an endpoint (CT-1).
+pub(super) fn guards_ident_for(controller: &syn::Ident, method: &syn::Ident) -> syn::Ident {
+    format_ident!("__r2e_guards_{}_{}", controller, method)
+}
+
 /// The post-upgrade session body of a `#[ws]` method (runs on the socket).
 pub(super) fn ws_session_ident_for(controller: &syn::Ident, method: &syn::Ident) -> syn::Ident {
     format_ident!("__r2e_session_{}_{}", controller, method)

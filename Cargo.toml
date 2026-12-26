@@ -80,8 +80,8 @@ categories = ["web-programming::http-server", "asynchronous"]
 # Internal crates
 r2e = { path = "r2e", version = "0.16.0" }
 r2e-rt = { path = "r2e-rt", version = "0.6.3" }
-r2e-core = { path = "r2e-core", version = "0.13.0" }
-r2e-macros = { path = "r2e-macros", version = "0.15.0" }
+r2e-core = { path = "r2e-core", version = "0.13.0", default-features = false }
+r2e-macros = { path = "r2e-macros", version = "0.15.0", default-features = false }
 r2e-security = { path = "r2e-security", version = "0.14.0" }
 r2e-data-sqlx = { path = "r2e-data/backends/sqlx", version = "0.13.0" }
 r2e-data-diesel = { path = "r2e-data/backends/diesel", version = "0.13.0" }
@@ -221,7 +221,7 @@ dialoguer = "0.12"
 termimad = "0.31"
 
 # Proc-macro
-syn = { version = "2", features = ["full", "extra-traits", "visit", "visit-mut"] }
+syn = { version = "2", features = ["full", "visit", "visit-mut"] }
 quote = "1"
 proc-macro2 = "1"
 proc-macro-crate = "3"
@@ -255,6 +255,13 @@ tempfile = "3"
 serial_test = "3"
 trybuild = "1"
 rcgen = "0.14"
+
+# Skip DWARF debuginfo for third-party dependencies in dev/test builds:
+# workspace members retain full debuginfo while cutting link time and
+# `target/` disk footprint dramatically (no test relies on dependency line
+# numbers in backtraces).
+[profile.dev.package."*"]
+debug = false
 
 # The OIDC issuer generates RSA-2048 keys and hashes client secrets with
 # argon2; unoptimized, that dominates the r2e-oidc test run (minutes on CI).

@@ -554,6 +554,50 @@ pub fn shutdown_token_of<S: crate::type_list::BeanLookup>(ctx: &S) -> Option<cra
 ///
 /// The wrapper is transparent otherwise: it forwards every item, and it ends
 /// the moment the token is cancelled, whether or not the inner stream is ready.
+enum ShutdownSignal {
+    Never,
+    Waiting(Pin<Box<dyn std::future::Future<Output = ()> + Send>>),
+    Triggered,
+}
+
+pin_project_lite::pin_project! {
+    struct UntilShutdown<S> {
+        #[pin]
+        stream: S,
+        signal: ShutdownSignal,
+    }
+}
+
+impl<S: futures_core::Stream> futures_core::Stream for UntilShutdown<S> {
+    type Item = S::Item;
+
+    fn poll_next(
+        self: Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        let this = self.project();
+        match this.signal {
+            ShutdownSignal::Triggered => return std::task::Poll::Ready(None),
+            ShutdownSignal::Waiting(fut) => {
+                if std::future::Future::poll(fut.as_mut(), cx).is_ready() {
+                    *this.signal = ShutdownSignal::Triggered;
+                    return std::task::Poll::Ready(None);
+                }
+            }
+            ShutdownSignal::Never => {}
+        }
+        this.stream.poll_next(cx)
+    }
+
+    fn size_hint(&self) -> (usize, Option<usize>) {
+        match self.signal {
+            ShutdownSignal::Triggered => (0, Some(0)),
+            ShutdownSignal::Never => self.stream.size_hint(),
+            ShutdownSignal::Waiting(_) => (0, self.stream.size_hint().1),
+        }
+    }
+}
+
 #[doc(hidden)]
 pub fn until_shutdown<S>(
     stream: S,
@@ -562,13 +606,11 @@ pub fn until_shutdown<S>(
 where
     S: SseStream,
 {
-    use futures_util::StreamExt as _;
-
-    let signal: Pin<Box<dyn std::future::Future<Output = ()> + Send>> = match shutdown {
-        Some(token) => Box::pin(token.cancelled_owned()),
-        None => Box::pin(std::future::pending()),
+    let signal = match shutdown {
+        Some(token) => ShutdownSignal::Waiting(Box::pin(token.cancelled_owned())),
+        None => ShutdownSignal::Never,
     };
-    stream.take_until(signal)
+    UntilShutdown { stream, signal }
 }
 
 /// What an `#[sse]` method hands to [`until_shutdown`]: any

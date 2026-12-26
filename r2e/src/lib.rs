@@ -11,9 +11,11 @@
 //!
 //! | Feature       | Default | Crate                     |
 //! |---------------|---------|---------------------------|
-//! | `security`    | **yes** | `r2e-security`            |
+//! | `yaml`        | **yes** | `r2e-core/yaml` (`application.yaml` / `from_yaml_str`) |
+//! | `validation`  | **yes** | `r2e-core/validation` (`garde` request/config validation) |
 //! | `events`      | **yes** | `r2e-events`              |
 //! | `utils`       | **yes** | `r2e-utils`               |
+//! | `security`    | no      | `r2e-security` (JWT/JWKS) |
 //! | `data-sqlx`   | no      | `r2e-data-sqlx`           |
 //! | `data-diesel` | no      | `r2e-data-diesel`         |
 //! | `sqlx-sqlite` / `sqlx-postgres` / `sqlx-mysql` | no | managed SQLx transactions |
@@ -34,7 +36,6 @@
 //! | `tenant`      | no      | `r2e-tenant` (multi-tenant bean routing: `Tenant<T>`, per-tenant resources) |
 //! | `tenant-sqlx` | no      | per-tenant SQLx pools/transactions (`TenantPools`, `TenantTx`, `PoolSource`) |
 //! | `tenant-diesel` | no    | per-tenant Diesel r2d2 pools/transactions (`TenantPools`, `TenantTx`, `PoolSource`) |
-//! | `validation`  | no      | `r2e-core/validation`     |
 //! | `dev-reload`  | no      | `r2e-devtools` (Subsecond hot-patch, **not** in `full`) |
 //! | `full`        | no      | Bundled framework modules; database/event backends, QUIC, and dev reload stay opt-in |
 #![doc(

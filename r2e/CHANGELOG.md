@@ -15,6 +15,16 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Breaking
+
+- Removed `security` from `r2e`'s `default` features (`default = ["yaml", "validation",
+  "events", "utils"]`; CT-3). Services using JWT/JWKS authentication must enable
+  `features = ["security"]` (or `"full"`). Applications without JWT no longer compile
+  `jsonwebtoken`, `aws-lc-rs`, or `reqwest` by default.
+- Added `yaml` and `validation` features (both enabled by default and included in
+  `full`), forwarded to `r2e-core/yaml` and `r2e-core/validation`. Crates depending on
+  `r2e` with `default-features = false` drop both `garde` and `serde_yaml` (`unsafe-libyaml`).
+
 ## [0.16.0] - 2026-12-16
 
 ### Changed

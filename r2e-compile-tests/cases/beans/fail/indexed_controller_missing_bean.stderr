@@ -1,10 +1,10 @@
 error[E0277]: type `Missing` was not provided to the AppBuilder
-  --> cases/beans/fail/indexed_controller_missing_bean.rs:31:32
+  --> cases/beans/fail/indexed_controller_missing_bean.rs:39:32
    |
-31 |         .register_controller::<Consumer>();
+39 |         .register_controller::<Consumer>();
    |                                ^^^^^^^^ missing `.provide::<Missing>()` or `.register::<Missing>()`
    |
-   = help: the trait `Contains<Missing, _>` is not implemented for `type_list::provision_index::StateBlock<(i64, i32, i16, i8, u64, u32, u16, u8), HCons<ShutdownToken, HNil>>`
+   = help: the trait `Contains<Missing, _>` is not implemented for `type_list::provision_index::StateBlock<(char, bool, f64, f32, isize, i128, i64, i32, i16, i8, usize, u128, u64, u32, u16, u8), HCons<ShutdownToken, HNil>>`
    = note: every dependency must be provided or registered as a bean before calling `build_state()`
    = help: the following other types implement trait `Contains<H, Idx>`:
              `BeanState<L>` implements `Contains<H, Idx>`
@@ -12,8 +12,8 @@ error[E0277]: type `Missing` was not provided to the AppBuilder
              `HCons<X, T>` implements `Contains<H, There<I>>`
              `TCons<H, T>` implements `Contains<H, Here>`
              `TCons<X, T>` implements `Contains<H, There<I>>`
-   = note: required for `BeanState<HCons<i64, HCons<i32, HCons<i16, HCons<i8, HCons<u64, HCons<u32, HCons<u16, HCons<u8, HCons<ShutdownToken, HNil>>>>>>>>>>` to implement `Contains<Missing, _>`
-   = note: required for `TCons<Missing, TNil>` to implement `AllSatisfied<BeanState<HCons<i64, HCons<i32, HCons<i16, HCons<i8, HCons<u64, HCons<u32, HCons<u16, HCons<u8, HCons<ShutdownToken, HNil>>>>>>>>>>, (_, _)>`
+   = note: required for `BeanState<HCons<char, HCons<bool, HCons<f64, HCons<f32, HCons<isize, HCons<i128, HCons<i64, HCons<i32, HCons<i16, HCons<i8, HCons<usize, HCons<u128, HCons<u64, HCons<u32, HCons<u16, HCons<u8, HCons<ShutdownToken, HNil>>>>>>>>>>>>>>>>>>` to implement `Contains<Missing, _>`
+   = note: required for `TCons<Missing, TNil>` to implement `AllSatisfied<BeanState<HCons<char, HCons<bool, HCons<f64, HCons<f32, HCons<isize, HCons<i128, HCons<i64, HCons<i32, HCons<i16, HCons<i8, HCons<usize, HCons<u128, HCons<u64, HCons<u32, HCons<u16, HCons<u8, HCons<ShutdownToken, HNil>>>>>>>>>>>>>>>>>>, (_, _)>`
 note: required by a bound in `register_controller`
   --> $WORKSPACE/r2e-core/src/builder/registration.rs
    |

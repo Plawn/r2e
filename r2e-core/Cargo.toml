@@ -12,15 +12,19 @@ categories.workspace = true
 description = "Core runtime for R2E web framework - AppBuilder, plugins, guards, and dependency injection"
 
 [features]
-default = []
-ws = ["r2e-http/ws"]
+default = ["validation", "yaml"]
+# Automatic request/config validation via `garde` (`garde::Validate`).
+validation = ["dep:garde"]
+# YAML configuration loading (`application.yaml`, `R2eConfig::from_yaml_str`).
+yaml = ["dep:serde_yaml"]
+ws = ["r2e-http/ws", "dep:futures-util"]
 # Framework `RequestBodySchema`/`ResponseBodySchema` impls that need schemars
 # (`Json<T: JsonSchema>`, `schema_of`). Enabled by r2e-openapi.
 openapi = ["dep:schemars"]
 # Paused-clock runtimes for `#[r2e::test(start_paused = true)]`; forwarded to
 # the facade so the emitting macro never needs a tokio feature of its own.
 test-util = ["r2e-rt/test-util"]
-multipart = ["r2e-http/multipart"]
+multipart = ["r2e-http/multipart", "r2e-macros/multipart"]
 quic = ["r2e-http/quic"]
 json-sonic = ["r2e-http/json-sonic"]
 dev-reload = []
@@ -37,9 +41,9 @@ tracing = {workspace = true}
 serde = {workspace = true}
 serde_json = {workspace = true}
 r2e-macros = {workspace = true}
-garde = {workspace = true, features = ["email"]}
+garde = {workspace = true, features = ["email"], optional = true}
 form_urlencoded = {workspace = true}
-serde_yaml = {workspace = true}
+serde_yaml = {workspace = true, optional = true}
 serde_path_to_error = {workspace = true}
 dotenvy = {workspace = true}
 # `fast-rng`: request ids are minted per request (`fresh_request_id`); the
@@ -51,7 +55,7 @@ arc-swap = "1"
 bytes = {workspace = true}
 futures-core = {workspace = true}
 # `Sink`/`SinkExt` for `WsStream` batching (`feed`/`flush`/`close`).
-futures-util = {workspace = true}
+futures-util = {workspace = true, optional = true}
 # `layers::GraphKeepAlive` wraps the response body so the bean graph outlives it
 # (the wrapper forwards `size_hint`, so Content-Length survives).
 http-body = {workspace = true}

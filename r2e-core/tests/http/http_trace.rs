@@ -561,6 +561,70 @@ async fn the_request_context_does_not_outlive_the_request() {
     assert!(!service::in_request());
 }
 
+#[r2e_core::test(flavor = "current_thread")]
+async fn the_request_context_is_cleared_on_unwind() {
+    use std::future::Future as _;
+    use tower::{Layer, ServiceExt};
+
+    let svc = r2e_core::HttpTraceLayer::new(r2e_core::HttpTraceSettings::default()).layer(
+        tower::service_fn(|_req: Request| async move {
+            assert!(service::in_request());
+            panic!("unwind inside HttpTraceLayer");
+            #[allow(unreachable_code)]
+            Ok::<Response, std::convert::Infallible>(Response::new(r2e_core::http::Body::empty()))
+        }),
+    );
+
+    let req = Request::builder()
+        .uri("/boom")
+        .body(r2e_core::http::Body::empty())
+        .unwrap();
+    let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut fut = Box::pin(svc.oneshot(req));
+        let waker = std::task::Waker::noop();
+        let mut cx = std::task::Context::from_waker(waker);
+        let _ = fut.as_mut().poll(&mut cx);
+    }));
+    assert!(res.is_err(), "expected panic from inner service");
+    assert!(
+        !service::in_request(),
+        "RequestContextGuard must restore the thread-local pointer on unwind"
+    );
+}
+
+#[r2e_core::test(flavor = "current_thread")]
+async fn nested_traced_requests_restore_the_outer_context() {
+    fn outer_routes<T: Clone + Send + Sync + 'static>(inner_router: Routes) -> Routes<T> {
+        Routes::new().route(
+            "/outer",
+            get(move |_: T, _: Request| {
+                let inner = inner_router.clone();
+                async move {
+                    assert!(service::in_request(), "outer context active before inner");
+                    let resp = raw_get_with(inner, "/probe", &[]).await;
+                    assert_eq!(body_string(resp).await, "yes");
+                    assert!(service::in_request(), "outer context restored after inner");
+                    "ok"
+                }
+            }),
+        )
+    }
+
+    let inner_router = context_app(HttpTrace::new()).await;
+    let outer_router = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str(NO_CONFIG).expect("valid yaml"))
+        .load_config::<()>()
+        .plugin(HttpTrace::new())
+        .build_state()
+        .await
+        .merge_router(outer_routes(inner_router))
+        .build();
+
+    let (_, resp) = drive(outer_router, "/outer", &[]).await;
+    assert_eq!(body_string(resp).await, "ok");
+    assert!(!service::in_request());
+}
+
 // ── Gate + precedence ──────────────────────────────────────────────────────
 
 #[r2e_core::test(flavor = "current_thread")]

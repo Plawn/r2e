@@ -17,4 +17,3 @@
 # / `serve` re-exports it used to share this list with were removed by
 # the routing phase (phase C) of plans/axum-containment-roadmap.md.
 
-r2e-http/src/server.rs:4

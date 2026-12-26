@@ -394,3 +394,77 @@ async fn requirement_groups_compose_through_generic_helpers() {
     let app = finish(builder).await;
     assert_eq!(app.state().get::<u32>(), 3);
 }
+
+/// Over 150 provisions (crossing a full 128-slot `SuperBlock`, a trailing
+/// 16-slot `Block`, and a short tail) build cleanly and verify dependencies
+/// across every tier of the two-level `ProvisionIndex`.
+#[r2e_core::test]
+async fn superblock_graph_builds_above_150_beans() {
+    use r2e_core::type_list::BeanLookup;
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    struct SlotBean<const N: usize>(usize);
+
+    #[derive(Clone)]
+    struct CheckTiers(usize);
+
+    #[r2e_macros::bean]
+    impl CheckTiers {
+        fn new(
+            early: SlotBean<0>,
+            mid_super: SlotBean<64>,
+            super_edge: SlotBean<127>,
+            next_block: SlotBean<128>,
+            tail_bean: SlotBean<155>,
+        ) -> Self {
+            Self(early.0 + mid_super.0 + super_edge.0 + next_block.0 + tail_bean.0)
+        }
+    }
+
+    macro_rules! provide_16 {
+        ($b:expr, $base:expr) => {
+            $b.provide(SlotBean::<{ $base + 0 }>($base + 0))
+                .provide(SlotBean::<{ $base + 1 }>($base + 1))
+                .provide(SlotBean::<{ $base + 2 }>($base + 2))
+                .provide(SlotBean::<{ $base + 3 }>($base + 3))
+                .provide(SlotBean::<{ $base + 4 }>($base + 4))
+                .provide(SlotBean::<{ $base + 5 }>($base + 5))
+                .provide(SlotBean::<{ $base + 6 }>($base + 6))
+                .provide(SlotBean::<{ $base + 7 }>($base + 7))
+                .provide(SlotBean::<{ $base + 8 }>($base + 8))
+                .provide(SlotBean::<{ $base + 9 }>($base + 9))
+                .provide(SlotBean::<{ $base + 10 }>($base + 10))
+                .provide(SlotBean::<{ $base + 11 }>($base + 11))
+                .provide(SlotBean::<{ $base + 12 }>($base + 12))
+                .provide(SlotBean::<{ $base + 13 }>($base + 13))
+                .provide(SlotBean::<{ $base + 14 }>($base + 14))
+                .provide(SlotBean::<{ $base + 15 }>($base + 15))
+        };
+    }
+
+    let b = AppBuilder::new().register::<CheckTiers>();
+    let b = provide_16!(b, 0);
+    let b = provide_16!(b, 16);
+    let b = provide_16!(b, 32);
+    let b = provide_16!(b, 48);
+    let b = provide_16!(b, 64);
+    let b = provide_16!(b, 80);
+    let b = provide_16!(b, 96);
+    let b = provide_16!(b, 112);
+    let b = provide_16!(b, 128);
+    let b = b
+        .provide(SlotBean::<144>(144))
+        .provide(SlotBean::<145>(145))
+        .provide(SlotBean::<146>(146))
+        .provide(SlotBean::<147>(147))
+        .provide(SlotBean::<148>(148))
+        .provide(SlotBean::<149>(149))
+        .provide(SlotBean::<150>(150))
+        .provide(SlotBean::<151>(151))
+        .provide(SlotBean::<152>(152))
+        .provide(SlotBean::<153>(153))
+        .provide(SlotBean::<154>(154))
+        .provide(SlotBean::<155>(155));
+
+    let app = b.try_build_state().await.unwrap();
+    assert_eq!(app.state().bean::<CheckTiers>().unwrap().0, 0 + 64 + 127 + 128 + 155);
+}

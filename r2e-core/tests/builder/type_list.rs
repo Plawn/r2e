@@ -217,19 +217,66 @@ fn indexed_state_preserves_the_exact_hlist_witness_for_every_position() {
     {
     }
 
-    type Eight<T> = HCons<
+    type Sixteen<T> = HCons<
         u8,
-        HCons<u16, HCons<u32, HCons<u64, HCons<i8, HCons<i16, HCons<i32, HCons<i64, T>>>>>>>,
+        HCons<
+            u16,
+            HCons<
+                u32,
+                HCons<
+                    u64,
+                    HCons<
+                        u128,
+                        HCons<
+                            usize,
+                            HCons<
+                                i8,
+                                HCons<
+                                    i16,
+                                    HCons<
+                                        i32,
+                                        HCons<
+                                            i64,
+                                            HCons<
+                                                i128,
+                                                HCons<
+                                                    isize,
+                                                    HCons<
+                                                        f32,
+                                                        HCons<
+                                                            f64,
+                                                            HCons<bool, HCons<char, T>>,
+                                                        >,
+                                                    >,
+                                                >,
+                                            >,
+                                        >,
+                                    >,
+                                >,
+                            >,
+                        >,
+                    >,
+                >,
+            >,
+        >,
     >;
-    type State = BeanState<Eight<HCons<Alpha, HNil>>>;
+    type State = BeanState<Sixteen<HCons<Alpha, HNil>>>;
     check::<State, u8, _>();
     check::<State, u16, _>();
     check::<State, u32, _>();
     check::<State, u64, _>();
+    check::<State, u128, _>();
+    check::<State, usize, _>();
     check::<State, i8, _>();
     check::<State, i16, _>();
     check::<State, i32, _>();
     check::<State, i64, _>();
+    check::<State, i128, _>();
+    check::<State, isize, _>();
+    check::<State, f32, _>();
+    check::<State, f64, _>();
+    check::<State, bool, _>();
+    check::<State, char, _>();
     check::<State, Alpha, _>();
 }
 

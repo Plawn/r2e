@@ -43,6 +43,7 @@ pub fn extract_scheduled(attrs: &[syn::Attribute]) -> syn::Result<Option<Schedul
     for attr in attrs {
         if attr.path().is_ident("scheduled") {
             let mut every_ms: Option<u64> = None;
+            #[cfg_attr(not(feature = "scheduler"), allow(unused_mut))]
             let mut cron: Option<String> = None;
             let mut initial_delay_ms: Option<u64> = None;
             let mut name: Option<String> = None;
@@ -59,16 +60,28 @@ pub fn extract_scheduled(attrs: &[syn::Attribute]) -> syn::Result<Option<Schedul
                     let lit: syn::LitStr = value.parse()?;
                     let expr = lit.value();
 
-                    // Validate cron expression at compile time
-                    if let Err(e) = expr.parse::<cron::Schedule>() {
-                        return Err(syn::Error::new(
-                            lit.span(),
-                            format!("invalid cron expression '{}': {}", expr, e),
-                        ));
+                    // Validate cron expression at compile time when the
+                    // `scheduler` feature is enabled (which pulls `cron`).
+                    #[cfg(feature = "scheduler")]
+                    {
+                        if let Err(e) = expr.parse::<cron::Schedule>() {
+                            return Err(syn::Error::new(
+                                lit.span(),
+                                format!("invalid cron expression '{}': {}", expr, e),
+                            ));
+                        }
+                        cron = Some(expr);
+                        Ok(())
                     }
-
-                    cron = Some(expr);
-                    Ok(())
+                    #[cfg(not(feature = "scheduler"))]
+                    {
+                        let _ = expr;
+                        Err(syn::Error::new(
+                            lit.span(),
+                            "#[scheduled(cron = ...)] requires the `scheduler` feature on `r2e` \
+                             (or `r2e-macros`)",
+                        ))
+                    }
                 } else if meta.path.is_ident("initial_delay") {
                     initial_delay_ms = Some(parse_duration_value(&meta)?);
                     Ok(())

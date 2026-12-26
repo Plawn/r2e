@@ -4,8 +4,8 @@ use syn::spanned::Spanned;
 
 use super::plan::{EndpointPlan, Projection};
 use super::{
-    data_marker, identity_marker_for, is_wrapper_type, qualified_controller_name,
-    request_data_ident_for,
+    data_marker, guards_ident_for, identity_marker_for, is_wrapper_type, pre_auth_ident_for,
+    qualified_controller_name, receiver_ty_for, request_data_ident_for,
 };
 use crate::codegen::identity_path;
 use crate::model::types::*;
@@ -53,70 +53,222 @@ impl<'a> Pipeline<'a> {
         }
     }
 
-    pub(super) fn project(&self, rejection: TokenStream) -> TokenStream {
+    pub(super) fn project_expr(&self, rejection: TokenStream) -> TokenStream {
         self.projection
-            .return_stmt(&self.krate, rejection, &self.state)
+            .project_expr(&self.krate, rejection, &self.state)
     }
 
-    /// Split the request, snapshot the peer address.
-    pub(super) fn open(&self) -> TokenStream {
+    /// Single import bringing all `__R2e`-prefixed autoref specialization
+    /// traits into scope once per generated function (CT-4).
+    pub(super) fn pipeline_traits_import(&self) -> TokenStream {
         let krate = &self.krate;
         quote! {
-            let (mut __parts, __body) = __req.into_parts();
-            let __peer_addr = __parts
-                .extensions
-                .get::<#krate::http::ConnectInfo<::std::net::SocketAddr>>()
-                .map(|__info| __info.0);
+            #[allow(unused_imports)]
+            use #krate::web::extract::__pipeline_traits::*;
         }
     }
 
-    /// Pre-auth guards: controller-level (`"*"` context) first, then the
-    /// method's own. They run before ANY extraction — no identity, no body.
-    pub(super) fn pre_auth_guards(&self) -> TokenStream {
+    /// Split the request and snapshot the peer address in one helper call.
+    pub(super) fn open(&self) -> TokenStream {
         let krate = &self.krate;
+        quote! {
+            let (mut __parts, __body, __peer_addr) = #krate::web::extract::split_request(__req);
+        }
+    }
+
+    /// Pre-auth guards split out into a non-state-generic helper function
+    /// (`__r2e_pre_<Ctrl>_<fn>`) so guard futures are not monomorphized over
+    /// the HList state `__R2eS` (CT-1).
+    ///
+    /// Returns `(helper_item, call_stmt)`. Both are empty when the endpoint
+    /// has no pre-auth guards.
+    pub(super) fn pre_auth_split(&self) -> (TokenStream, TokenStream) {
+        let ctrl_fields = self.plan.ctrl_pre_fields();
+        let method_fields = self.plan.pre_fields();
+        if ctrl_fields.is_empty() && method_fields.is_empty() {
+            return (quote! {}, quote! {});
+        }
+        let krate = &self.krate;
+        let controller_name = &self.def.controller_name;
         let controller_name_q = &self.controller_name_q;
         let fn_name_str = &self.fn_name_str;
-        let ctx = |method_name: TokenStream| {
+        let helper_ident = pre_auth_ident_for(controller_name, self.fn_ident);
+
+        let mut helper_params = Vec::new();
+        let mut call_args = Vec::new();
+        if !ctrl_fields.is_empty() {
+            let cs = self
+                .plan
+                .ctrl_set
+                .as_ref()
+                .expect("ctrl_pre_fields implies ctrl_set");
+            let ty = &cs.struct_ident;
+            helper_params.push(quote! { __ctrl_deco: &#ty });
+            call_args.push(quote! { __ctrl_deco });
+        }
+        if !method_fields.is_empty() {
+            let ps = self
+                .plan
+                .predeco_set
+                .as_ref()
+                .expect("pre_fields implies predeco_set");
+            let ty = ps.ty();
+            helper_params.push(quote! { __pre_deco: &#ty });
+            call_args.push(quote! { __pre_deco });
+        }
+
+        let check = |recv: TokenStream, field: &syn::Ident, method_name: TokenStream| {
             quote! {
-                #krate::PreAuthGuardContext {
-                    method_name: #method_name,
-                    controller_name: #controller_name_q,
-                    headers: &__parts.headers,
-                    uri: &__parts.uri,
-                    peer_addr: __peer_addr,
-                    path_params: #krate::PathParams::EMPTY,
-                }
+                #krate::web::extract::check_pre_guard(
+                    &#recv.#field,
+                    __parts,
+                    __peer_addr,
+                    #controller_name_q,
+                    #method_name,
+                ).await?;
             }
         };
-        let check = |recv: TokenStream, field: &syn::Ident, ctx: TokenStream| {
-            let project = self.project(quote! { __rej });
-            quote! {
-                {
-                    let __pre_ctx = #ctx;
-                    if let Err(__rej) = #krate::PreAuthGuard::check(&#recv.#field, &__pre_ctx).await {
-                        #project
-                    }
-                }
+        let ctrl: Vec<TokenStream> = ctrl_fields
+            .iter()
+            .map(|f| check(quote! { __ctrl_deco }, f, quote! { "*" }))
+            .collect();
+        let method: Vec<TokenStream> = method_fields
+            .iter()
+            .map(|f| check(quote! { __pre_deco }, f, quote! { #fn_name_str }))
+            .collect();
+
+        let helper = quote! {
+            #[allow(non_snake_case, unused_variables)]
+            async fn #helper_ident(
+                __parts: &#krate::http::header::Parts,
+                __peer_addr: ::core::option::Option<::std::net::SocketAddr>,
+                #(#helper_params,)*
+            ) -> ::core::result::Result<(), #krate::Rejection> {
+                #(#ctrl)*
+                #(#method)*
+                ::core::result::Result::Ok(())
             }
         };
-        let ctrl: Vec<TokenStream> = self
-            .plan
-            .ctrl_pre_fields()
+        let call = quote! {
+            #helper_ident(&__parts, __peer_addr, #(#call_args,)*).await?;
+        };
+        (helper, call)
+    }
+
+    /// Post-auth guards (plus stateless `RawPathParams` extraction) split out
+    /// into a non-state-generic helper function (`__r2e_guards_<Ctrl>_<fn>`)
+    /// so guard futures are not monomorphized over `__R2eS` (CT-1).
+    ///
+    /// Used on endpoints without `#[managed]` parameters (HTTP, SSE, WS).
+    /// Returns `(helper_item, call_stmt)`.
+    pub(super) fn guards_split(&self) -> (TokenStream, TokenStream) {
+        if !self.plan.has_guards() {
+            return (quote! {}, quote! {});
+        }
+        let krate = &self.krate;
+        let controller_name = &self.def.controller_name;
+        let controller_name_q = &self.controller_name_q;
+        let fn_name_str = &self.fn_name_str;
+        let helper_ident = guards_ident_for(controller_name, self.fn_ident);
+        let receiver_ty = receiver_ty_for(self.plan.anonymous, controller_name);
+
+        let mut helper_params = Vec::new();
+        let mut call_args = Vec::new();
+
+        // Param-level identity (when present) is passed as `Option<&Inner>` so
+        // the helper needs no knowledge of `__R2eS` or `__R2eMp`.
+        let identity_expr = if let Some(id) = self.identity_param {
+            let inner_ty = &id.ty;
+            let arg = format_ident!("__arg_{}", id.index);
+            helper_params.push(quote! { __guard_id: ::core::option::Option<&#inner_ty> });
+            if id.is_optional {
+                call_args.push(quote! { #arg.as_ref() });
+            } else {
+                call_args.push(quote! { ::core::option::Option::Some(&#arg) });
+            }
+            quote! { __guard_id }
+        } else if self.plan.anonymous {
+            let meta_mod = &self.meta_mod;
+            quote! { ::core::option::Option::<&#meta_mod::IdentityType>::None }
+        } else {
+            let meta_mod = &self.meta_mod;
+            quote! { #meta_mod::guard_identity(__ctrl) }
+        };
+
+        let ctrl_fields = self.plan.ctrl_guard_fields();
+        let method_fields = self.plan.method_guard_fields();
+        if !ctrl_fields.is_empty() {
+            let cs = self
+                .plan
+                .ctrl_set
+                .as_ref()
+                .expect("ctrl_guard_fields implies ctrl_set");
+            let ty = &cs.struct_ident;
+            helper_params.push(quote! { __ctrl_deco: &#ty });
+            call_args.push(quote! { __ctrl_deco });
+        }
+        if !method_fields.is_empty() {
+            let ds = self
+                .plan
+                .deco_set
+                .as_ref()
+                .expect("method_guard_fields implies deco_set");
+            let ty = ds.ty();
+            helper_params.push(quote! { __deco: &#ty });
+            call_args.push(quote! { __deco });
+        }
+
+        let check = |recv: TokenStream, field: &syn::Ident, method_name: TokenStream| {
+            quote! {
+                #krate::web::extract::check_guard(
+                    &#recv.#field,
+                    __parts,
+                    __peer_addr,
+                    #controller_name_q,
+                    #method_name,
+                    #identity_expr,
+                    __path_params,
+                ).await?;
+            }
+        };
+        let ctrl: Vec<TokenStream> = ctrl_fields
             .iter()
-            .map(|f| check(quote! { __ctrl_deco }, f, ctx(quote! { "*" })))
+            .map(|f| check(quote! { __ctrl_deco }, f, quote! { "*" }))
             .collect();
-        let method: Vec<TokenStream> = self
-            .plan
-            .pre_fields()
+        let method: Vec<TokenStream> = method_fields
             .iter()
-            .map(|f| check(quote! { __pre_deco }, f, ctx(quote! { #fn_name_str })))
+            .map(|f| check(quote! { __deco }, f, quote! { #fn_name_str }))
             .collect();
-        quote! { #(#ctrl)* #(#method)* }
+
+        let helper = quote! {
+            #[allow(non_snake_case, unused_variables)]
+            #[allow(clippy::too_many_arguments)]
+            async fn #helper_ident(
+                __ctrl: &#receiver_ty,
+                __parts: &mut #krate::http::header::Parts,
+                __peer_addr: ::core::option::Option<::std::net::SocketAddr>,
+                #(#helper_params,)*
+            ) -> ::core::result::Result<(), #krate::Rejection> {
+                let __raw_path_params =
+                    #krate::web::extract::extract_raw_path_params(__parts).await?;
+                let __path_params = #krate::PathParams::from_raw(&__raw_path_params);
+                #(#ctrl)*
+                #(#method)*
+                ::core::result::Result::Ok(())
+            }
+        };
+        let call = quote! {
+            #helper_ident(__ctrl, &mut __parts, __peer_addr, #(#call_args,)*).await?;
+        };
+        (helper, call)
     }
 
     /// Bind the receiver: extract the request-scoped data and build the
     /// façade (`__facade`, with `__ctrl: &Façade`), or borrow the core for
     /// `#[anonymous]` endpoints (`__ctrl: &Core`).
+    ///
+    /// Propagates rejection via `return Err(__rej)` inside the entry function's
+    /// `Result<Response, Rejection>` pipeline block (CT-4).
     pub(super) fn bind_receiver(&self) -> TokenStream {
         let controller_name = &self.def.controller_name;
         if self.plan.anonymous {
@@ -135,7 +287,7 @@ impl<'a> Pipeline<'a> {
             identity_path::Arrival::ExtractHere {
                 krate: &self.krate,
                 state: quote! { &__state },
-                on_reject: self.project(quote! { __rej }),
+                on_reject: quote! { { return ::core::result::Result::Err(__rej); } },
             },
         )
     }
@@ -143,13 +295,8 @@ impl<'a> Pipeline<'a> {
     /// Bind the param-level `#[inject(identity)]` as `__arg_<i>` with the
     /// declared type.
     ///
-    /// When the controller also declares a struct-level identity of the same
-    /// type, the value `bind_receiver` already extracted is cloned instead of
-    /// running the extractor a second time (task #1500): the `IdentityReuse`
-    /// probe answers `Some(..)` only when the two types are the same and the
-    /// type is `Clone`. Every other case — no struct-level identity, another
-    /// type, a non-`Clone` identity, an `#[anonymous]` route (no façade) —
-    /// extracts here (bean-backed, witness in the marker generic).
+    /// Requires `pipeline_traits_import()` in scope and runs inside a
+    /// `Result<Response, Rejection>` block.
     pub(super) fn identity_param(&self, params: &[(usize, &syn::PatType)]) -> TokenStream {
         let Some(id) = self.identity_param else {
             return quote! {};
@@ -163,24 +310,17 @@ impl<'a> Pipeline<'a> {
             .1
             .ty;
         let marker = identity_marker_for(self.fn_ident);
-        let project = self.project(quote! { ::core::convert::Into::into(__e) });
         let extract = quote_spanned! { ty.span() =>
-            match <#ty as #krate::web::extract::FromRequestPartsVia<__R2eS, #marker>>
-                ::from_request_parts_via(&mut __parts, &__state).await
-            {
-                Ok(__v) => __v,
-                #[allow(unreachable_code)]
-                Err(__e) => #project
-            }
+            <#ty as #krate::web::extract::FromRequestPartsVia<__R2eS, #marker>>
+                ::from_request_parts_via(&mut __parts, &__state)
+                .await
+                .map_err(::core::convert::Into::into)?
         };
         if self.plan.anonymous {
             return quote_spanned! { ty.span() => let #arg = #extract; };
         }
         let meta_mod = &self.meta_mod;
         let inner = &id.ty;
-        // `Some(None)` is an absent *optional* struct-level identity: an
-        // optional parameter is absent too, a required one extracts to get
-        // its own rejection.
         let reused_arms = if id.is_optional {
             quote! { ::core::option::Option::Some(__v) => __v, }
         } else {
@@ -189,15 +329,10 @@ impl<'a> Pipeline<'a> {
             }
         };
         quote_spanned! { ty.span() =>
-            // Bound first so the façade borrow ends before the fallback awaits.
-            let __reused = {
-                #[allow(unused_imports)]
-                use #krate::web::extract::{IdentityReuseOpaque as _, IdentityReuseTyped as _};
-                (&#krate::web::extract::IdentityReuse::<_, #inner>::new(
-                    #meta_mod::guard_identity(&__facade),
-                ))
-                    .reuse()
-            };
+            let __reused = (&#krate::web::extract::IdentityReuse::<_, #inner>::new(
+                #meta_mod::guard_identity(&__facade),
+            ))
+            .reuse();
             let #arg: #ty = match __reused {
                 #reused_arms
                 _ => #extract,
@@ -205,57 +340,41 @@ impl<'a> Pipeline<'a> {
         }
     }
 
-    /// Extract one `FromRequestParts` value from `__parts` into `binding`,
-    /// converting a foreign rejection through the `ToRejection` probe (typed
-    /// `Into<Rejection>` when available, opaque `Response` otherwise).
+    /// Extract one `FromRequestParts` value from `__parts` into `binding`.
+    ///
+    /// Requires `pipeline_traits_import()` in scope and runs inside a
+    /// `Result<Response, Rejection>` block (CT-4).
     fn extract_parts(&self, binding: &syn::Ident, ty: &syn::Type) -> TokenStream {
         let krate = &self.krate;
-        let project = self.project(quote! { __rej });
         quote_spanned! { ty.span() =>
-            let #binding = match <#ty as #krate::http::extract::FromRequestParts<__R2eS>>
-                ::from_request_parts(&mut __parts, &__state).await
-            {
-                Ok(__v) => __v,
-                #[allow(unreachable_code)]
-                Err(__e) => {
-                    #[allow(unused_imports)]
-                    use #krate::web::extract::ToRejectionTyped as _;
-                    #[allow(unused_imports)]
-                    use #krate::web::extract::ToRejectionOpaque as _;
-                    let __rej = (&#krate::web::extract::ToRejection::<
-                        <#ty as #krate::http::extract::FromRequestParts<__R2eS>>::Rejection,
-                    >::new()).convert(__e);
-                    #project
-                }
-            };
+            let #binding: #ty = (&#krate::web::extract::ExtractPartsProbe::<#ty>::new())
+                .extract(&mut __parts, &__state)
+                .await
+                .map_err(|__e| {
+                    #[allow(unreachable_code)]
+                    (&#krate::web::extract::ToRejection::for_err(&__e)).convert(__e)
+                })?;
         }
     }
 
     /// Extract the trailing parameter through `FromRequest` — the one
     /// extractor allowed to consume the body. Consumes `__parts` + `__body`.
+    ///
+    /// Requires `pipeline_traits_import()` in scope and runs inside a
+    /// `Result<Response, Rejection>` block (CT-4).
     fn extract_body(&self, binding: &syn::Ident, ty: &syn::Type) -> TokenStream {
         let krate = &self.krate;
-        let project = self.project(quote! { __rej });
         quote_spanned! { ty.span() =>
-            let #binding = match <#ty as #krate::http::extract::FromRequest<__R2eS, _>>
-                ::from_request(
+            let #binding: #ty = (&&#krate::web::extract::ExtractBodyProbe::<#ty>::new())
+                .extract(
                     #krate::http::extract::Request::from_parts(__parts, __body),
                     &__state,
-                ).await
-            {
-                Ok(__v) => __v,
-                #[allow(unreachable_code)]
-                Err(__e) => {
-                    #[allow(unused_imports)]
-                    use #krate::web::extract::ToRejectionTyped as _;
-                    #[allow(unused_imports)]
-                    use #krate::web::extract::ToRejectionOpaque as _;
-                    let __rej = (&#krate::web::extract::ToRejection::<
-                        <#ty as #krate::http::extract::FromRequest<__R2eS, _>>::Rejection,
-                    >::new()).convert(__e);
-                    #project
-                }
-            };
+                )
+                .await
+                .map_err(|__e| {
+                    #[allow(unreachable_code)]
+                    (&#krate::web::extract::ToRejection::for_err(&__e)).convert(__e)
+                })?;
         }
     }
 
@@ -288,9 +407,6 @@ impl<'a> Pipeline<'a> {
     /// directly — the borrows end with the last guard check.
     pub(super) fn head_bindings(&self, owned: bool) -> TokenStream {
         let krate = &self.krate;
-        let raw = format_ident!("__raw_path_params");
-        let raw_ty: syn::Type = syn::parse_quote! { #krate::http::extract::RawPathParams };
-        let raw_extract = self.extract_parts(&raw, &raw_ty);
         let values = if owned {
             quote! {
                 let __method_owned = __parts.method.clone();
@@ -311,7 +427,8 @@ impl<'a> Pipeline<'a> {
             }
         };
         quote! {
-            #raw_extract
+            let __raw_path_params =
+                #krate::web::extract::extract_raw_path_params(&mut __parts).await?;
             let __path_params = #krate::PathParams::from_raw(&__raw_path_params);
             #values
         }
@@ -333,56 +450,37 @@ impl<'a> Pipeline<'a> {
         }
     }
 
-    /// Post-auth guards: controller-level (`"*"` context, one stateful-guard
-    /// bucket per controller) first, then the method's own. Requires
-    /// `__parts` (not yet consumed by the body) and [`Self::head_bindings`]
-    /// (`__path_params`) in scope.
+    /// Post-auth guards for `#[managed]` routes (runs inside the entry
+    /// function's `Result<Response, Rejection>` block).
     pub(super) fn guards(&self) -> TokenStream {
         let krate = &self.krate;
         let controller_name_q = &self.controller_name_q;
         let fn_name_str = &self.fn_name_str;
         let identity = self.guard_identity_expr();
-        // `peer_addr` is the snapshot taken when the request was split
-        // (`open`), not re-read from the post-extraction head: an extractor
-        // that removes or replaces `ConnectInfo` must not change what the
-        // guards see (pre-auth guards read the same snapshot).
-        let ctx = |method_name: TokenStream| {
+        let check = |recv: TokenStream, field: &syn::Ident, method_name: TokenStream| {
             quote! {
-                {
-                    let mut __ctx = #krate::GuardContext::from_parts(
-                        &__parts,
-                        #method_name,
-                        #controller_name_q,
-                        #identity,
-                        __path_params,
-                    );
-                    __ctx.peer_addr = __peer_addr;
-                    __ctx
-                }
-            }
-        };
-        let check = |recv: TokenStream, field: &syn::Ident, ctx: TokenStream| {
-            let project = self.project(quote! { __rej });
-            quote! {
-                {
-                    let __guard_ctx = #ctx;
-                    if let Err(__rej) = #krate::Guard::check(&#recv.#field, &__guard_ctx).await {
-                        #project
-                    }
-                }
+                #krate::web::extract::check_guard(
+                    &#recv.#field,
+                    &__parts,
+                    __peer_addr,
+                    #controller_name_q,
+                    #method_name,
+                    #identity,
+                    __path_params,
+                ).await?;
             }
         };
         let ctrl: Vec<TokenStream> = self
             .plan
             .ctrl_guard_fields()
             .iter()
-            .map(|f| check(quote! { __ctrl_deco }, f, ctx(quote! { "*" })))
+            .map(|f| check(quote! { __ctrl_deco }, f, quote! { "*" }))
             .collect();
         let method: Vec<TokenStream> = self
             .plan
             .method_guard_fields()
             .iter()
-            .map(|f| check(quote! { __deco }, f, ctx(quote! { #fn_name_str })))
+            .map(|f| check(quote! { __deco }, f, quote! { #fn_name_str }))
             .collect();
         quote! { #(#ctrl)* #(#method)* }
     }
@@ -405,9 +503,9 @@ impl<'a> Pipeline<'a> {
         quote! { #(#out)* }
     }
 
-    /// Automatic garde validation of the given params (autoref
-    /// specialization: types without `garde::Validate` compile to a no-op).
-    pub(super) fn validation(&self, params: &[(usize, &syn::PatType)]) -> TokenStream {
+    /// Automatic garde validation of the given params, returning
+    /// `Err(__rej)` via `?` (requires `pipeline_traits_import()` in scope).
+    pub(super) fn validation_or_err(&self, params: &[(usize, &syn::PatType)]) -> TokenStream {
         let krate = &self.krate;
         let calls: Vec<TokenStream> = params
             .iter()
@@ -419,17 +517,8 @@ impl<'a> Pipeline<'a> {
                 } else {
                     quote! { &#arg }
                 };
-                let project = self.project(quote! { __rej });
                 quote! {
-                    {
-                        #[allow(unused_imports)]
-                        use #krate::web::validation::__DoValidate as _;
-                        #[allow(unused_imports)]
-                        use #krate::web::validation::__SkipValidate as _;
-                        if let Err(__rej) = (&#krate::web::validation::__AutoValidator(#target)).__maybe_validate() {
-                            #project
-                        }
-                    }
+                    (&#krate::web::validation::__AutoValidator(#target)).__maybe_validate()?;
                 }
             })
             .collect();
@@ -439,7 +528,17 @@ impl<'a> Pipeline<'a> {
     /// `#[managed]` acquisition. `state` names the `&S` to acquire against —
     /// `&__state` at top level, the `Copy` `__state_ref` inside interceptor
     /// closures. Requires `__r2e_head` in scope.
-    pub(super) fn managed_acquire(&self, managed: &[ManagedParam], state: &TokenStream) -> TokenStream {
+    ///
+    /// When `propagate_err` is true (no interceptors; running inside the
+    /// `Result<Response, Rejection>` pipeline block), failures propagate via
+    /// `?` to the single tail projection; when false (inside an interceptor
+    /// closure returning `Response`), failures project directly.
+    pub(super) fn managed_acquire(
+        &self,
+        managed: &[ManagedParam],
+        state: &TokenStream,
+        propagate_err: bool,
+    ) -> TokenStream {
         let krate = &self.krate;
         let controller_name_str = self.def.controller_name.to_string();
         let fn_name_str = &self.fn_name_str;
@@ -448,21 +547,32 @@ impl<'a> Pipeline<'a> {
             .map(|mp| {
                 let arg = format_ident!("__arg_{}", mp.index);
                 let ty = &mp.ty;
-                let project = self.projection.return_stmt(
-                    krate,
-                    quote! { ::core::convert::Into::into(__e) },
-                    state,
-                );
                 // `quote_spanned!` so a trait-bound error (`T: ManagedResource<S>`
                 // not satisfied) points at the user's own `&mut T` parameter.
-                quote_spanned! { ty.span() =>
-                    let mut #arg = match #krate::ManagedGuard::<#ty, __R2eS>::acquire(
-                        #krate::ManagedContext::new(#state, #controller_name_str, #fn_name_str)
-                            .with_request(__r2e_head)
-                    ).await {
-                        Ok(__r) => __r,
-                        Err(__e) => #project
-                    };
+                if propagate_err {
+                    quote_spanned! { ty.span() =>
+                        let mut #arg = #krate::ManagedGuard::<#ty, __R2eS>::acquire(
+                            #krate::ManagedContext::new(#state, #controller_name_str, #fn_name_str)
+                                .with_request(__r2e_head)
+                        )
+                        .await
+                        .map_err(::core::convert::Into::into)?;
+                    }
+                } else {
+                    let project = self.projection.return_stmt(
+                        krate,
+                        quote! { ::core::convert::Into::into(__e) },
+                        state,
+                    );
+                    quote_spanned! { ty.span() =>
+                        let mut #arg = match #krate::ManagedGuard::<#ty, __R2eS>::acquire(
+                            #krate::ManagedContext::new(#state, #controller_name_str, #fn_name_str)
+                                .with_request(__r2e_head)
+                        ).await {
+                            Ok(__r) => __r,
+                            Err(__e) => #project
+                        };
+                    }
                 }
             })
             .collect();
@@ -470,16 +580,21 @@ impl<'a> Pipeline<'a> {
     }
 
     /// Run the handler call, convert to a `Response`, finalize every managed
-    /// resource (reverse order) and project a finalisation failure.
+    /// resource (reverse order) and project or propagate a finalisation failure.
     pub(super) fn call_and_finalize(
         &self,
         call: &TokenStream,
         managed: &[ManagedParam],
         state: &TokenStream,
+        propagate_err: bool,
     ) -> TokenStream {
         let krate = &self.krate;
         if managed.is_empty() {
-            return quote! { #krate::http::response::IntoResponse::into_response(#call) };
+            return if propagate_err {
+                quote! { ::core::result::Result::Ok(#krate::http::response::IntoResponse::into_response(#call)) }
+            } else {
+                quote! { #krate::http::response::IntoResponse::into_response(#call) }
+            };
         }
         let controller_name_str = self.def.controller_name.to_string();
         let fn_name_str = &self.fn_name_str;
@@ -501,7 +616,22 @@ impl<'a> Pipeline<'a> {
                 }
             })
             .collect();
-        let project = self.projection.return_stmt(krate, quote! { __rej }, state);
+        let tail = if propagate_err {
+            quote! {
+                if let ::core::option::Option::Some(__rej) = __managed_finalize_error {
+                    return ::core::result::Result::Err(__rej);
+                }
+                ::core::result::Result::Ok(__response)
+            }
+        } else {
+            let project = self.projection.return_stmt(krate, quote! { __rej }, state);
+            quote! {
+                if let ::core::option::Option::Some(__rej) = __managed_finalize_error {
+                    #project
+                }
+                __response
+            }
+        };
         quote! {
             let __result = #call;
             let __response = #krate::http::response::IntoResponse::into_response(__result);
@@ -509,10 +639,7 @@ impl<'a> Pipeline<'a> {
             let mut __managed_finalize_error: ::core::option::Option<#krate::Rejection> =
                 ::core::option::Option::None;
             #(#releases)*
-            if let ::core::option::Option::Some(__rej) = __managed_finalize_error {
-                #project
-            }
-            __response
+            #tail
         }
     }
 }

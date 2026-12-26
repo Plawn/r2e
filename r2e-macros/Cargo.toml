@@ -14,6 +14,13 @@ description = "Procedural macros for R2E framework - Controller derive and route
 [lib]
 proc-macro = true
 
+[features]
+default = ["scheduler", "grpc", "mcp", "multipart"]
+scheduler = ["dep:cron"]
+grpc = []
+mcp = []
+multipart = []
+
 [dependencies]
 syn = {workspace = true}
 quote = {workspace = true}
@@ -22,4 +29,4 @@ proc-macro-crate = {workspace = true}
 # Reads the consuming crate's `[dependencies]` to rank crate-path candidates
 # (`util/crate_path.rs`); already in the graph through `proc-macro-crate`.
 toml_edit = {workspace = true}
-cron = {workspace = true}
+cron = {workspace = true, optional = true}

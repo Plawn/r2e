@@ -325,6 +325,13 @@ impl<Rej> ToRejection<Rej> {
     pub const fn new() -> Self {
         Self(PhantomData)
     }
+
+    /// Infer `Rej` directly from an error reference (avoids repeating an
+    /// associated-type projection at generated call sites).
+    #[must_use]
+    pub const fn for_err(_err: &Rej) -> Self {
+        Self(PhantomData)
+    }
 }
 
 impl<Rej> Default for ToRejection<Rej> {
@@ -355,6 +362,342 @@ impl<Rej: crate::http::response::IntoResponse> ToRejectionOpaque<Rej> for &ToRej
     fn convert(&self, rejection: Rej) -> Rejection {
         Rejection::opaque(rejection.into_response())
     }
+}
+
+// ── State-independent extraction probes (CT-1) ──────────────────────────
+//
+// Generated route handlers are generic over the application state `__R2eS`
+// (`BeanState<HCons<...>>`). Calling `<T as FromRequestParts<__R2eS>>` or
+// `<T as FromRequest<__R2eS, _>>` directly monomorphizes every stateless
+// extractor (`Path<T>`, `Query<T>`, `Json<T>`, `Form<T>`, `TypedMultipart<T>`,
+// …) — including its serde deserialization — over the full HList type, forcing
+// a full re-monomorphization whenever any bean is added/reordered in `main`.
+//
+// These probes use by-value autoref/autoderef dispatch on a ZST:
+// - `(&ExtractPartsProbe::<T>::new()).extract(&mut parts, &state)`:
+//     1. `&ExtractPartsProbe<T>` (`T: FromRequestParts<()>`): calls the
+//        state-independent `extract_parts_unit::<T>` (monomorphized once on `()`).
+//     2. `ExtractPartsProbe<T>` (`T: FromRequestParts<S>`): fallback for
+//        state-dependent extractors (`BeanExtract`, `State`, `S: BeanLookup`).
+// - `(&&ExtractBodyProbe::<T>::new()).extract(req, &state)`:
+//     1. `&&ExtractBodyProbe<T>` (`T: FromRequest<()>`): stateless body
+//        extractors (`Json`, `Form`, `TypedMultipart`, `String`, `Bytes`, …).
+//     2. `&ExtractBodyProbe<T>` (`T: FromRequestParts<()>`): stateless parts
+//        extractors appearing in the trailing position (`Path`, `Query`, …).
+//     3. `ExtractBodyProbe<T>` (`T: FromRequest<S, M>`): state-dependent
+//        fallback.
+
+#[doc(hidden)]
+pub struct ExtractPartsProbe<T>(PhantomData<fn() -> T>);
+
+impl<T> Clone for ExtractPartsProbe<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for ExtractPartsProbe<T> {}
+
+impl<T> ExtractPartsProbe<T> {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<T> Default for ExtractPartsProbe<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Non-state-generic helper so `FromRequestParts<()>` monomorphizes once per
+/// `T`, independent of the application's state HList `S`.
+#[inline]
+pub async fn extract_parts_unit<T: FromRequestParts<()>>(
+    parts: &mut Parts,
+) -> Result<T, T::Rejection> {
+    T::from_request_parts(parts, &()).await
+}
+
+#[doc(hidden)]
+pub trait ExtractPartsStateless {
+    type Output;
+    type Rejection;
+
+    fn extract<'a, S: Send + Sync>(
+        self,
+        parts: &'a mut Parts,
+        state: &'a S,
+    ) -> impl Future<Output = Result<Self::Output, Self::Rejection>> + Send;
+}
+
+impl<T: FromRequestParts<()>> ExtractPartsStateless for &ExtractPartsProbe<T> {
+    type Output = T;
+    type Rejection = T::Rejection;
+
+    #[inline]
+    fn extract<'a, S: Send + Sync>(
+        self,
+        parts: &'a mut Parts,
+        _state: &'a S,
+    ) -> impl Future<Output = Result<T, T::Rejection>> + Send {
+        extract_parts_unit::<T>(parts)
+    }
+}
+
+#[doc(hidden)]
+pub trait ExtractPartsWithState<S: Send + Sync> {
+    type Output;
+    type Rejection;
+
+    fn extract<'a>(
+        self,
+        parts: &'a mut Parts,
+        state: &'a S,
+    ) -> impl Future<Output = Result<Self::Output, Self::Rejection>> + Send;
+}
+
+impl<T, S> ExtractPartsWithState<S> for ExtractPartsProbe<T>
+where
+    S: Send + Sync,
+    T: FromRequestParts<S>,
+{
+    type Output = T;
+    type Rejection = T::Rejection;
+
+    #[inline]
+    fn extract<'a>(
+        self,
+        parts: &'a mut Parts,
+        state: &'a S,
+    ) -> impl Future<Output = Result<T, T::Rejection>> + Send {
+        T::from_request_parts(parts, state)
+    }
+}
+
+#[doc(hidden)]
+pub struct ExtractBodyProbe<T>(PhantomData<fn() -> T>);
+
+impl<T> Clone for ExtractBodyProbe<T> {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+impl<T> Copy for ExtractBodyProbe<T> {}
+
+impl<T> ExtractBodyProbe<T> {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self(PhantomData)
+    }
+}
+
+impl<T> Default for ExtractBodyProbe<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+#[inline]
+async fn extract_body_unit<T: crate::http::extract::FromRequest<()>>(
+    req: crate::http::extract::Request,
+) -> Result<T, T::Rejection> {
+    T::from_request(req, &()).await
+}
+
+#[inline]
+async fn extract_parts_from_req_unit<T: FromRequestParts<()>>(
+    req: crate::http::extract::Request,
+) -> Result<T, T::Rejection> {
+    let (mut parts, _body) = req.into_parts();
+    T::from_request_parts(&mut parts, &()).await
+}
+
+#[doc(hidden)]
+pub trait ExtractBodyStateless {
+    type Output;
+    type Rejection;
+
+    fn extract<'a, S: Send + Sync>(
+        self,
+        req: crate::http::extract::Request,
+        state: &'a S,
+    ) -> impl Future<Output = Result<Self::Output, Self::Rejection>> + Send;
+}
+
+impl<T: crate::http::extract::FromRequest<()>> ExtractBodyStateless for &&ExtractBodyProbe<T> {
+    type Output = T;
+    type Rejection = T::Rejection;
+
+    #[inline]
+    fn extract<'a, S: Send + Sync>(
+        self,
+        req: crate::http::extract::Request,
+        _state: &'a S,
+    ) -> impl Future<Output = Result<T, T::Rejection>> + Send {
+        extract_body_unit::<T>(req)
+    }
+}
+
+#[doc(hidden)]
+pub trait ExtractBodyPartsStateless {
+    type Output;
+    type Rejection;
+
+    fn extract<'a, S: Send + Sync>(
+        self,
+        req: crate::http::extract::Request,
+        state: &'a S,
+    ) -> impl Future<Output = Result<Self::Output, Self::Rejection>> + Send;
+}
+
+impl<T: FromRequestParts<()>> ExtractBodyPartsStateless for &ExtractBodyProbe<T> {
+    type Output = T;
+    type Rejection = T::Rejection;
+
+    #[inline]
+    fn extract<'a, S: Send + Sync>(
+        self,
+        req: crate::http::extract::Request,
+        _state: &'a S,
+    ) -> impl Future<Output = Result<T, T::Rejection>> + Send {
+        extract_parts_from_req_unit::<T>(req)
+    }
+}
+
+#[doc(hidden)]
+pub trait ExtractBodyWithState<S: Send + Sync, M> {
+    type Output;
+    type Rejection;
+
+    fn extract<'a>(
+        self,
+        req: crate::http::extract::Request,
+        state: &'a S,
+    ) -> impl Future<Output = Result<Self::Output, Self::Rejection>> + Send;
+}
+
+impl<T, S, M> ExtractBodyWithState<S, M> for ExtractBodyProbe<T>
+where
+    S: Send + Sync,
+    T: crate::http::extract::FromRequest<S, M>,
+{
+    type Output = T;
+    type Rejection = T::Rejection;
+
+    #[inline]
+    fn extract<'a>(
+        self,
+        req: crate::http::extract::Request,
+        state: &'a S,
+    ) -> impl Future<Output = Result<T, T::Rejection>> + Send {
+        T::from_request(req, state)
+    }
+}
+
+// ── Shared pipeline helpers (CT-4) ──────────────────────────────────────
+//
+// Factored out of `#[routes]` macro expansions (`r2e-macros/src/codegen/handlers`)
+// so each endpoint emits compact calls instead of duplicating boilerplate
+// blocks (`ConnectInfo` lookup, `RawPathParams` extraction, guard-context
+// construction, repeated autoref `use` imports).
+
+/// `__R2e`-prefixed re-exports of the autoref specialization traits used by
+/// generated handlers. Imported once per generated function to eliminate
+/// per-parameter `use` boilerplate without colliding with user identifiers.
+#[doc(hidden)]
+pub mod __pipeline_traits {
+    pub use crate::error::projection::{
+        ProjectEnvelope as __R2eProjectEnvelope, ProjectFallback as __R2eProjectFallback,
+    };
+    pub use crate::web::extract::{
+        ExtractBodyPartsStateless as __R2eExtractBodyPartsStateless,
+        ExtractBodyStateless as __R2eExtractBodyStateless,
+        ExtractBodyWithState as __R2eExtractBodyWithState,
+        ExtractPartsStateless as __R2eExtractPartsStateless,
+        ExtractPartsWithState as __R2eExtractPartsWithState,
+        IdentityReuseOpaque as __R2eIdentityReuseOpaque,
+        IdentityReuseTyped as __R2eIdentityReuseTyped,
+        ToRejectionOpaque as __R2eToRejectionOpaque,
+        ToRejectionTyped as __R2eToRejectionTyped,
+    };
+    pub use crate::web::validation::{
+        __DoValidate as __R2eDoValidate, __SkipValidate as __R2eSkipValidate,
+    };
+}
+
+/// Split an incoming HTTP request into `(parts, body, peer_addr)` in one
+/// non-generic call.
+#[doc(hidden)]
+#[inline]
+pub fn split_request(
+    req: crate::http::extract::Request,
+) -> (Parts, crate::http::Body, Option<std::net::SocketAddr>) {
+    let (parts, body) = req.into_parts();
+    let peer_addr = parts
+        .extensions
+        .get::<crate::http::ConnectInfo<std::net::SocketAddr>>()
+        .map(|info| info.0);
+    (parts, body, peer_addr)
+}
+
+/// Extract [`RawPathParams`](crate::http::extract::RawPathParams) once in
+/// `r2e-core` (non-generic, stateless `&()`).
+#[doc(hidden)]
+#[inline]
+pub async fn extract_raw_path_params(
+    parts: &mut Parts,
+) -> Result<crate::http::extract::RawPathParams, Rejection> {
+    extract_parts_unit::<crate::http::extract::RawPathParams>(parts)
+        .await
+        .map_err(|err| (&ToRejection::for_err(&err)).convert(err))
+}
+
+/// Run one [`PreAuthGuard`](crate::PreAuthGuard) with its context built in
+/// place.
+#[doc(hidden)]
+#[inline]
+pub async fn check_pre_guard<G: crate::PreAuthGuard>(
+    guard: &G,
+    parts: &Parts,
+    peer_addr: Option<std::net::SocketAddr>,
+    controller_name: &'static str,
+    method_name: &'static str,
+) -> Result<(), Rejection> {
+    let ctx = crate::PreAuthGuardContext {
+        method_name,
+        controller_name,
+        headers: &parts.headers,
+        uri: &parts.uri,
+        peer_addr,
+        path_params: crate::PathParams::EMPTY,
+    };
+    guard.check(&ctx).await
+}
+
+/// Run one post-auth [`Guard`](crate::Guard) with its context built in place.
+#[doc(hidden)]
+#[inline]
+pub async fn check_guard<G: crate::Guard<I>, I: crate::Identity>(
+    guard: &G,
+    parts: &Parts,
+    peer_addr: Option<std::net::SocketAddr>,
+    controller_name: &'static str,
+    method_name: &'static str,
+    identity: Option<&I>,
+    path_params: crate::PathParams<'_>,
+) -> Result<(), Rejection> {
+    let mut ctx = crate::GuardContext::from_parts(
+        parts,
+        method_name,
+        controller_name,
+        identity,
+        path_params,
+    );
+    ctx.peer_addr = peer_addr;
+    guard.check(&ctx).await
 }
 
 /// Compile-time probe asserting that `T` has exactly one extraction route

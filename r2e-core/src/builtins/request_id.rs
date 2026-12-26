@@ -36,7 +36,7 @@ async fn request_id_middleware(
     mut req: crate::http::Request,
     next: crate::http::middleware::Next,
 ) -> Response {
-    let (_, header_val) = resolve_request_id_from(&mut req, false);
+    let header_val = resolve_request_id_from(&mut req, false);
 
     let mut response = next.run(req).await;
     response
@@ -44,6 +44,7 @@ async fn request_id_middleware(
         .insert(X_REQUEST_ID.clone(), header_val);
     response
 }
+
 
 /// Plugin that installs the Request ID middleware.
 ///

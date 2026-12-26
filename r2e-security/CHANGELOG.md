@@ -15,6 +15,20 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Breaking
+
+- `SecurityConfig` is now `#[non_exhaustive]` and gains `pub token_cache: Option<TokenCacheConfig>`
+  (default `None`). Construct via `SecurityConfig::new(..).with_*(..)` instead of a struct literal.
+
+### Added
+
+- Opt-in bounded cache of validated JWT claims (`TokenCacheConfig`,
+  `SecurityConfig::with_token_cache`, `SecurityConfig::with_token_cache_from_config`,
+  `TokenCacheConfig::from_config` reading `security.jwt.token-cache-ttl` and
+  `security.jwt.token-cache-max-entries`, `JwtClaimsValidator::with_token_cache`,
+  `validate_shared`, `clear_token_cache`). Keys are SHA-256 digests and expiry is
+  clamped to `min(token.exp + leeway, now + ttl)`.
+
 ## [0.14.0] - 2026-12-16
 
 ### Added

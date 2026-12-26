@@ -195,7 +195,93 @@ mod serving {
     #[test]
     fn serve_options_report_tcp_nodelay() {
         use r2e_http::server::ServeOptions;
-        assert!(ServeOptions::new().tcp_nodelay(true).is_tcp_nodelay());
-        assert!(!ServeOptions::new().tcp_nodelay(false).is_tcp_nodelay());
+        use std::time::Duration;
+
+        let defaults = ServeOptions::new();
+        assert!(!defaults.is_tcp_nodelay());
+        assert!(defaults.is_http1_keep_alive());
+        assert!(!defaults.is_http1_pipeline_flush());
+        assert_eq!(defaults.get_http1_header_read_timeout(), None);
+        assert!(defaults.is_http2_adaptive_window());
+        assert_eq!(defaults.get_http2_max_concurrent_streams(), None);
+        assert_eq!(defaults.get_http2_keep_alive_interval(), None);
+        assert_eq!(defaults.get_http2_keep_alive_timeout(), None);
+
+        let tuned = ServeOptions::new()
+            .tcp_nodelay(true)
+            .http1_keep_alive(false)
+            .http1_pipeline_flush(true)
+            .http1_header_read_timeout(Some(Duration::from_secs(5)))
+            .http2_adaptive_window(false)
+            .http2_max_concurrent_streams(Some(256))
+            .http2_keep_alive_interval(Some(Duration::from_secs(30)))
+            .http2_keep_alive_timeout(Some(Duration::from_secs(10)));
+        assert!(tuned.is_tcp_nodelay());
+        assert!(!tuned.is_http1_keep_alive());
+        assert!(tuned.is_http1_pipeline_flush());
+        assert_eq!(
+            tuned.get_http1_header_read_timeout(),
+            Some(Duration::from_secs(5))
+        );
+        assert!(!tuned.is_http2_adaptive_window());
+        assert_eq!(tuned.get_http2_max_concurrent_streams(), Some(256));
+        assert_eq!(
+            tuned.get_http2_keep_alive_interval(),
+            Some(Duration::from_secs(30))
+        );
+        assert_eq!(
+            tuned.get_http2_keep_alive_timeout(),
+            Some(Duration::from_secs(10))
+        );
+    }
+
+    #[tokio::test]
+    async fn serve_installs_connect_info_and_shuts_down_gracefully() {
+        use r2e_http::extract::ConnectInfo;
+        use r2e_http::server::{serve, ServeOptions};
+        use std::net::SocketAddr;
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let routes = Routes::new().route(
+            "/peer",
+            get(|_: (), req: http::Request<Body>| async move {
+                let addr = req
+                    .extensions()
+                    .get::<ConnectInfo<SocketAddr>>()
+                    .map(|c| c.0.ip().to_string())
+                    .unwrap_or_else(|| "missing".to_string());
+                addr
+            }),
+        );
+
+        let listener = r2e_rt::bind_tcp("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = tokio::sync::oneshot::channel::<()>();
+
+        let server = tokio::spawn(serve(
+            listener,
+            routes,
+            async move {
+                let _ = rx.await;
+            },
+            ServeOptions::new()
+                .tcp_nodelay(true)
+                .http1_pipeline_flush(true)
+                .http2_max_concurrent_streams(Some(128)),
+        ));
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        stream
+            .write_all(b"GET /peer HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+            .await
+            .unwrap();
+        let mut buf = Vec::new();
+        stream.read_to_end(&mut buf).await.unwrap();
+        let raw = String::from_utf8(buf).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 200 OK"), "unexpected response: {raw}");
+        assert!(raw.ends_with("127.0.0.1"), "ConnectInfo missing: {raw}");
+
+        let _ = tx.send(());
+        server.await.unwrap().unwrap();
     }
 }

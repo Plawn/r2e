@@ -395,6 +395,7 @@ impl R2eConfig {
     }
 
     /// Create a config from a YAML string (useful for testing).
+    #[cfg(feature = "yaml")]
     pub fn from_yaml_str(yaml: &str) -> Result<Self, ConfigError> {
         let mut flat = loader::Flat::default();
         loader::load_yaml_str(yaml, &mut flat)?;

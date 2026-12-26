@@ -1,5 +1,7 @@
 use jsonwebtoken::Algorithm;
 
+use crate::token_cache::TokenCacheConfig;
+
 /// JWT signature algorithms accepted by default ([`SecurityConfig::new`]):
 /// RS256, ES256 and PS256.
 ///
@@ -14,6 +16,7 @@ pub const DEFAULT_ALLOWED_ALGORITHMS: [Algorithm; 3] =
 
 /// Security configuration for JWT validation and JWKS cache.
 #[derive(Clone, Debug)]
+#[non_exhaustive]
 pub struct SecurityConfig {
     /// URL of the JWKS endpoint (e.g., https://auth.example.com/.well-known/jwks.json)
     pub jwks_url: String,
@@ -74,6 +77,12 @@ pub struct SecurityConfig {
     /// Allowed JWT algorithms. Tokens using other algorithms are rejected.
     /// Default: [`DEFAULT_ALLOWED_ALGORITHMS`] (RS256, ES256, PS256).
     pub allowed_algorithms: Vec<Algorithm>,
+
+    /// Opt-in bounded cache of validated JWT claims (`None` = disabled).
+    ///
+    /// See [`TokenCacheConfig`] for security properties (SHA-256 keys,
+    /// expiry clamped to `min(exp + leeway, now + ttl)`, bounded capacity).
+    pub token_cache: Option<TokenCacheConfig>,
 }
 
 impl SecurityConfig {
@@ -97,6 +106,7 @@ impl SecurityConfig {
             jwks_max_response_bytes: 1024 * 1024,
             allow_insecure_jwks_url: false,
             allowed_algorithms: DEFAULT_ALLOWED_ALGORITHMS.to_vec(),
+            token_cache: None,
         }
     }
 
@@ -180,5 +190,24 @@ impl SecurityConfig {
     pub fn with_allowed_algorithm(mut self, algorithm: Algorithm) -> Self {
         self.allowed_algorithms = vec![algorithm];
         self
+    }
+
+    /// Enable the opt-in bounded cache of validated JWT claims.
+    ///
+    /// Passing a disabled [`TokenCacheConfig`] (zero TTL or zero capacity)
+    /// clears `token_cache` to `None`.
+    pub fn with_token_cache(mut self, cache: TokenCacheConfig) -> Self {
+        self.token_cache = cache.is_enabled().then_some(cache);
+        self
+    }
+
+    /// Populate [`token_cache`](Self::token_cache) from `security.jwt.token-cache-ttl`
+    /// and `security.jwt.token-cache-max-entries` in [`r2e_core::R2eConfig`].
+    pub fn with_token_cache_from_config(
+        mut self,
+        config: &r2e_core::R2eConfig,
+    ) -> Result<Self, r2e_core::ConfigError> {
+        self.token_cache = TokenCacheConfig::from_config(config)?;
+        Ok(self)
     }
 }

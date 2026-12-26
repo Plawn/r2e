@@ -6178,6 +6178,7 @@ dependencies = [
  "pin-project-lite",
  "prost 0.14.4",
  "r2e-core",
+ "r2e-macros",
  "serde_json",
  "tokio",
  "tonic",
@@ -6209,6 +6210,8 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "quinn",
  "r2e-rt",
  "rcgen",
@@ -6252,6 +6255,7 @@ dependencies = [
  "percent-encoding",
  "r2e-core",
  "r2e-devservices",
+ "r2e-macros",
  "r2e-security",
  "r2e-tenant",
  "r2e-test",
@@ -6424,6 +6428,7 @@ dependencies = [
  "libc",
  "r2e-core",
  "r2e-executor",
+ "r2e-macros",
  "r2e-test",
  "tokio",
  "tracing",
@@ -6434,6 +6439,7 @@ dependencies = [
 name = "r2e-security"
 version = "0.14.0"
 dependencies = [
+ "dashmap",
  "http-body-util",
  "jsonwebtoken",
  "r2e-core",
@@ -6441,6 +6447,7 @@ dependencies = [
  "reqwest 0.13.4",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tokio",
  "tonic",
  "tracing",

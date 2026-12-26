@@ -29,11 +29,16 @@ concatenating it into a flat list.
    `r2e::type_list::{AllGroupsSatisfied, ProvisionIndex}`. Use
    `P: BuildHList + ProvisionIndex` and
    `R: AllGroupsSatisfied<P::Index, W>` in its bounds. Keep the existing module
-   bounds and return type. A custom provision-list type implementing
-   `BuildHList` must also implement `ProvisionIndex`; it can use
-   `type Index = Self` if its existing `Contains` implementations already
-   describe membership. For a custom tail that will receive further registrations,
-   use a provision list ending in `TNil` so every partial block can be indexed.
+   bounds and return type. `ProvisionIndex` now groups `TCons` provisions into
+   two-tier 16×8 blocks (128-slot `SuperBlock`s over 16-slot `Block`s), and
+   `BuildHList` / `AllGroupsSatisfied` / `BeanLookup` unroll in 16-cell strides.
+   A custom provision-list type implementing `BuildHList` must also implement
+   `ProvisionIndex`; it can use `type Index = Self` if its existing `Contains`
+   implementations already describe membership. For a custom tail that will
+   receive further registrations, use a provision list ending in `TNil` (and an
+   HList ending in `HNil`) so every partial block can be indexed.
+   `BuildHList::Output` no longer requires `Clone` (because `BeanState<L>` wraps
+   `Arc<L>` and implements `Clone` for any `L`).
 4. Let Rust infer the lookup witness at concrete call sites. Runtime factories,
    construction order, and hooks use the bean registry.
 
