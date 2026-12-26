@@ -63,10 +63,10 @@ mirrored here; every other item it carried shipped (#965, #966/#973,
   (one serve path, `r2e_http::server::serve`) and B (tower-http behind
   `r2e_http::layers`) and C (`Routes<S>` replaces `Router`, breaking) shipped
   2026-10-25, released as r2e 0.9.0 / r2e-core 0.8.0 / r2e-http 0.7.0
-  (PR #113). Optional follow-up: `hyper_util` `auto::Builder` tuning —
-  `r2e-http/src/server.rs` still serves through `axum::serve`, so tuning
-  means owning the accept loop there first. A backend swap (ntex/tako/xitca) is explicitly
-  NOT on the roadmap; its trigger is written in that file (§3 phase D).
+  (PR #113). The optional `hyper_util::auto::Builder` accept-loop tuning
+  follow-up shipped on 2026-12-26 (`perf/audit-2026-12` RT-7, `f37f42b2`,
+  retiring `axum::serve` completely). A backend swap (ntex/tako/xitca) is
+  explicitly NOT on the roadmap; its trigger is written in that file (§3 phase D).
 - **Responsibility-boundaries audit (remainder)** — the scheduled/consumer
   half was absorbed by W10; what remains is a pass over which concern lives in
   which crate/macro (core vs http vs macros vs integrations).

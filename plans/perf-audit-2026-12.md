@@ -1,8 +1,7 @@
 # Runtime & Compile-Time Performance Audit (2026-12-26)
 
-Status: **ALL NON-BREAKING ITEMS SHIPPED (Waves 1–3)** (`perf/audit-2026-12`).
-Only **CT-5** (breaking `ProvisionIndex::Index` change) and **CT-3** optional
-parts remain deferred for a future planned `r2e-core` minor bump.
+Status: **COMPLETE — ALL ITEMS SHIPPED (Waves 1–3, including breaking items)** (`perf/audit-2026-12`).
+Release PR (`scripts/bump-version.sh`) to be cut separately; breaking entries are recorded under `## [Unreleased]` in `r2e-core`, `r2e-security`, and `r2e` changelogs.
 
 ## Relationship to prior audits
 
@@ -38,7 +37,7 @@ Everything below is **remaining headroom** after those baselines.
 | **RT-2** | `r2e-core` | `GraphKeepAlive` re-boxes every response body | Medium (every HTTP req) | Low | No | **Done** (`24cfd927`) |
 | **RT-3** | `r2e-core` | `CatchPanicLayer` (×2): future size (~240 B) & redundant `Arc` clones | Low–Med (every HTTP req) | Low | No | **Done** (`8199418b`) |
 | **RT-4** | `r2e-rate-limit` | `InMemoryRateLimiter` & `RateLimiter` allocate key on every hit + `guard.rs` formatting | Medium (rate-limited routes) | Low | No | **Done** (`3d5bfb48`) |
-| **RT-5** | `r2e-security` | Optional bounded cache of validated JWTs | **Very High** (auth APIs) | Medium | No (opt-in) | **Done** (`0f84f8f4`) |
+| **RT-5** | `r2e-security` | Optional bounded cache of validated JWTs | **Very High** (auth APIs) | Medium | Yes (`SecurityConfig` `#[non_exhaustive]` + `token_cache`) | **Done** (`0f84f8f4`, `f15863f4`) |
 | **RT-6** | `r2e-cache` | `InMemoryStore` boxes a `Future` per lookup & has no capacity bound | Medium (cached routes) | Med | No | **Done** (`b86e5dc8`) |
 | **RT-7** | `r2e-http` | Own hyper accept loop (`hyper_util::auto::Builder` tuning) | Medium (high-QPS / H1/H2) | Medium | No | **Done** (`f37f42b2`) |
 
@@ -48,9 +47,9 @@ Everything below is **remaining headroom** after those baselines.
 |---|---|---|---|---|---|---|
 | **CT-1** | `r2e-macros` | Split `__r2e_invoke_*` to stop monomorphizing full handler bodies over HList `__R2eS` | **Very High** (incremental + dev/rel) | Med–High | `r2e-macros` patch | **Done** (`ef95477f`) |
 | **CT-2** | `r2e-macros` | Check `syn/extra-traits` & feature-gate proc-macro sub-generators (`cron`, gRPC, MCP) | Medium (cold builds) | Low–Med | No (with defaults) | **Done** (`40e6d132`, `2b7d288a`) |
-| **CT-3** | `r2e-core` / `r2e` | Trim unconditional deps (`futures-util` outside `ws`; evaluate `garde`/`serde_yaml`) | Medium (cold builds) | Low–Med | No / Minor if feature-gated | **Part 1 done** (`30cf3232`); rest deferred |
+| **CT-3** | `r2e-core` / `r2e` | Trim unconditional deps (`futures-util` outside `ws`; gate `garde`/`serde_yaml`; drop `security` from `r2e` defaults) | Medium (cold builds) | Low–Med | Yes (`r2e-core`, `r2e`) | **Done** (`30cf3232`, `24c509f9`) |
 | **CT-4** | `r2e-macros` | Gate `register_meta` / reduce per-param autoref probe expansion | Low–Med (check time) | Medium | No / `r2e-macros` patch | **Done** (`24213d8c`) |
-| **CT-5** | `r2e-core` | Hierarchical / wider `ProvisionIndex` (>250 beans, `recursion_limit`) | Medium (large apps >250 beans) | Medium | **Yes** (`ProvisionIndex::Index`) | Deferred (breaking — next `r2e-core` minor) |
+| **CT-5** | `r2e-core` | Hierarchical / wider `ProvisionIndex` (>250 beans, `recursion_limit`) | Medium (large apps >250 beans) | Medium | **Yes** (`ProvisionIndex::Index`) | **Done** (`8582d6cc`) |
 | **CT-6** | Workspace | `[profile.dev.package."*"] debug = false` (or `line-tables-only`) | Medium–High (dev link time) | Trivial | No | **Done** (`76bc5424`) |
 
 ---
@@ -356,12 +355,13 @@ debug = false
 
 2. **Wave 2 — High-impact non-breaking refactors** ✅ **DONE**
    - [x] **RT-2** (`24cfd927`): `GraphKeepAliveFuture` bypasses `GraphBody` re-boxing when `is_end_stream()` or `size_hint().exact().is_some()`, preserving `GraphBody` for streaming bodies (`built router with owning beans`: 27 allocs / 2803 B → **26 allocs / 2779 B**)
-   - [x] **RT-5** (`0f84f8f4`): Opt-in bounded validated-JWT cache (`TokenCacheConfig` + `JwtClaimsValidator::with_token_cache` / `validate_shared` / `clear_token_cache`), SHA-256 keys, `min(exp + leeway, now + ttl)` expiry clamping, bounded eviction, zero breaking change on `SecurityConfig`
+   - [x] **RT-5** (`0f84f8f4`, `f15863f4`): Opt-in bounded validated-JWT cache (`TokenCacheConfig`, `JwtClaimsValidator::with_token_cache` / `validate_shared` / `clear_token_cache`), wired into `SecurityConfig` (`#[non_exhaustive]` + `token_cache` + `with_token_cache_from_config` reading `security.jwt.token-cache-ttl` / `token-cache-max-entries`), SHA-256 keys, `min(exp + leeway, now + ttl)` expiry clamping, bounded eviction
    - [x] **RT-6** (`b86e5dc8`): Non-breaking sync fast paths (`try_get_sync` / `try_set_sync` / `try_remove_sync` / `try_remove_by_prefix_sync`) on `CacheStore` wired into `r2e-utils` `Cache`/`CacheInvalidate` interceptors + optional `with_max_entries` / `shared_with_max_entries` on `InMemoryStore` (`CacheInvalidate::group`: 1 alloc / 32 B → **0 allocs / 0 B**)
    - [x] **CT-1** (`ef95477f`): Split `__r2e_invoke_*` into thin state-generic shell + non-generic `__r2e_pre_*` / `__r2e_guards_*` / `__r2e_exec_*` helpers, plus 2/3-tier autoref stateless extraction probes (`ExtractPartsProbe` / `ExtractBodyProbe` -> `()`) in `r2e-core::web::extract`
 
-3. **Wave 3 — Deeper / breaking / optional** ✅ **NON-BREAKING ITEMS DONE**
+3. **Wave 3 — Deeper / breaking / optional** ✅ **DONE**
    - [x] **RT-7** (`f37f42b2`): Own hyper accept loop in `r2e-http/src/server.rs` using `hyper_util::server::conn::auto::Builder` (built once per server), `GracefulShutdown`, `ConnectInfoService`, `serve_connection_with_upgrades`, `enable_connect_protocol`, transient accept backoff, and HTTP/1 & HTTP/2 knobs on `ServeOptions`; retired `axum::serve` boundary (`src-baseline-axum-serve.txt`: 4 → 0)
    - [x] **CT-2 (part 2)** (`2b7d288a`): Added optional `scheduler` (`dep:cron`), `grpc`, `mcp`, `multipart` features to `r2e-macros` (all in `default`), `default-features = false` in consumers (`r2e-core`, `r2e`, `r2e-executor`, `r2e-openapi`) with feature forwarding from `r2e-scheduler` / `r2e-grpc` / `r2e-mcp` / `r2e` (`cron` removed from default `r2e` dep tree)
    - [x] **CT-4** (`24213d8c`): Factored shared pipeline helpers in `r2e-core::web::extract` (`__pipeline_traits`, `split_request`, `extract_raw_path_params`, `check_pre_guard`, `check_guard`), hoisted single `use __pipeline_traits::*` per generated fn, and collapsed per-route `ProjectionProbe` emission from 5–12× to 1× via `?` error propagation into a single tail projection
-   - [ ] **CT-5** *(deferred — breaking)*: Wider/hierarchical `ProvisionIndex` (schedule with next planned `r2e-core` minor bump)
+   - [x] **CT-5** (`8582d6cc`, breaking): Two-tier 16×8 `ProvisionIndex` (128-slot `SuperBlock` over 16-slot `Block` for `TCons`, 16-slot `StateBlock` for `HCons`) + 16-stride unrolling of `BuildHList`, `AllGroupsSatisfied`, and `BeanLookup` (`bench-di-check.py`: `250×5` 1.90s → **1.34s** [-29%], `500×5` 6.84s → **3.73s** [-45%], `500×10` 8.63s → **5.18s** [-40%])
+   - [x] **CT-3 (parts 2 & 3)** (`24c509f9`, breaking): Gated `garde` behind `validation` and `serde_yaml` behind `yaml` in `r2e-core` (`default = ["validation", "yaml"]`); dropped `security` from `r2e` defaults (`default = ["yaml", "validation", "events", "utils"]`) — default `r2e` no longer pulls `jsonwebtoken`/`aws-lc-rs`/`reqwest`, and `r2e --no-default-features` also drops `garde` and `serde_yaml`/`unsafe-libyaml`
