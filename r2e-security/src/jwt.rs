@@ -130,22 +130,24 @@ impl JwtClaimsValidator {
     /// Create a new validator backed by a JWKS cache.
     pub fn new(jwks: Arc<JwksCache>, config: SecurityConfig) -> Self {
         let validations = Self::build_validations(&config);
+        let token_cache = config.token_cache.and_then(TokenCache::new);
         Self {
             key_source: KeySource::Jwks(jwks),
             config,
             validations,
-            token_cache: None,
+            token_cache,
         }
     }
 
     /// Create a new validator with a static decoding key (useful for testing).
     pub fn new_with_static_key(key: DecodingKey, config: SecurityConfig) -> Self {
         let validations = Self::build_validations(&config);
+        let token_cache = config.token_cache.and_then(TokenCache::new);
         Self {
             key_source: KeySource::Static(Arc::new(key)),
             config,
             validations,
-            token_cache: None,
+            token_cache,
         }
     }
 
@@ -158,6 +160,7 @@ impl JwtClaimsValidator {
     /// leaves caching disabled.
     #[must_use]
     pub fn with_token_cache(mut self, config: TokenCacheConfig) -> Self {
+        self.config.token_cache = config.is_enabled().then_some(config);
         self.token_cache = TokenCache::new(config);
         self
     }

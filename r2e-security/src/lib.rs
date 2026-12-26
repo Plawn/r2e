@@ -79,7 +79,7 @@ pub use identity::{
 pub use jwks::build_jwks_client as build_oauth_http_client;
 pub use jwks::JwksCache;
 pub use jwt::{JwtClaimSet, JwtClaimsValidator, JwtValidator};
-pub use token_cache::TokenCacheConfig;
+pub use token_cache::{TokenCacheConfig, DEFAULT_TOKEN_CACHE_MAX_ENTRIES};
 
 /// JWT signature algorithms accepted by [`SecurityConfig::with_allowed_algorithms`].
 ///

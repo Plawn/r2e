@@ -38,6 +38,11 @@ pub struct TokenCacheConfig {
     max_entries: usize,
 }
 
+/// Default `max_entries` used by [`TokenCacheConfig::from_config`] when
+/// `security.jwt.token-cache-ttl` is set without an explicit
+/// `security.jwt.token-cache-max-entries`.
+pub const DEFAULT_TOKEN_CACHE_MAX_ENTRIES: usize = 10_000;
+
 impl TokenCacheConfig {
     /// Create a token cache configuration.
     ///
@@ -45,6 +50,28 @@ impl TokenCacheConfig {
     #[must_use]
     pub const fn new(ttl: Duration, max_entries: usize) -> Self {
         Self { ttl, max_entries }
+    }
+
+    /// Load optional validated-token cache settings from [`r2e_core::R2eConfig`]:
+    ///
+    /// - `security.jwt.token-cache-ttl`: duration (e.g. `30s`, `1m`, or integer seconds).
+    ///   Absent or zero disables the cache and returns `Ok(None)`.
+    /// - `security.jwt.token-cache-max-entries`: maximum cached tokens
+    ///   (defaults to [`DEFAULT_TOKEN_CACHE_MAX_ENTRIES`] = 10 000 when TTL is set;
+    ///   `0` disables the cache).
+    pub fn from_config(config: &r2e_core::R2eConfig) -> Result<Option<Self>, r2e_core::ConfigError> {
+        if !config.contains_key("security.jwt.token-cache-ttl") {
+            return Ok(None);
+        }
+        let ttl = config.get::<Duration>("security.jwt.token-cache-ttl")?;
+        let max_entries = if config.contains_key("security.jwt.token-cache-max-entries") {
+            let n = config.get::<u64>("security.jwt.token-cache-max-entries")?;
+            usize::try_from(n).unwrap_or(usize::MAX)
+        } else {
+            DEFAULT_TOKEN_CACHE_MAX_ENTRIES
+        };
+        let cfg = Self::new(ttl, max_entries);
+        Ok(cfg.is_enabled().then_some(cfg))
     }
 
     /// Maximum duration a validated token stays cached (always clamped by the

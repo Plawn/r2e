@@ -951,3 +951,65 @@ async fn token_cache_zero_ttl_or_capacity_disables_caching() {
     assert!(zero_cap.validate(&token).await.is_ok());
     assert_eq!(zero_cap.token_cache_len(), 0);
 }
+
+#[r2e_core::test]
+async fn security_config_with_token_cache_wires_validator() {
+    use r2e_security::TokenCacheConfig;
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    let config = test_config().with_token_cache(TokenCacheConfig::new(Duration::from_secs(30), 64));
+    let validator =
+        JwtValidator::new_with_static_key(DecodingKey::from_secret(TEST_SECRET), config);
+    let token = make_token("alice", &["admin"], None, 3600);
+
+    let first = validator
+        .claims_validator()
+        .validate_shared(&token)
+        .await
+        .unwrap();
+    let second = validator
+        .claims_validator()
+        .validate_shared(&token)
+        .await
+        .unwrap();
+    assert!(Arc::ptr_eq(&first, &second));
+    assert_eq!(validator.claims_validator().token_cache_len(), 1);
+}
+
+#[test]
+fn token_cache_config_loads_from_r2e_config() {
+    use r2e_core::R2eConfig;
+    use r2e_security::TokenCacheConfig;
+    use std::time::Duration;
+
+    // Absent → None (disabled by default).
+    let empty = R2eConfig::empty();
+    assert_eq!(TokenCacheConfig::from_config(&empty).unwrap(), None);
+
+    // TTL only → default max entries (10_000).
+    let ttl_only = R2eConfig::from_yaml_str("security:\n  jwt:\n    token-cache-ttl: 30s\n").unwrap();
+    let cfg = TokenCacheConfig::from_config(&ttl_only).unwrap().unwrap();
+    assert_eq!(cfg.ttl(), Duration::from_secs(30));
+    assert_eq!(cfg.max_entries(), 10_000);
+
+    // Explicit TTL + max entries.
+    let full = R2eConfig::from_yaml_str(
+        "security:\n  jwt:\n    token-cache-ttl: 45\n    token-cache-max-entries: 512\n",
+    )
+    .unwrap();
+    let sec = test_config().with_token_cache_from_config(&full).unwrap();
+    assert_eq!(
+        sec.token_cache,
+        Some(TokenCacheConfig::new(Duration::from_secs(45), 512))
+    );
+
+    // Zero TTL or zero max-entries → disabled.
+    let zero_ttl = R2eConfig::from_yaml_str("security:\n  jwt:\n    token-cache-ttl: 0s\n").unwrap();
+    assert_eq!(TokenCacheConfig::from_config(&zero_ttl).unwrap(), None);
+    let zero_cap = R2eConfig::from_yaml_str(
+        "security:\n  jwt:\n    token-cache-ttl: 30s\n    token-cache-max-entries: 0\n",
+    )
+    .unwrap();
+    assert_eq!(TokenCacheConfig::from_config(&zero_cap).unwrap(), None);
+}
