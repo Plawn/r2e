@@ -19,6 +19,7 @@ web = ["dep:tonic-web", "dep:tower-http"]
 
 [dependencies]
 r2e-core = {workspace = true}
+r2e-macros = {workspace = true, default-features = false, features = ["grpc"]}
 tonic = {workspace = true, features = ["codegen", "router", "server"]}
 prost = {workspace = true}
 hyper = {workspace = true, features = ["http2", "server"]}

@@ -48,7 +48,7 @@ events-iggy = ["events", "dep:r2e-events-iggy"]
 events-kafka = ["events", "dep:r2e-events-kafka"]
 events-pulsar = ["events", "dep:r2e-events-pulsar"]
 events-rabbitmq = ["events", "dep:r2e-events-rabbitmq"]
-scheduler = ["dep:r2e-scheduler", "executor"]
+scheduler = ["dep:r2e-scheduler", "executor", "r2e-macros/scheduler"]
 # Scheduler test helpers (`r2e::r2e_scheduler::testing::SchedulerTestExt`,
 # `app.scheduler().run("job")`). Dev-graph only (pulls r2e-test) — enable it
 # from [dev-dependencies], not [dependencies].
@@ -66,8 +66,8 @@ prometheus = ["dep:r2e-prometheus"]
 metrics-facade = ["prometheus", "r2e-prometheus/metrics-facade"]
 openfga = ["dep:r2e-openfga"]
 observability = ["dep:r2e-observability"]
-grpc = ["dep:r2e-grpc", "r2e-security?/grpc"]
-mcp = ["dep:r2e-mcp"]
+grpc = ["dep:r2e-grpc", "r2e-security?/grpc", "r2e-macros/grpc"]
+mcp = ["dep:r2e-mcp", "r2e-macros/mcp"]
 # MCP test helpers (`r2e::r2e_mcp::testing::pin_mcp_validator`). Dev-graph
 # only (pulls r2e-test) — enable it from [dev-dependencies], not [dependencies].
 mcp-testing = ["mcp", "r2e-mcp/testing"]
@@ -92,7 +92,7 @@ test-util = ["r2e-core/test-util"]
 
 [dependencies]
 r2e-core = {workspace = true}
-r2e-macros = {workspace = true}
+r2e-macros = {workspace = true, default-features = false}
 r2e-security = {workspace = true, optional = true}
 r2e-events = {workspace = true, optional = true}
 r2e-utils = {workspace = true, optional = true}

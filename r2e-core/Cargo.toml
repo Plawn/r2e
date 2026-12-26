@@ -20,7 +20,7 @@ openapi = ["dep:schemars"]
 # Paused-clock runtimes for `#[r2e::test(start_paused = true)]`; forwarded to
 # the facade so the emitting macro never needs a tokio feature of its own.
 test-util = ["r2e-rt/test-util"]
-multipart = ["r2e-http/multipart"]
+multipart = ["r2e-http/multipart", "r2e-macros/multipart"]
 quic = ["r2e-http/quic"]
 json-sonic = ["r2e-http/json-sonic"]
 dev-reload = []
@@ -36,7 +36,7 @@ tower = {workspace = true}
 tracing = {workspace = true}
 serde = {workspace = true}
 serde_json = {workspace = true}
-r2e-macros = {workspace = true}
+r2e-macros = {workspace = true, default-features = false}
 garde = {workspace = true, features = ["email"]}
 form_urlencoded = {workspace = true}
 serde_yaml = {workspace = true}

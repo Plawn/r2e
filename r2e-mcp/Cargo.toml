@@ -24,6 +24,7 @@ loopback = ["rmcp/client", "dep:futures-util", "dep:futures-channel"]
 
 [dependencies]
 r2e-core = { workspace = true }
+r2e-macros = { workspace = true, default-features = false, features = ["mcp"] }
 # Only for the adapter implementing rmcp's `#[async_trait] SessionStore`.
 async-trait = { workspace = true }
 # OAuth resource-server layer (mcp.auth.*): JWT validation, JWKS cache,
