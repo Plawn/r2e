@@ -15,6 +15,16 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Breaking
+
+- Re-exported `tower_http` modules (`r2e_http::layers::{cors, normalize_path,
+  set_header, timeout}`) now come from `tower-http` `0.6` instead of `0.7` to
+  align with `reqwest 0.13` and eliminate compiling two major versions of
+  `tower-http` in the workspace. Applications importing these types through
+  `r2e::http::layers::*` require no source changes; crates passing a direct
+  `tower-http` `0.7` type into `r2e` must align their direct `tower-http`
+  dependency to `0.6`.
+
 ## [0.8.0] - 2026-12-16
 
 ### Breaking

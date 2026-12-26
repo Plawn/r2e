@@ -123,7 +123,7 @@ serde_yaml = "0.9"
 serde_path_to_error = "0.1"
 axum = "0.8"
 tower = "0.5"
-tower-http = "0.7"
+tower-http = "0.6"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tracing-core = "0.1.33"

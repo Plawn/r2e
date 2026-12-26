@@ -15,6 +15,13 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Breaking
+
+- `GrpcServer::with_grpc_web_cors` (`web` feature) now takes
+  `tower_http::cors::CorsLayer` from `tower-http` `0.6` instead of `0.7` to
+  deduplicate `tower-http` across the workspace alongside `r2e-http` and
+  `reqwest 0.13`.
+
 ## [0.14.0] - 2026-12-16
 
 ### Added
