@@ -32,6 +32,7 @@ name = "grpc"
 required-features = ["grpc"]
 
 [dev-dependencies]
+r2e-core = {workspace = true, features = ["yaml"]}
 tonic = {workspace = true}
 http-body-util = {workspace = true}
 tokio = {workspace = true, features = ["full"]}

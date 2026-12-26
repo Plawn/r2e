@@ -93,8 +93,8 @@ dev-reload = ["dep:r2e-devtools", "r2e-core/dev-reload"]
 test-util = ["r2e-core/test-util"]
 
 [dependencies]
-r2e-core = {workspace = true, default-features = false}
-r2e-macros = {workspace = true, default-features = false}
+r2e-core = {workspace = true}
+r2e-macros = {workspace = true}
 r2e-security = {workspace = true, optional = true}
 r2e-events = {workspace = true, optional = true}
 r2e-utils = {workspace = true, optional = true}

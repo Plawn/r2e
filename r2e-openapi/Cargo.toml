@@ -20,7 +20,8 @@ tracing = {workspace = true}
 
 [dev-dependencies]
 # `controller_tag.rs` drives the real `#[controller(tag = "…")]` codegen.
-r2e-macros = {workspace = true, default-features = false}
+r2e-core = {workspace = true, features = ["yaml"]}
+r2e-macros = {workspace = true}
 tokio = {workspace = true, features = ["full"]}
 tower = {workspace = true, features = ["util"]}
 http = {workspace = true}

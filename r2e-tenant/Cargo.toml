@@ -18,6 +18,7 @@ tracing = {workspace = true}
 serde = {workspace = true}
 
 [dev-dependencies]
+r2e-core = {workspace = true, features = ["yaml"]}
 tokio = {workspace = true, features = ["full"]}
 tower = {workspace = true, features = ["util"]}
 http-body-util = {workspace = true}

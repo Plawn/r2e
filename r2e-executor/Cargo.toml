@@ -13,7 +13,7 @@ description = "Managed task pool executor for R2E - injectable, bounded, with gr
 
 [dependencies]
 r2e-core = {workspace = true}
-r2e-macros = {workspace = true, default-features = false}
+r2e-macros = {workspace = true}
 tracing = {workspace = true}
 
 [dev-dependencies]

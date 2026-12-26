@@ -26,6 +26,7 @@ serde_json = {workspace = true}
 url = {workspace = true}
 
 [dev-dependencies]
+r2e-core = {workspace = true, features = ["yaml"]}
 tokio = {workspace = true, features = ["macros", "rt-multi-thread"]}
 r2e-devservices = {workspace = true, features = ["openfga"]}
 # `tests/fake_fga`: an in-process OpenFGA gRPC server for the plugin boot tests.

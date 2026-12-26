@@ -40,7 +40,7 @@ tower = {workspace = true}
 tracing = {workspace = true}
 serde = {workspace = true}
 serde_json = {workspace = true}
-r2e-macros = {workspace = true, default-features = false}
+r2e-macros = {workspace = true}
 garde = {workspace = true, features = ["email"], optional = true}
 form_urlencoded = {workspace = true}
 serde_yaml = {workspace = true, optional = true}
