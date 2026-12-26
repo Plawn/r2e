@@ -701,3 +701,35 @@ async fn the_keep_alive_layer_preserves_end_of_stream() {
         "the graph-carrying body must forward the inner end-of-stream"
     );
 }
+
+#[r2e_core::test]
+async fn materialized_fixed_length_body_does_not_keep_the_graph_alive() {
+    // RT-2: a fixed-length materialized response (`String` / `Json` / `Bytes`)
+    // is returned directly without re-boxing into `GraphBody`. The graph stays
+    // alive for the entire request future (verified by `/after-yield` reading
+    // `Alpha(21)` after a yield), then drops as soon as the response is ready,
+    // even before the caller drains the already-buffered body.
+    let app = AppBuilder::new()
+        .plugin(GraphProbePlugin)
+        .provide(Alpha(21))
+        .build_state()
+        .await;
+
+    let weak = std::sync::Arc::downgrade(app.bean_context());
+    let router = app.build();
+
+    let response = crate::support::raw(
+        router,
+        "GET",
+        "/after-yield",
+        &[],
+        r2e_core::http::Body::empty(),
+    )
+    .await;
+    assert_eq!(response.status(), r2e_core::http::StatusCode::OK);
+    assert!(
+        weak.upgrade().is_none(),
+        "materialized fixed-length response should not retain the graph Arc"
+    );
+    assert_eq!(crate::support::body_string(response).await, "alive-21");
+}
