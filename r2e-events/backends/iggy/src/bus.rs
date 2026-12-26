@@ -498,25 +498,6 @@ impl EventBus for IggyEventBus {
         }
     }
 
-    fn emit_nowait<E>(
-        &self,
-        event: E,
-    ) -> impl Future<Output = Result<EmitReceipt, EventBusError>> + Send
-    where
-        E: Serialize + Send + Sync + 'static,
-    {
-        let bus = self.clone();
-        async move {
-            bus.inner.state.check_shutdown()?;
-
-            let payload = r2e_core::json::to_vec(&event)
-                .map_err(|e| EventBusError::Serialization(e.to_string()))?;
-            let topic_name = bus.resolve_topic::<E>();
-            bus.enqueue_emit(topic_name, payload, EventMetadata::new())
-                .await
-        }
-    }
-
     fn emit_nowait_with<E>(
         &self,
         event: E,

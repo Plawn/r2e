@@ -3,17 +3,22 @@
 use crate::error::OpenFgaError;
 use serde::Deserialize;
 
+pub(crate) const DEFAULT_CONNECT_TIMEOUT_SECS: u64 = 10;
+pub(crate) const DEFAULT_REQUEST_TIMEOUT_SECS: u64 = 5;
+pub(crate) const DEFAULT_CACHE_ENABLED: bool = true;
+pub(crate) const DEFAULT_CACHE_TTL_SECS: u64 = 60;
+
 fn default_connect_timeout() -> u64 {
-    10
+    DEFAULT_CONNECT_TIMEOUT_SECS
 }
 fn default_request_timeout() -> u64 {
-    5
+    DEFAULT_REQUEST_TIMEOUT_SECS
 }
 fn default_cache_enabled() -> bool {
-    true
+    DEFAULT_CACHE_ENABLED
 }
 fn default_cache_ttl() -> u64 {
-    60
+    DEFAULT_CACHE_TTL_SECS
 }
 
 /// Configuration for connecting to an OpenFGA server.
@@ -70,10 +75,10 @@ impl OpenFgaConfig {
             store_id: store_id.into(),
             model_id: None,
             api_token: None,
-            connect_timeout_secs: 10,
-            request_timeout_secs: 5,
-            cache_enabled: true,
-            cache_ttl_secs: 60,
+            connect_timeout_secs: DEFAULT_CONNECT_TIMEOUT_SECS,
+            request_timeout_secs: DEFAULT_REQUEST_TIMEOUT_SECS,
+            cache_enabled: DEFAULT_CACHE_ENABLED,
+            cache_ttl_secs: DEFAULT_CACHE_TTL_SECS,
         }
     }
 

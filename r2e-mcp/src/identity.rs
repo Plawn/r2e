@@ -43,7 +43,6 @@ use tower::{Layer, Service};
 use crate::auth::error::Challenges;
 use crate::auth::McpPrincipal;
 use crate::request_log::AuthOutcome;
-use crate::session::{session_not_found, SessionBindings, SessionLink, SESSION_ID_HEADER};
 
 /// The subject and roles the request scope of a service reports back,
 /// deposited in the request extensions for session binding, pagination
@@ -211,9 +210,6 @@ pub(crate) struct IdentityState {
     /// One scope per registered service that declares request-scoped
     /// fields; every one must succeed for the request to go through.
     pub scopes: Vec<RequestScope>,
-    /// Shared with the `mcp.auth` layer: whichever of the two learns the
-    /// subject binds the session.
-    pub bindings: SessionBindings,
     /// The `mcp.auth` challenges, appended to a 401 the extractor rendered
     /// without one — so an OAuth client still discovers the IdP.
     pub challenges: Option<Challenges>,
@@ -322,38 +318,7 @@ where
                 }
             };
 
-            // Session ↔ subject binding, when the `mcp.auth` layer did not
-            // already do it for its principal. Checked for every caller,
-            // the absent one included: a session bound to a subject is not
-            // admitted to an anonymous request, nor an anonymous session to
-            // an authenticated one.
             let authenticated = parts.extensions.get::<McpPrincipal>().is_some();
-            let mut link = None;
-            if !authenticated {
-                match parts.headers.get(SESSION_ID_HEADER) {
-                    Some(id) => {
-                        let id = id.to_str().unwrap_or_default();
-                        let subject = caller.as_ref().map(|c| c.sub.as_str());
-                        if !state.bindings.admits(id, subject) {
-                            tracing::warn!(
-                                caller = ?subject,
-                                "MCP session id presented by a different caller; \
-                                 request refused"
-                            );
-                            let mut response = session_not_found();
-                            response
-                                .extensions_mut()
-                                .insert(AuthOutcome("session_mismatch"));
-                            return Ok(response);
-                        }
-                    }
-                    None => {
-                        let fresh = SessionLink::default();
-                        parts.extensions.insert(fresh.clone());
-                        link = Some(fresh);
-                    }
-                }
-            }
             if let Some(caller) = &caller {
                 parts.extensions.insert(caller.clone());
             }
@@ -362,16 +327,11 @@ where
                 .call(Request::from_parts(parts, body))
                 .await?
                 .into_response();
-            if caller.is_some() && !authenticated {
-                response.extensions_mut().insert(AuthOutcome("identity"));
-            }
-            if let Some(opened) = link.and_then(|link| link.take())
-                && let Some(id) = response
-                    .headers()
-                    .get(SESSION_ID_HEADER)
-                    .and_then(|v| v.to_str().ok())
+            if caller.is_some()
+                && !authenticated
+                && response.extensions().get::<AuthOutcome>().is_none()
             {
-                state.bindings.insert(id, opened);
+                response.extensions_mut().insert(AuthOutcome("identity"));
             }
             Ok(response)
         })

@@ -171,8 +171,12 @@ impl Plugin for OpenFga {
         ctx: &mut PluginBuildContext,
     ) -> Result<Self::Provided, PluginBuildError> {
         let cfg = config.unwrap_or_default();
-        let cache_enabled = cfg.cache_enabled.unwrap_or(true);
-        let cache_ttl_secs = cfg.cache_ttl_secs.unwrap_or(60);
+        let cache_enabled = cfg
+            .cache_enabled
+            .unwrap_or(crate::config::DEFAULT_CACHE_ENABLED);
+        let cache_ttl_secs = cfg
+            .cache_ttl_secs
+            .unwrap_or(crate::config::DEFAULT_CACHE_TTL_SECS);
 
         // Disabled: no connection, no store/model resolution, and none of the
         // *semantic* config checks below (endpoint + store/store_id, the
@@ -262,8 +266,12 @@ fn validate_config(cfg: OpenFgaPluginConfig) -> Result<BootSettings, BootError> 
         apply_model,
         pinned_model_id: cfg.model_id,
         api_token: cfg.api_token,
-        connect_timeout_secs: cfg.connect_timeout_secs.unwrap_or(10),
-        request_timeout_secs: cfg.request_timeout_secs.unwrap_or(5),
+        connect_timeout_secs: cfg
+            .connect_timeout_secs
+            .unwrap_or(crate::config::DEFAULT_CONNECT_TIMEOUT_SECS),
+        request_timeout_secs: cfg
+            .request_timeout_secs
+            .unwrap_or(crate::config::DEFAULT_REQUEST_TIMEOUT_SECS),
     })
 }
 

@@ -25,9 +25,10 @@ mod rollback;
 mod tenant;
 mod tx;
 
-pub use datasource::{DataSourceConfig, DataSourceTag, DefaultDataSource, DieselDataSource};
+pub use datasource::DieselDataSource;
 pub use health::DataSourceHealth;
 pub use pool::{DbPool, PoolError, PoolFactory};
+pub use r2e_data::{datasource_tag, DataSourceConfig, DataSourceTag, DefaultDataSource};
 pub use rollback::rollback_only_pool;
 #[cfg(feature = "tenant")]
 pub use tenant::{PoolSource, TenantPool, TenantPools, TenantTx};

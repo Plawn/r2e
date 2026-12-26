@@ -167,12 +167,8 @@ impl FgaCheck {
                 // Reject FGA metacharacters in dynamic IDs: ':' would inject
                 // an object type ("secret:admin" bypassing the declared one),
                 // '#' a userset reference, '*' a wildcard.
-                if raw_id.contains([':', '#', '*']) {
-                    return Err(OpenFgaError::ObjectResolutionFailed(format!(
-                        "object ID must not contain ':', '#', or '*' (got '{}')",
-                        raw_id
-                    )));
-                }
+                crate::typed::validate_fga_id(&raw_id)
+                    .map_err(|e| OpenFgaError::ObjectResolutionFailed(e.to_string()))?;
 
                 Ok(format!("{}:{}", self.object_type, raw_id))
             }
@@ -386,7 +382,7 @@ impl<I: Identity> Guard<I> for FgaGuard {
             // into it, `*` would collapse onto public-wildcard grants, `:`
             // would cross types, and `#` would form a userset reference.
             // Fail closed rather than trust the claim shape.
-            if sub.contains([':', '#', '*']) {
+            if crate::typed::validate_fga_id(&sub).is_err() {
                 tracing::warn!(
                     sub = %sub,
                     "rejecting FGA check: identity subject contains a reserved character (':', '#', '*')"

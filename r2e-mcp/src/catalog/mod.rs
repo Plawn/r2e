@@ -27,7 +27,7 @@ pub(crate) use crate::identity::{caller_in, Caller};
 use crate::registry::RegisteredMcpService;
 use crate::route::{McpGroup, MethodRoute, ToolRoute};
 
-pub(crate) use family::Admit;
+pub(crate) use family::{Admit, MemberFamily};
 use family::{family_members, template_members, Family, TemplateFamily};
 use validate::require_auth_for_scopes;
 pub(crate) use validate::{prompt_completions_valid, resource_completions_valid, scopes_allowed};

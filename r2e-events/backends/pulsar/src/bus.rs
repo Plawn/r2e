@@ -138,41 +138,10 @@ impl PulsarEventBus {
         metadata: &EventMetadata,
     ) -> Result<(), EventBusError> {
         let full_topic = self.full_topic(topic_name);
-
-        // Resolve the per-topic producer handle (builds outside any map lock).
-        let producer = self.get_or_create_producer(&full_topic).await?;
-
         let properties = Self::build_properties(metadata);
-
         let partition_key = metadata.partition_key.clone();
-
-        let msg = ProducerMessage {
-            payload,
-            properties,
-            partition_key,
-            ordering_key: None,
-            replicate_to: Vec::new(),
-            event_time: None,
-            schema_version: None,
-            deliver_at_time: None,
-        };
-
-        // Lock only this topic's producer for the send; other topics proceed in
-        // parallel. Release before awaiting the broker receipt.
-        let receipt = {
-            let mut guard = producer.lock().await;
-            guard
-                .send_non_blocking(msg)
-                .await
-                .map_err(|e: PulsarError| map_pulsar_error(e))?
-        };
-
-        // Await the broker acknowledgement without holding the Mutex.
-        receipt
+        self.publish_to_full(&full_topic, payload, properties, partition_key)
             .await
-            .map_err(|e| EventBusError::Other(format!("send receipt error: {e}")))?;
-
-        Ok(())
     }
 
     /// Like [`publish`] but returns an [`EmitReceipt`] without awaiting the
@@ -184,31 +153,11 @@ impl PulsarEventBus {
         metadata: &EventMetadata,
     ) -> Result<EmitReceipt, EventBusError> {
         let full_topic = self.full_topic(topic_name);
-
-        let producer = self.get_or_create_producer(&full_topic).await?;
-
         let properties = Self::build_properties(metadata);
-
         let partition_key = metadata.partition_key.clone();
-
-        let msg = ProducerMessage {
-            payload,
-            properties,
-            partition_key,
-            ordering_key: None,
-            replicate_to: Vec::new(),
-            event_time: None,
-            schema_version: None,
-            deliver_at_time: None,
-        };
-
-        let receipt = {
-            let mut guard = producer.lock().await;
-            guard
-                .send_non_blocking(msg)
-                .await
-                .map_err(|e: PulsarError| map_pulsar_error(e))?
-        };
+        let receipt = self
+            .send_to_full(&full_topic, payload, properties, partition_key)
+            .await?;
 
         Ok(EmitReceipt::new(async move {
             receipt
@@ -228,8 +177,26 @@ impl PulsarEventBus {
         properties: HashMap<String, String>,
         partition_key: Option<String>,
     ) -> Result<(), EventBusError> {
-        let producer = self.get_or_create_producer(full_topic).await?;
+        let receipt = self
+            .send_to_full(full_topic, payload, properties, partition_key)
+            .await?;
+        receipt
+            .await
+            .map_err(|e| EventBusError::Other(format!("send receipt error: {e}")))?;
+        Ok(())
+    }
 
+    /// Core non-blocking Pulsar publish shared by [`publish`], [`publish_nowait`],
+    /// and [`publish_to_full`]. Locks only the target topic's producer while
+    /// enqueuing and releases it before returning the broker receipt future.
+    async fn send_to_full(
+        &self,
+        full_topic: &str,
+        payload: Vec<u8>,
+        properties: HashMap<String, String>,
+        partition_key: Option<String>,
+    ) -> Result<pulsar::producer::SendFuture, EventBusError> {
+        let producer = self.get_or_create_producer(full_topic).await?;
         let msg = ProducerMessage {
             payload,
             properties,
@@ -240,20 +207,11 @@ impl PulsarEventBus {
             schema_version: None,
             deliver_at_time: None,
         };
-
-        let receipt = {
-            let mut guard = producer.lock().await;
-            guard
-                .send_non_blocking(msg)
-                .await
-                .map_err(|e: PulsarError| map_pulsar_error(e))?
-        };
-
-        receipt
+        let mut guard = producer.lock().await;
+        guard
+            .send_non_blocking(msg)
             .await
-            .map_err(|e| EventBusError::Other(format!("send receipt error: {e}")))?;
-
-        Ok(())
+            .map_err(|e: PulsarError| map_pulsar_error(e))
     }
 
     /// The fully-qualified, instance-private reply topic this bus consumes.

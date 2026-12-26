@@ -467,3 +467,97 @@ pub(super) fn template_members(
         })
         .collect()
 }
+
+/// Unified read/list surface over [`Family<R, W>`] and [`TemplateFamily`],
+/// letting `Access::list_family` serve tools, resources, resource templates,
+/// and prompts through one generic implementation.
+pub(crate) trait MemberFamily<R, W> {
+    fn exact_route(&self, key: &str) -> Option<&Arc<R>>;
+    fn len(&self) -> usize;
+    fn is_empty(&self) -> bool;
+    fn visible_list(&self, caller: Option<&Caller<'_>>, admit: Admit<'_, R>) -> Vec<W>;
+    fn extend_visible(
+        &self,
+        caller: Option<&Caller<'_>>,
+        admit: Admit<'_, R>,
+        out: &mut Vec<W>,
+        shadowed: impl Fn(&str) -> bool,
+    );
+    fn candidates<'a>(
+        &'a self,
+        caller: Option<&Caller<'_>>,
+        admit: &dyn Fn(&R) -> bool,
+        out: &mut Vec<(&'a W, &'a R)>,
+        shadowed: impl Fn(&str) -> bool,
+    );
+}
+
+impl<R, W: Clone + ListKey> MemberFamily<R, W> for Family<R, W> {
+    fn exact_route(&self, key: &str) -> Option<&Arc<R>> {
+        self.route(key)
+    }
+    fn len(&self) -> usize {
+        self.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.is_empty()
+    }
+    fn visible_list(&self, caller: Option<&Caller<'_>>, admit: Admit<'_, R>) -> Vec<W> {
+        self.visible_list(caller, admit)
+    }
+    fn extend_visible(
+        &self,
+        caller: Option<&Caller<'_>>,
+        admit: Admit<'_, R>,
+        out: &mut Vec<W>,
+        shadowed: impl Fn(&str) -> bool,
+    ) {
+        self.extend_visible(caller, admit, out, shadowed);
+    }
+    fn candidates<'a>(
+        &'a self,
+        caller: Option<&Caller<'_>>,
+        admit: &dyn Fn(&R) -> bool,
+        out: &mut Vec<(&'a W, &'a R)>,
+        shadowed: impl Fn(&str) -> bool,
+    ) {
+        self.candidates(caller, admit, out, shadowed);
+    }
+}
+
+impl MemberFamily<ResourceRoute, ResourceTemplate> for TemplateFamily {
+    fn exact_route(&self, key: &str) -> Option<&Arc<ResourceRoute>> {
+        self.raw_route(key)
+    }
+    fn len(&self) -> usize {
+        self.len()
+    }
+    fn is_empty(&self) -> bool {
+        self.is_empty()
+    }
+    fn visible_list(
+        &self,
+        caller: Option<&Caller<'_>>,
+        admit: Admit<'_, ResourceRoute>,
+    ) -> Vec<ResourceTemplate> {
+        self.visible_list(caller, admit)
+    }
+    fn extend_visible(
+        &self,
+        caller: Option<&Caller<'_>>,
+        admit: Admit<'_, ResourceRoute>,
+        out: &mut Vec<ResourceTemplate>,
+        shadowed: impl Fn(&str) -> bool,
+    ) {
+        self.extend_visible(caller, admit, out, shadowed);
+    }
+    fn candidates<'a>(
+        &'a self,
+        caller: Option<&Caller<'_>>,
+        admit: &dyn Fn(&ResourceRoute) -> bool,
+        out: &mut Vec<(&'a ResourceTemplate, &'a ResourceRoute)>,
+        shadowed: impl Fn(&str) -> bool,
+    ) {
+        self.candidates(caller, admit, out, shadowed);
+    }
+}

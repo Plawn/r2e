@@ -757,7 +757,6 @@ impl Plugin for McpServer {
                         .and_then(|c| c.try_get::<u16>("server.port")),
                     allowed_origins: &allowed_origins,
                     validator_override: self.token_validator,
-                    bindings: bindings.clone(),
                 })
                 .await?;
                 (
@@ -945,7 +944,6 @@ impl Plugin for McpServer {
             let identity_state = (!scopes.is_empty()).then(|| {
                 Arc::new(IdentityState {
                     scopes,
-                    bindings: bindings.clone(),
                     challenges: challenges.clone(),
                 })
             });

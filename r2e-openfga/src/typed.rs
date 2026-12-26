@@ -90,14 +90,24 @@ impl<T: FgaType> std::hash::Hash for FgaObject<T> {
     }
 }
 
+/// Reject FGA identifiers containing reserved tuple delimiters (`:`, `#`, `*`).
+///
+/// Shared by [`FgaObject::try_new`], [`FgaCheck`](crate::guard::FgaCheck)
+/// object resolution, and [`FgaGuard`](crate::guard::FgaGuard) subject checks
+/// so every boundary enforces the exact same injection guard.
+pub(crate) fn validate_fga_id(id: &str) -> Result<(), InvalidObjectId> {
+    if id.contains([':', '#', '*']) {
+        return Err(InvalidObjectId(id.to_string()));
+    }
+    Ok(())
+}
+
 impl<T: FgaType> FgaObject<T> {
     /// Build `T::NAME:id`, rejecting ids containing `:`, `#`, or `*` (the
     /// same injection guard as the request-time object resolvers).
     pub fn try_new(id: impl AsRef<str>) -> Result<Self, InvalidObjectId> {
         let id = id.as_ref();
-        if id.contains([':', '#', '*']) {
-            return Err(InvalidObjectId(id.to_string()));
-        }
+        validate_fga_id(id)?;
         Ok(FgaObject {
             rendered: format!("{}:{}", T::NAME, id),
             _ty: PhantomData,

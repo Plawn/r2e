@@ -1,8 +1,7 @@
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use arc_swap::ArcSwap;
 use async_stream::try_stream;
 use futures_core::future::BoxFuture;
 use futures_core::stream::BoxStream;
@@ -10,8 +9,7 @@ use futures_util::TryStreamExt;
 use r2e_core::config::LiveConfig;
 use r2e_core::rt::CancelToken;
 use r2e_core::{BeanContext, ConfigError, ServiceComponent};
-
-use crate::datasource::{DataSourceTag, DefaultDataSource};
+use r2e_data::{DataSourceTag, DefaultDataSource, RotatingPoolCore};
 use sqlx::pool::{PoolConnection, PoolOptions};
 use sqlx::{Database, Either, Error, Execute, Executor, Pool, SqlStr, Transaction};
 
@@ -57,10 +55,10 @@ where
 /// `datasource.<name>.*` config section. The tag is a compile-time marker only:
 /// it costs nothing at runtime and never reaches SQLx.
 pub struct DbPool<DB: Database, Tag = DefaultDataSource> {
-    pub(crate) inner: Arc<Inner<DB>>,
+    inner: Arc<Inner<DB>>,
     /// `fn() -> Tag` (not `Tag`): the marker must not make the pool's
     /// auto-traits depend on it, and the pool never holds a `Tag` value.
-    pub(crate) tag: PhantomData<fn() -> Tag>,
+    tag: PhantomData<fn() -> Tag>,
 }
 
 impl<DB: Database, Tag> Clone for DbPool<DB, Tag> {
@@ -72,27 +70,9 @@ impl<DB: Database, Tag> Clone for DbPool<DB, Tag> {
     }
 }
 
-/// The active pool together with the generation it was published under.
-///
-/// Pool and generation live in a single `ArcSwap` cell so that readers can
-/// never observe a torn pair: taking the generation and the pool as two
-/// separate atomic reads let a rotation slip in between and label a
-/// transaction with a generation it did not run on.
-///
-/// The URL rides along for the same reason: it is what the generation was built
-/// from, so keeping it in the cell makes "are we already on this URL?" a
-/// lock-free read of the very snapshot it describes.
-pub(crate) struct PoolGeneration<DB: Database> {
-    pub(crate) pool: Pool<DB>,
-    pub(crate) generation: u64,
-    pub(crate) url: String,
-}
-
-pub(crate) struct Inner<DB: Database> {
-    pub(crate) current: ArcSwap<PoolGeneration<DB>>,
-    pub(crate) options: PoolOptions<DB>,
-    pub(crate) url: LiveConfig<String>,
-    pub(crate) last_error: Mutex<Option<String>>,
+struct Inner<DB: Database> {
+    core: RotatingPoolCore<Pool<DB>>,
+    options: PoolOptions<DB>,
 }
 
 impl<DB: Database, Tag> DbPool<DB, Tag> {
@@ -110,14 +90,8 @@ impl<DB: Database, Tag> DbPool<DB, Tag> {
         let current = options.clone().connect(&initial_url).await?;
         Ok(Self {
             inner: Arc::new(Inner {
-                current: ArcSwap::from_pointee(PoolGeneration {
-                    pool: current,
-                    generation: 0,
-                    url: initial_url,
-                }),
+                core: RotatingPoolCore::new(current, initial_url, url),
                 options,
-                url,
-                last_error: Mutex::new(None),
             }),
             tag: PhantomData,
         })
@@ -127,10 +101,7 @@ impl<DB: Database, Tag> DbPool<DB, Tag> {
     /// consistent pair.
     #[must_use]
     pub fn snapshot(&self) -> (Pool<DB>, u64) {
-        // Lock-free atomic load; the `Pool` is itself an `Arc` handle, so this
-        // is a cheap refcount bump on the per-query/per-request path.
-        let current = self.inner.current.load();
-        (current.pool.clone(), current.generation)
+        self.inner.core.snapshot()
     }
 
     /// Clone the currently active SQLx pool.
@@ -140,13 +111,13 @@ impl<DB: Database, Tag> DbPool<DB, Tag> {
     /// rotation.
     #[must_use]
     pub fn current(&self) -> Pool<DB> {
-        self.inner.current.load().pool.clone()
+        self.inner.core.current()
     }
 
     /// Current pool generation. Incremented after each successful rotation.
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.inner.current.load().generation
+        self.inner.core.generation()
     }
 
     /// Begin a transaction on the active pool, returning it with the generation
@@ -178,7 +149,7 @@ impl<DB: Database, Tag> DbPool<DB, Tag> {
     /// Last rotation error, if any.
     #[must_use]
     pub fn last_error(&self) -> Option<String> {
-        self.inner.last_error.lock().unwrap().clone()
+        self.inner.core.last_error()
     }
 
     /// Rotate to `url` now, bypassing the live-config watch loop.
@@ -191,31 +162,16 @@ impl<DB: Database, Tag> DbPool<DB, Tag> {
     }
 
     async fn rotate_to_url(&self, url: String) -> Result<(), Error> {
-        if self.inner.current.load().url == url {
+        if self.inner.core.is_on_url(&url) {
             return Ok(());
         }
         let new_pool = self.inner.options.clone().connect(&url).await?;
-
-        // `rcu` derives the next generation from the snapshot it replaces, so
-        // the counter can never drift from the pool it labels even if two
-        // rotations ever raced.
-        let old = self.inner.current.rcu(|current| {
-            Arc::new(PoolGeneration {
-                pool: new_pool.clone(),
-                generation: current.generation + 1,
-                url: url.clone(),
-            })
-        });
-        *self.inner.last_error.lock().unwrap() = None;
+        let old = self.inner.core.publish(new_pool, url);
 
         r2e_core::rt::spawn(async move {
             old.pool.close().await;
         });
         Ok(())
-    }
-
-    fn record_error(&self, error: impl ToString) {
-        *self.inner.last_error.lock().unwrap() = Some(error.to_string());
     }
 }
 
@@ -242,20 +198,9 @@ where
     }
 
     async fn start(self, shutdown: CancelToken) {
-        let this = &self;
-        this.inner
-            .url
-            .subscribe()
-            .drive(shutdown, move |url| async move {
-                match url {
-                    Ok(url) => {
-                        if let Err(error) = this.rotate_to_url(url).await {
-                            this.record_error(error);
-                        }
-                    }
-                    Err(error) => this.record_error(error),
-                }
-            })
+        self.inner
+            .core
+            .drive_rotation(shutdown, |url| self.rotate_to_url(url))
             .await;
     }
 }
