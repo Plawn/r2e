@@ -13,7 +13,7 @@ description = "Core runtime for R2E web framework - AppBuilder, plugins, guards,
 
 [features]
 default = []
-ws = ["r2e-http/ws"]
+ws = ["r2e-http/ws", "dep:futures-util"]
 # Framework `RequestBodySchema`/`ResponseBodySchema` impls that need schemars
 # (`Json<T: JsonSchema>`, `schema_of`). Enabled by r2e-openapi.
 openapi = ["dep:schemars"]
@@ -51,7 +51,7 @@ arc-swap = "1"
 bytes = {workspace = true}
 futures-core = {workspace = true}
 # `Sink`/`SinkExt` for `WsStream` batching (`feed`/`flush`/`close`).
-futures-util = {workspace = true}
+futures-util = {workspace = true, optional = true}
 # `layers::GraphKeepAlive` wraps the response body so the bean graph outlives it
 # (the wrapper forwards `size_hint`, so Content-Length survives).
 http-body = {workspace = true}
