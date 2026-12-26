@@ -15,6 +15,12 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Breaking
+
+- Rejected the removed legacy `#[identity]` parameter attribute on `#[grpc_routes]`
+  and MCP `#[routes]` members, aligning them with HTTP routes and `#[controller]`
+  structs (use `#[inject(identity)]`).
+
 ### Fixed
 
 - MCP `#[routes]` codegen now emits the compile-time `DecoratorSpec::REQUIRES_IDENTITY`

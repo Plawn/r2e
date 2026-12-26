@@ -368,11 +368,4 @@ pub fn param_schema_of<T: schemars::JsonSchema + ?Sized>() -> Option<Value> {
     Some(Value::from(schema))
 }
 
-/// Where a parameter is located in the HTTP request.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-#[serde(rename_all = "lowercase")]
-pub enum ParamLocation {
-    Path,
-    Query,
-    Header,
-}
+pub use crate::web::params::ParamLocation;

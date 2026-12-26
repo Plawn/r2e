@@ -382,3 +382,102 @@ pub fn config_section_init_panic(
     let expr = config_section_resolve_expr(&quote! { __cfg }, prefix, field_type, krate, &owner);
     quote! { #field_name: #expr }
 }
+
+/// Result of classifying one constructor / producer function parameter
+/// (`#[live_config]`, `#[config_section]`, `#[config]`, or plain bean injection).
+pub struct ResolvedFnParam {
+    pub dep_type_id: Option<TokenStream2>,
+    pub dep_type: Option<TokenStream2>,
+    pub build_arg: TokenStream2,
+    pub config_key_entry: Option<TokenStream2>,
+    pub uses_config: bool,
+    pub uses_live_config: bool,
+}
+
+/// Shared parameter resolver for `#[bean]` constructors and `#[producer]` functions.
+pub fn resolve_fn_param(
+    pat_type: &syn::PatType,
+    index: usize,
+    owner: &str,
+) -> syn::Result<ResolvedFnParam> {
+    let ty = &*pat_type.ty;
+    let arg_name = syn::Ident::new(&format!("__arg_{}", index), proc_macro2::Span::call_site());
+    let krate = crate::util::crate_path::r2e_core_path();
+
+    crate::util::type_utils::check_bean_inject_args(&pat_type.attrs)?;
+    check_live_config_exclusive(&pat_type.attrs)?;
+
+    let live_config_attr = pat_type
+        .attrs
+        .iter()
+        .find(|a| a.path().is_ident("live_config"));
+    let config_section_attr = pat_type
+        .attrs
+        .iter()
+        .find(|a| a.path().is_ident("config_section"));
+    let config_attr = pat_type.attrs.iter().find(|a| a.path().is_ident("config"));
+
+    if let Some(attr) = live_config_attr {
+        let (key_str, ty_name_str) =
+            crate::util::type_utils::parse_live_config_field(attr, ty)?;
+        let entry = live_config_key_entry(&krate, &key_str, &ty_name_str);
+        let expr = live_config_resolve_expr(&quote! { __r2e_live }, &key_str, Some(ty));
+        Ok(ResolvedFnParam {
+            dep_type_id: None,
+            dep_type: None,
+            build_arg: quote! { let #arg_name: #ty = #expr; },
+            config_key_entry: Some(entry),
+            uses_config: false,
+            uses_live_config: true,
+        })
+    } else if let Some(attr) = config_section_attr {
+        let prefix_str = crate::util::type_utils::parse_config_section_prefix(attr)?;
+        let entry = section_config_key_entry(&krate, &prefix_str, ty);
+        let expr = config_section_resolve_expr(
+            &quote! { __r2e_config },
+            &prefix_str,
+            ty,
+            &krate,
+            owner,
+        );
+        Ok(ResolvedFnParam {
+            dep_type_id: None,
+            dep_type: None,
+            build_arg: quote! { let #arg_name: #ty = #expr; },
+            config_key_entry: Some(entry),
+            uses_config: true,
+            uses_live_config: false,
+        })
+    } else if let Some(attr) = config_attr {
+        let (key_str, ty_name_str) = crate::util::type_utils::parse_config_field(attr, ty)?;
+        let is_option = crate::util::type_utils::is_option_type(ty);
+        let entry = copied_config_key_entry(&krate, &key_str, &ty_name_str, is_option);
+        let expr = config_resolve_expr(
+            &quote! { __r2e_config },
+            &key_str,
+            Some(ty),
+            owner,
+            is_option,
+            &krate,
+        );
+        Ok(ResolvedFnParam {
+            dep_type_id: None,
+            dep_type: None,
+            build_arg: quote! { let #arg_name: #ty = #expr; },
+            config_key_entry: Some(entry),
+            uses_config: true,
+            uses_live_config: false,
+        })
+    } else {
+        Ok(ResolvedFnParam {
+            dep_type_id: Some(
+                quote! { (std::any::TypeId::of::<#ty>(), std::any::type_name::<#ty>()) },
+            ),
+            dep_type: Some(quote! { #ty }),
+            build_arg: quote! { let #arg_name: #ty = ctx.get::<#ty>(); },
+            config_key_entry: None,
+            uses_config: false,
+            uses_live_config: false,
+        })
+    }
+}

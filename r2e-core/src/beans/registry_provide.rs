@@ -516,10 +516,7 @@ impl BeanRegistry {
     pub fn take_scheduled_sources(
         &mut self,
     ) -> Vec<(&'static str, ScheduledSourceHook)> {
-        std::mem::take(&mut self.scheduled_sources)
-            .into_iter()
-            .map(|(_, name, hook)| (name, hook))
-            .collect()
+        drain_named_hooks(&mut self.scheduled_sources)
     }
 
     /// Drain the event-subscriber hooks queued by
@@ -529,10 +526,7 @@ impl BeanRegistry {
     pub fn take_event_subscribers(
         &mut self,
     ) -> Vec<(&'static str, EventSubscriberHook)> {
-        std::mem::take(&mut self.event_subscribers)
-            .into_iter()
-            .map(|(_, name, hook)| (name, hook))
-            .collect()
+        drain_named_hooks(&mut self.event_subscribers)
     }
 
     /// Drain the on-start hook sources queued by
@@ -540,10 +534,7 @@ impl BeanRegistry {
     /// Returns `(bean type name, source)` pairs. Builder-internal.
     #[doc(hidden)]
     pub fn take_on_start_hooks(&mut self) -> Vec<(&'static str, OnStartSourceHook)> {
-        std::mem::take(&mut self.on_start_hooks)
-            .into_iter()
-            .map(|(_, name, hook)| (name, hook))
-            .collect()
+        drain_named_hooks(&mut self.on_start_hooks)
     }
 
     /// Drain background-service hooks queued by [`register_service_source`](Self::register_service_source).
@@ -667,4 +658,11 @@ impl BeanRegistry {
         P::after_register(self);
         self
     }
+}
+
+fn drain_named_hooks<H>(slot: &mut Vec<(TypeId, &'static str, H)>) -> Vec<(&'static str, H)> {
+    std::mem::take(slot)
+        .into_iter()
+        .map(|(_, name, hook)| (name, hook))
+        .collect()
 }

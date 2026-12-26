@@ -17,6 +17,24 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Breaking
 
+- Unified the two `ParamLocation` enums (`r2e_core::di::meta::ParamLocation` and
+  `r2e_core::web::params::ParamLocation`) into a single type defined in
+  `r2e_core::web::params` and re-exported at `r2e_core::di::meta::ParamLocation`
+  (and crate root), with a shared `ParamLocation::rejection_kind()` method.
+
+### Changed
+
+- `AppBuilder::with_layer`, `with_layer_in`, `with_layer_fn`, `with_layer_fn_in`,
+  `with_service_builder`, `shutdown_grace_period`, `drain_timeout`, and
+  `drain_timeout_unbounded` are now available on any `AppBuilder<T, P, R, Mods>`
+  phase (including `NoState` after `.provide()` / `.register()`).
+- Eliminated double-boxing in `PluginBuildContext` → `EffectSet` → `DeferredContext`
+  by storing effects in direct typed buckets.
+- Colocated `runtime/http_trace.rs` next to `builtins/http_trace/` (keeping
+  `r2e_core::runtime::http_trace` re-exports intact).
+
+### Breaking
+
 - Removed unused and deprecated public items from `r2e-core`:
   - `CONFIG_REGISTRY`, `RegisteredSection`, `register_section`, and
     `registered_sections` (unused global config registry);

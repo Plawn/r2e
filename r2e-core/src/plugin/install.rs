@@ -532,14 +532,12 @@ where
                 };
                 // Cleanup is NOT a surface effect: `on_shutdown`/
                 // `on_shutdown_async` dispose of what `build` constructed, and
-                // `build` runs whether or not the plugin is enabled. Dropping
-                // them with the surface would leak exactly the resources a
-                // disabled plugin still built (a disabled Executor's pool would
-                // never drain). They run first so a disabled plugin's cleanup is
-                // registered even though nothing else of it is.
-                for op in built.effects.shutdown {
-                    op(dctx);
-                }
+                // `build` runs whether or not the plugin is enabled.
+                dctx.shutdown_hooks.extend(built.effects.shutdown_hooks);
+                dctx.async_shutdown_hooks
+                    .extend(built.effects.async_shutdown_hooks);
+                dctx.post_drain_async_hooks
+                    .extend(built.effects.post_drain_async_hooks);
                 if !built.enabled {
                     tracing::info!(
                         plugin = name,
@@ -548,7 +546,13 @@ where
                     );
                     return;
                 }
-                // Graph stage: applied right here, inside `build_state()`.
+                // Graph stage: applied directly into `DeferredContext` buckets
+                // (no double-boxing) followed by any `after_build` escape hatches.
+                dctx.layers.extend(built.effects.layers);
+                for (tid, data) in built.effects.plugin_data {
+                    dctx.plugin_data.insert(tid, data);
+                }
+                dctx.serve_hooks.extend(built.effects.serve_hooks);
                 for op in built.effects.surface {
                     op(dctx);
                 }

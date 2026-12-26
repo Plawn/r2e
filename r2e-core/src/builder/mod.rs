@@ -1132,6 +1132,73 @@ impl<T: Clone + Send + Sync + 'static, P, R, Mods> AppBuilder<T, P, R, Mods> {
             ));
         self
     }
+
+    /// Apply a Tower layer to the entire application (in [`LayerSlot::App`]).
+    pub fn with_layer<L>(self, layer: L) -> Self
+    where
+        L: crate::http::routing::RouteLayer,
+    {
+        self.with_layer_in(crate::plugin::LayerSlot::App, layer)
+    }
+
+    /// [`with_layer`](Self::with_layer) in a given band — see
+    /// [`LayerSlot`](crate::plugin::LayerSlot).
+    pub fn with_layer_in<L>(mut self, slot: crate::plugin::LayerSlot, layer: L) -> Self
+    where
+        L: crate::http::routing::RouteLayer,
+    {
+        self.shared
+            .custom_layers
+            .push((slot, Box::new(move |routes| routes.layer(layer))));
+        self
+    }
+
+    /// Apply a custom transformation to the assembled routes (in [`LayerSlot::App`]).
+    pub fn with_layer_fn<F>(self, f: F) -> Self
+    where
+        F: FnOnce(crate::http::Routes) -> crate::http::Routes + Send + 'static,
+    {
+        self.with_layer_fn_in(crate::plugin::LayerSlot::App, f)
+    }
+
+    /// [`with_layer_fn`](Self::with_layer_fn) in a given band — see
+    /// [`LayerSlot`](crate::plugin::LayerSlot).
+    pub fn with_layer_fn_in<F>(mut self, slot: crate::plugin::LayerSlot, f: F) -> Self
+    where
+        F: FnOnce(crate::http::Routes) -> crate::http::Routes + Send + 'static,
+    {
+        self.shared.custom_layers.push((slot, Box::new(f)));
+        self
+    }
+
+    /// Semantic alias for [`with_layer_fn`](Self::with_layer_fn) when using
+    /// `tower::ServiceBuilder`.
+    pub fn with_service_builder<F>(self, f: F) -> Self
+    where
+        F: FnOnce(crate::http::Routes) -> crate::http::Routes + Send + 'static,
+    {
+        self.with_layer_fn(f)
+    }
+
+    /// Bound the **tracked-handle join** phase of shutdown, per handle.
+    pub fn shutdown_grace_period(mut self, duration: Duration) -> Self {
+        self.shared.shutdown_grace_period = Some(duration);
+        self
+    }
+
+    /// Bound the **HTTP drain**: how long in-flight requests may keep running
+    /// after the listener has stopped accepting.
+    pub fn drain_timeout(mut self, duration: Duration) -> Self {
+        self.shared.drain_timeout = Some(Some(duration));
+        self
+    }
+
+    /// Opt out of the HTTP-drain bound entirely: wait for every in-flight
+    /// request, however long it takes.
+    pub fn drain_timeout_unbounded(mut self) -> Self {
+        self.shared.drain_timeout = Some(None);
+        self
+    }
 }
 
 impl Default for AppBuilder<NoState, BuiltinProvisions, TNil, TNil> {

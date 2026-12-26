@@ -130,11 +130,7 @@ pub fn rejection_kinds(
     validates: bool,
     body: Option<&__BodyProbeResult>,
 ) -> Vec<RejectionKind> {
-    kinds.extend(params.iter().map(|p| match p.location {
-        ParamLocation::Path => RejectionKind::InvalidPath,
-        ParamLocation::Query => RejectionKind::InvalidQuery,
-        ParamLocation::Header => RejectionKind::InvalidHeader,
-    }));
+    kinds.extend(params.iter().map(|p| p.location.rejection_kind()));
     if has_identity {
         kinds.push(RejectionKind::Unauthenticated);
     }

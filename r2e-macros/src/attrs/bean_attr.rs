@@ -21,9 +21,6 @@ use crate::model::type_list_gen::build_tcons_type;
 use crate::model::types::ConsumerKind;
 use crate::util::crate_path::r2e_core_path;
 use crate::util::hash_tokens::hash_token_stream;
-use crate::util::type_utils::{
-    check_bean_inject_args, parse_config_field, parse_config_section_prefix,
-};
 
 /// Parsed `#[bean(...)]` arguments.
 struct BeanArgs {
@@ -214,6 +211,8 @@ fn generate(item_impl: &ItemImpl, bean_args: &BeanArgs) -> syn::Result<Generated
     let fn_name = &constructor.sig.ident;
     let type_name_str = quote!(#self_ty).to_string();
 
+    let owner = format!("bean `{type_name_str}`");
+
     for (i, arg) in constructor.sig.inputs.iter().enumerate() {
         match arg {
             FnArg::Receiver(_) => {
@@ -224,95 +223,20 @@ fn generate(item_impl: &ItemImpl, bean_args: &BeanArgs) -> syn::Result<Generated
                 ));
             }
             FnArg::Typed(pat_type) => {
-                let ty = &*pat_type.ty;
-                let arg_name =
-                    syn::Ident::new(&format!("__arg_{}", i), proc_macro2::Span::call_site());
-
-                check_bean_inject_args(&pat_type.attrs)?;
-
-                let config_attr = pat_type.attrs.iter().find(|a| a.path().is_ident("config"));
-                let config_section_attr = pat_type
-                    .attrs
-                    .iter()
-                    .find(|a| a.path().is_ident("config_section"));
-                let live_config_attr = pat_type
-                    .attrs
-                    .iter()
-                    .find(|a| a.path().is_ident("live_config"));
-
-                crate::model::field_resolver::check_live_config_exclusive(&pat_type.attrs)?;
-
-                if let Some(attr) = live_config_attr {
-                    let (key_str, ty_name_str) =
-                        crate::util::type_utils::parse_live_config_field(attr, ty)?;
-                    // Declared as `Live`: never presence-validated (a live
-                    // value may legitimately be absent at boot) and never
-                    // fingerprinted (freshness arrives by push, not rebuild).
-                    config_key_entries.push(crate::model::field_resolver::live_config_key_entry(
-                        &r2e_core_path(),
-                        &key_str,
-                        &ty_name_str,
-                    ));
-                    let expr = crate::model::field_resolver::live_config_resolve_expr(
-                        &quote! { __r2e_live },
-                        &key_str,
-                        Some(ty),
-                    );
-                    build_args.push(quote! { let #arg_name: #ty = #expr; });
-                    has_live_config = true;
-                } else if let Some(attr) = config_section_attr {
-                    let prefix_str = parse_config_section_prefix(attr)?;
-                    let krate = r2e_core_path();
-                    // Declared as `Section`: the key is the PREFIX, so
-                    // dev-reload fingerprints the whole subtree under it.
-                    config_key_entries.push(
-                        crate::model::field_resolver::section_config_key_entry(
-                            &krate,
-                            &prefix_str,
-                            ty,
-                        ),
-                    );
-                    let owner = format!("bean `{type_name_str}`");
-                    let expr = crate::model::field_resolver::config_section_resolve_expr(
-                        &quote! { __r2e_config },
-                        &prefix_str,
-                        ty,
-                        &krate,
-                        &owner,
-                    );
-                    build_args.push(quote! { let #arg_name: #ty = #expr; });
-                    has_config = true;
-                } else if let Some(attr) = config_attr {
-                    let (key_str, ty_name_str) = parse_config_field(attr, ty)?;
-                    let krate = r2e_core_path();
-                    let is_option = crate::util::type_utils::is_option_type(ty);
-                    // Emit a `config_keys()` entry for EVERY copied key
-                    // (required and optional) so dev-reload fingerprints the
-                    // value; the kind gates presence validation.
-                    config_key_entries.push(crate::model::field_resolver::copied_config_key_entry(
-                        &krate,
-                        &key_str,
-                        &ty_name_str,
-                        is_option,
-                    ));
-                    let owner = format!("bean `{type_name_str}`");
-                    let expr = crate::model::field_resolver::config_resolve_expr(
-                        &quote! { __r2e_config },
-                        &key_str,
-                        Some(ty),
-                        &owner,
-                        is_option,
-                        &krate,
-                    );
-                    build_args.push(quote! { let #arg_name: #ty = #expr; });
-                    has_config = true;
-                } else {
-                    dep_type_ids.push(
-                        quote! { (std::any::TypeId::of::<#ty>(), std::any::type_name::<#ty>()) },
-                    );
-                    dep_types.push(quote! { #ty });
-                    build_args.push(quote! { let #arg_name: #ty = ctx.get::<#ty>(); });
+                let resolved =
+                    crate::model::field_resolver::resolve_fn_param(pat_type, i, &owner)?;
+                if let Some(id) = resolved.dep_type_id {
+                    dep_type_ids.push(id);
                 }
+                if let Some(ty) = resolved.dep_type {
+                    dep_types.push(ty);
+                }
+                if let Some(entry) = resolved.config_key_entry {
+                    config_key_entries.push(entry);
+                }
+                build_args.push(resolved.build_arg);
+                has_config |= resolved.uses_config;
+                has_live_config |= resolved.uses_live_config;
             }
         }
     }

@@ -54,8 +54,6 @@ pub struct MemberRules {
     /// Transport-specific member markers stripped off the emitted method on
     /// top of the shared decorator / route-kind attributes.
     pub markers: &'static [&'static str],
-    /// Whether the legacy `#[identity]` parameter marker is still accepted.
-    pub allow_legacy_identity: bool,
     /// Error for a second `#[inject(identity)]` parameter.
     pub duplicate_identity: String,
 }
@@ -104,7 +102,6 @@ impl MemberRules {
             plugins: HTTP_PLUGINS,
             disallowed: &[],
             markers: &[],
-            allow_legacy_identity: false,
             duplicate_identity: "only one #[inject(identity)] parameter is allowed per handler\n\n\
                  hint: extract additional fields from the single identity:\n\
                  \n  async fn handler(&self, #[inject(identity)] user: AuthenticatedUser) {\n\
@@ -122,7 +119,6 @@ impl MemberRules {
             plugins: GRPC_PLUGINS,
             disallowed: GRPC_DISALLOWED_ATTRS,
             markers: &[],
-            allow_legacy_identity: true,
             duplicate_identity:
                 "only one #[inject(identity)] parameter is allowed per gRPC handler".to_string(),
         }
@@ -139,7 +135,6 @@ impl MemberRules {
             plugins: MCP_PLUGINS,
             disallowed: MCP_DISALLOWED_ATTRS,
             markers: MCP_MEMBER_MARKERS,
-            allow_legacy_identity: true,
             duplicate_identity: format!(
                 "only one #[inject(identity)] parameter is allowed per #[{marker}] method"
             ),
@@ -245,13 +240,11 @@ fn extract_identity_param(
     let mut param_idx = 0usize;
     for arg in method.sig.inputs.iter_mut() {
         if let syn::FnArg::Typed(pat_type) = arg {
-            if let Some(identity) =
-                parse_identity_param(pat_type, param_idx, rules.allow_legacy_identity)?
-            {
+            if let Some(identity) = parse_identity_param(pat_type, param_idx)? {
                 if identity_param.is_some() {
                     return Err(syn::Error::new_spanned(pat_type, &rules.duplicate_identity));
                 }
-                strip_identity_param_attrs(pat_type, rules.allow_legacy_identity);
+                strip_identity_param_attrs(pat_type);
                 identity_param = Some(identity);
             }
             param_idx += 1;

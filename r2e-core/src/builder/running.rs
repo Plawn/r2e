@@ -271,15 +271,13 @@ impl RunningApp {
 
         // 5. The after-drain services, one at a time in `stop_order`, then
         //    the plugin after-drain hooks (the executor drain lives there).
-        super::prepared::stop_post_drain_services(
+        super::prepared::finish_post_drain(
             &self.post_drain,
             &self.post_drain_cancel,
+            std::mem::take(&mut self.post_drain_async_hooks),
             self.shutdown_grace_period,
         )
         .await;
-        for hook in std::mem::take(&mut self.post_drain_async_hooks) {
-            hook().await;
-        }
 
         // 6. `on_stop` hooks — MUST-RUN, outside every budget.
         for hook in std::mem::take(&mut self.stop_hooks) {
