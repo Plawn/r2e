@@ -27,10 +27,9 @@ mod service_impl;
 mod tool_impl;
 
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote, quote_spanned};
-use syn::spanned::Spanned;
+use quote::{format_ident, quote};
 
-use crate::codegen::decorators::{spec_type_of, MemberDecoSets};
+use crate::codegen::decorators::MemberDecoSets;
 use crate::parsing::mcp_routes_parsing::{McpMemberKind, McpRoutesImplDef, McpTool};
 use crate::util::crate_path::r2e_core_path;
 
@@ -60,15 +59,9 @@ pub(crate) struct IdentitySite {
 /// The identity extraction site of a member, if it declares one.
 pub(crate) fn identity_site(tool: &McpTool) -> Option<IdentitySite> {
     let p = tool.identity_param()?;
-    let ty = &p.ty;
-    let declared_ty = if p.is_optional {
-        quote_spanned! {ty.span()=> ::core::option::Option<#ty> }
-    } else {
-        quote! { #ty }
-    };
     Some(IdentitySite {
         marker: crate::codegen::handlers::identity_marker_for(&tool.member.name),
-        declared_ty,
+        declared_ty: crate::codegen::identity_path::declared_identity_ty(p),
     })
 }
 
@@ -138,24 +131,17 @@ fn generate_identity_asserts(def: &McpRoutesImplDef) -> TokenStream {
         } else {
             quote! { #meta_mod::HAS_STRUCT_IDENTITY }
         };
-        for expr in def
-            .controller_guards
-            .iter()
-            .chain(member.member.decorators.guard_fns.iter())
-        {
-            let Ok((spec_ty, _)) = spec_type_of(expr) else {
-                continue;
-            };
-            let span = expr.span();
-            asserts.push(quote_spanned! { span =>
-                const _: () = ::core::assert!(
-                    !<#spec_ty as #krate::DecoratorSpec>::REQUIRES_IDENTITY || #cond,
-                    "this #[guard] requires an authenticated identity, but the MCP member can \
-                     never provide one: add a struct-level `#[inject(identity)]` field on the \
-                     #[controller] struct or an `#[inject(identity)]` parameter on the member"
-                );
-            });
-        }
+        crate::codegen::identity_path::emit_identity_requirement_asserts(
+            &mut asserts,
+            def.controller_guards
+                .iter()
+                .chain(member.member.decorators.guard_fns.iter()),
+            &cond,
+            &krate,
+            "this #[guard] requires an authenticated identity, but the MCP member can \
+             never provide one: add a struct-level `#[inject(identity)]` field on the \
+             #[controller] struct or an `#[inject(identity)]` parameter on the member",
+        );
     }
     quote! { #(#asserts)* }
 }

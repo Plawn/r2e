@@ -341,18 +341,12 @@ impl BeanRegistry {
     /// registrations to one instance, and its tasks must not be scheduled
     /// twice.
     pub fn register_scheduled_source<T: super::scheduled_source::ScheduledSource>(&mut self) {
-        let tid = TypeId::of::<T>();
-        if self.scheduled_sources.iter().any(|(t, _, _)| *t == tid) {
-            return;
-        }
-        self.scheduled_sources.push((
-            tid,
-            type_name::<T>(),
+        push_unique_named(&mut self.scheduled_sources, TypeId::of::<T>(), type_name::<T>(), || {
             Box::new(|ctx: &BeanContext| {
                 let bean: T = ctx.get();
                 bean.scheduled_tasks_boxed(ctx)
-            }),
-        ));
+            })
+        });
     }
 
     /// Register a bean as an event subscriber.
@@ -378,18 +372,12 @@ impl BeanRegistry {
     /// registrations to one instance, and its consumers must not subscribe
     /// twice (every event would be handled twice).
     pub fn register_event_subscriber<T: crate::EventSubscriber>(&mut self) {
-        let tid = TypeId::of::<T>();
-        if self.event_subscribers.iter().any(|(t, _, _)| *t == tid) {
-            return;
-        }
-        self.event_subscribers.push((
-            tid,
-            type_name::<T>(),
+        push_unique_named(&mut self.event_subscribers, TypeId::of::<T>(), type_name::<T>(), || {
             Box::new(|ctx: &BeanContext| {
                 let bean: T = ctx.get();
                 bean.subscribe()
-            }),
-        ));
+            })
+        });
     }
 
     /// Register a bean as a startup observer.
@@ -412,18 +400,12 @@ impl BeanRegistry {
     /// default/override pattern) keeps a single source — resolve dedups the
     /// registrations to one instance, and its hooks must not run twice.
     pub fn register_on_start<T: OnStart>(&mut self) {
-        let tid = TypeId::of::<T>();
-        if self.on_start_hooks.iter().any(|(t, _, _)| *t == tid) {
-            return;
-        }
-        self.on_start_hooks.push((
-            tid,
-            type_name::<T>(),
+        push_unique_named(&mut self.on_start_hooks, TypeId::of::<T>(), type_name::<T>(), || {
             Box::new(|ctx: &BeanContext| {
                 let bean: T = ctx.get();
                 bean.on_start_hooks()
-            }),
-        ));
+            })
+        });
     }
 
     /// Register a resolved bean as a background service.
@@ -646,6 +628,18 @@ impl BeanRegistry {
         P::after_register(self);
         self
     }
+}
+
+fn push_unique_named<H>(
+    slot: &mut Vec<(TypeId, &'static str, H)>,
+    tid: TypeId,
+    name: &'static str,
+    make: impl FnOnce() -> H,
+) {
+    if slot.iter().any(|(t, _, _)| *t == tid) {
+        return;
+    }
+    slot.push((tid, name, make()));
 }
 
 fn drain_named_hooks<H>(slot: &mut Vec<(TypeId, &'static str, H)>) -> Vec<(&'static str, H)> {

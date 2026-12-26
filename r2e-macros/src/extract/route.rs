@@ -354,21 +354,7 @@ pub fn extract_returns(attrs: &[syn::Attribute]) -> syn::Result<Option<syn::Type
 /// Rustc desugars `/// text` into `#[doc = "text"]`.
 /// Returns (summary, description): first non-empty line → summary, remaining → description.
 pub fn extract_doc_comments(attrs: &[syn::Attribute]) -> (Option<String>, Option<String>) {
-    let doc_lines: Vec<String> = attrs
-        .iter()
-        .filter_map(|attr| {
-            if attr.path().is_ident("doc")
-                && let syn::Meta::NameValue(nv) = &attr.meta
-                    && let syn::Expr::Lit(syn::ExprLit {
-                        lit: syn::Lit::Str(lit_str),
-                        ..
-                    }) = &nv.value
-                    {
-                        return Some(lit_str.value());
-                    }
-            None
-        })
-        .collect();
+    let doc_lines = crate::util::type_utils::extract_doc_lines(attrs);
 
     if doc_lines.is_empty() {
         return (None, None);

@@ -270,39 +270,7 @@ mod imp {
         set: WorkerSet,
     ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
         set.configure(workers);
-        // Pre-create the listeners on the main thread so that a bind failure
-        // surfaces synchronously as a run error (rather than from inside a
-        // worker thread). Each worker gets its own SO_REUSEPORT socket.
-        let mut last_err: Option<crate::runtime::ingress::AffinityError> = None;
-        let mut first_listener = None;
-        for candidate in addrs {
-            match reuseport_tcp(*candidate) {
-                Ok(l) => {
-                    first_listener = Some(l);
-                    break;
-                }
-                Err(e) => {
-                    tracing::debug!(addr = %candidate, error = %e, "sharded bind candidate failed");
-                    last_err = Some(e);
-                }
-            }
-        }
-        let Some(first_listener) = first_listener else {
-            // Mirror `rt::bind_tcp`: surface the last bind error.
-            return Err(match last_err {
-                Some(e) => Box::new(e),
-                None => format!("no addresses to bind for sharded serving: {addrs:?}").into(),
-            });
-        };
-        // Concrete address the remaining workers must share. Resolves port 0
-        // to the kernel-assigned ephemeral port.
-        let addr = first_listener.local_addr()?;
-
-        let mut std_listeners = Vec::with_capacity(workers);
-        std_listeners.push(first_listener);
-        for _ in 1..workers {
-            std_listeners.push(reuseport_tcp(addr)?);
-        }
+        let (addr, std_listeners) = bind_sharded_listeners(addrs, workers)?;
 
         // Startup barrier: every worker reports (worker, Ok | Err) once its
         // services are up; `start_gate` is cancelled to release them all to
@@ -529,6 +497,43 @@ mod imp {
             Some(e) => Err(e),
             None => Ok(()),
         }
+    }
+
+    /// Pre-create `workers` `SO_REUSEPORT` TCP listeners on the first candidate
+    /// address in `addrs` that binds cleanly. Resolves port `0` once so every
+    /// worker shares the same concrete ephemeral port.
+    fn bind_sharded_listeners(
+        addrs: &[SocketAddr],
+        workers: usize,
+    ) -> Result<(SocketAddr, Vec<std::net::TcpListener>), Box<dyn std::error::Error + Send + Sync>>
+    {
+        let mut last_err: Option<crate::runtime::ingress::AffinityError> = None;
+        let mut first_listener = None;
+        for candidate in addrs {
+            match reuseport_tcp(*candidate) {
+                Ok(l) => {
+                    first_listener = Some(l);
+                    break;
+                }
+                Err(e) => {
+                    tracing::debug!(addr = %candidate, error = %e, "sharded bind candidate failed");
+                    last_err = Some(e);
+                }
+            }
+        }
+        let Some(first_listener) = first_listener else {
+            return Err(match last_err {
+                Some(e) => Box::new(e),
+                None => format!("no addresses to bind for sharded serving: {addrs:?}").into(),
+            });
+        };
+        let addr = first_listener.local_addr()?;
+        let mut std_listeners = Vec::with_capacity(workers);
+        std_listeners.push(first_listener);
+        for _ in 1..workers {
+            std_listeners.push(reuseport_tcp(addr)?);
+        }
+        Ok((addr, std_listeners))
     }
 }
 

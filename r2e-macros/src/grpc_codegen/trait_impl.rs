@@ -65,17 +65,7 @@ pub fn generate_tonic_trait_impl(def: &GrpcRoutesImplDef, deco: &GrpcDecoSets) -
 /// the request-URI fallback when the call did not come through the
 /// `CaptureMethodPath` layer (a test driving the trait directly).
 fn proto_method_name(fn_name: &str) -> String {
-    fn_name
-        .split('_')
-        .filter(|w| !w.is_empty())
-        .map(|w| {
-            let mut c = w.chars();
-            match c.next() {
-                Some(f) => f.to_uppercase().chain(c).collect::<String>(),
-                None => String::new(),
-            }
-        })
-        .collect()
+    crate::util::type_utils::to_pascal_case(fn_name)
 }
 
 /// Generate a single tonic trait method implementation.

@@ -12,7 +12,7 @@ use quote::quote;
 use syn::{parse_macro_input, Data, DeriveInput, Fields};
 
 use crate::model::field_resolver::{
-    classify_fields, config_init_panic, config_section_init_panic, ClassifyOpts, FieldKind,
+    classify_fields, ClassifyOpts, FieldKind,
 };
 use crate::util::crate_path::r2e_core_path;
 
@@ -135,102 +135,18 @@ fn generate(input: &DeriveInput) -> syn::Result<TokenStream2> {
         },
     )?;
 
-    let mut field_inits: Vec<TokenStream2> = Vec::new();
-    // The bean types `from_context` pulls — folded into `ServiceComponent::Deps`
-    // so `spawn_service` rejects a service reading an absent bean at compile
-    // time instead of panicking in `ctx.get()`.
-    let mut dep_types: Vec<TokenStream2> = Vec::new();
-    // Declared config keys — presence-validated at `spawn_service` (and at graph
-    // resolution for `#[producer(start)]` services). NOT fingerprinted: a
-    // background service is started, never reused across dev-reload cycles, so
-    // it has no per-registration fingerprint to participate in.
-    let mut config_key_entries: Vec<TokenStream2> = Vec::new();
-    // Type-aware `#[config_section]` declarations. A service constructs when its
-    // task starts, so "the section validates itself at construction" would mean
-    // "it panics at serve time" — these let `spawn_service` / graph resolution
-    // run the real section walk up front.
-    let mut config_section_entries: Vec<TokenStream2> = Vec::new();
-    let mut has_any_config = false;
-    let mut has_live_config = false;
-
-    for cf in &classified {
-        match &cf.kind {
-            FieldKind::Inject => {
-                let field_name = cf.name;
-                let field_ty = cf.ty;
-                dep_types.push(quote! { #field_ty });
-                field_inits.push(quote! { #field_name: __ctx.get::<#field_ty>() });
-            }
-            FieldKind::ConfigSection { prefix } => {
-                config_key_entries.push(crate::model::field_resolver::section_config_key_entry(
-                    &krate, prefix, cf.ty,
-                ));
-                config_section_entries.push(crate::model::field_resolver::section_validator_entry(
-                    &krate, prefix, cf.ty,
-                ));
-                field_inits.push(config_section_init_panic(
-                    cf.name, cf.ty, prefix, &name_str, &krate,
-                ));
-                has_any_config = true;
-            }
-            FieldKind::Config { key, ty_name } => {
-                let is_option = crate::util::type_utils::is_option_type(cf.ty);
-                config_key_entries.push(crate::model::field_resolver::copied_config_key_entry(
-                    &krate, key, ty_name, is_option,
-                ));
-                field_inits.push(config_init_panic(
-                    cf.name, key, &name_str, is_option, &krate,
-                ));
-                has_any_config = true;
-            }
-            FieldKind::LiveConfig { key, ty_name } => {
-                let field_name = cf.name;
-                config_key_entries.push(crate::model::field_resolver::live_config_key_entry(
-                    &krate, key, ty_name,
-                ));
-                let expr = crate::model::field_resolver::live_config_resolve_expr(
-                    &quote! { __r2e_live },
-                    key,
-                    Some(cf.ty),
-                );
-                field_inits.push(quote! { #field_name: #expr });
-                has_live_config = true;
-            }
-            FieldKind::Default => unreachable!(),
-        }
-    }
-
-    if has_any_config {
-        dep_types.push(quote! { #krate::config::R2eConfig });
-    }
-    if has_live_config {
-        dep_types.push(crate::model::field_resolver::live_config_registry_ty(
-            &krate,
-        ));
-    }
-    let deps_type = crate::model::type_list_gen::build_tcons_type(&dep_types, &krate);
-
-    let config_keys_ret_ty = crate::model::field_resolver::config_keys_ret_ty(&krate);
-    let config_keys_fn = if config_key_entries.is_empty() {
-        quote! {}
-    } else {
-        quote! {
-            fn config_keys() -> #config_keys_ret_ty {
-                vec![#(#config_key_entries),*]
-            }
-        }
-    };
-
-    let config_sections_ret_ty = crate::model::field_resolver::config_sections_ret_ty(&krate);
-    let config_sections_fn = if config_section_entries.is_empty() {
-        quote! {}
-    } else {
-        quote! {
-            fn config_sections() -> #config_sections_ret_ty {
-                vec![#(#config_section_entries),*]
-            }
-        }
-    };
+    let owner = format!("background service `{name_str}`");
+    let resolved = crate::model::field_resolver::resolve_struct_fields(
+        &classified,
+        &quote! { __ctx },
+        &owner,
+        &krate,
+        true,
+    );
+    let field_inits = &resolved.field_inits;
+    let deps_type = resolved.deps_type(&krate);
+    let config_keys_fn = resolved.config_keys_fn(&krate);
+    let config_sections_fn = resolved.config_sections_fn(&krate);
 
     // `#[service(enabled = "name")]`: `name` is resolved against the struct's
     // own fields first (the common case — a `#[config("…")] enabled: bool`
@@ -274,18 +190,8 @@ fn generate(input: &DeriveInput) -> syn::Result<TokenStream2> {
         }
     };
 
-    let config_prelude = if has_any_config {
-        quote! {
-            let __cfg = __ctx.get::<#krate::R2eConfig>();
-        }
-    } else {
-        quote! {}
-    };
-    let live_config_prelude = crate::model::field_resolver::live_config_prelude(
-        &quote! { __ctx },
-        &krate,
-        has_live_config,
-    );
+    let config_prelude = resolved.config_prelude(&quote! { __ctx }, &krate);
+    let live_config_prelude = resolved.live_config_prelude(&quote! { __ctx }, &krate);
 
     Ok(quote! {
         impl #krate::ServiceComponent for #name {

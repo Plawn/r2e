@@ -523,38 +523,7 @@ where
                     );
                     return;
                 };
-                // Cleanup is NOT a surface effect: `on_shutdown`/
-                // `on_shutdown_async` dispose of what `build` constructed, and
-                // `build` runs whether or not the plugin is enabled.
-                dctx.shutdown_hooks.extend(built.effects.shutdown_hooks);
-                dctx.async_shutdown_hooks
-                    .extend(built.effects.async_shutdown_hooks);
-                dctx.post_drain_async_hooks
-                    .extend(built.effects.post_drain_async_hooks);
-                if !built.enabled {
-                    tracing::info!(
-                        plugin = name,
-                        "plugin disabled via `{}.enabled = false`; effects skipped (its beans remain in the graph, its cleanup hooks still run)",
-                        prefix.unwrap_or(name),
-                    );
-                    return;
-                }
-                // Graph stage: applied directly into `DeferredContext` buckets
-                // (no double-boxing) followed by any `after_build` escape hatches.
-                dctx.layers.extend(built.effects.layers);
-                for (tid, data) in built.effects.plugin_data {
-                    dctx.plugin_data.insert(tid, data);
-                }
-                dctx.serve_hooks.extend(built.effects.serve_hooks);
-                for op in built.effects.surface {
-                    op(dctx);
-                }
-                // Routes stage: queued for `build()`, once every controller
-                // (app, module and plugin) has registered.
-                dctx.routes_effects.extend(built.effects.routes);
-                // Finalize stage: outermost router wraps, applied last in
-                // `build()`.
-                dctx.router_wraps.extend(built.effects.finalize);
+                built.effects.apply_into(built.enabled, name, prefix, dctx);
             }));
         }
         builder.with_updated_types_full()

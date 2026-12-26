@@ -11,10 +11,13 @@
 
 mod app;
 mod bootable;
+mod lifecycle;
 mod nostate;
 mod prepared;
 mod registration;
 mod running;
+mod serve_context;
+mod shutdown;
 mod task_registry;
 mod typed;
 #[cfg(feature = "ws")]
@@ -28,9 +31,19 @@ pub use registration::{
     SpawnService,
 };
 pub use running::RunningApp;
+pub use serve_context::{BoundListener, HandoverIncoming, ServeContext, ServeHook};
 pub use task_registry::{ScheduledTaskMarker, TaskRegistryHandle};
 #[cfg(feature = "ws")]
 pub use ws_sessions::WsSessions;
+
+#[cfg(feature = "dev-reload")]
+use shutdown::ShutdownRoot;
+#[cfg(feature = "ws")]
+use shutdown::disarm_ws_sessions;
+use shutdown::{
+    abort_started_work, drain_tracked_handles, plugin_data_or_default, post_drain_root,
+    shutdown_root, PluginShutdownCell, PostDrainServices, ServiceHandles,
+};
 
 use crate::beans::{AsyncBean, Bean, BeanRegistry, Producer, Registrable};
 use crate::beans::BuildHList;
@@ -49,7 +62,7 @@ use crate::type_list::{AllGroupsSatisfied, AllSatisfied, BeanState, ProvisionInd
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 use tracing::info;
 
@@ -165,413 +178,6 @@ type LayerFn = Box<dyn FnOnce(crate::http::Routes) -> crate::http::Routes + Send
 /// a router fragment to be merged into the application.
 type MetaConsumer<T> = Box<dyn FnOnce(&MetaRegistry) -> crate::http::Routes<T> + Send>;
 
-/// A serve hook, called when the server starts. Receives a [`ServeContext`]
-/// tying the hook into the app's shutdown sequence.
-///
-/// `each_cycle` marks a hook registered through
-/// [`DeferredContext::on_serve_each_cycle`](crate::plugin::DeferredContext::on_serve_each_cycle):
-/// it also runs on `r2e dev` hot-patch cycles, which skip the rest of the
-/// startup lifecycle (see `PreparedApp::start_lifecycle`).
-#[doc(hidden)]
-pub struct ServeHook {
-    pub(crate) hook: Box<dyn FnOnce(ServeContext) + Send>,
-    pub(crate) each_cycle: bool,
-}
-
-pub use crate::runtime::listener::{BoundListener, HandoverIncoming};
-pub(crate) use crate::runtime::listener::ReleaseGuard;
-
-/// Context handed to serve hooks ([`DeferredContext::on_serve`]) when the
-/// server starts.
-///
-/// Ties serve-time subsystems into the app's lifecycle:
-/// - [`task_registry`](Self::task_registry) — the shared task registry; each
-///   hook drains the tasks it owns (`take_of::<Tag>()` for tagged tasks, or
-///   `take_all()` for single-consumer subsystems).
-/// - [`shutdown_token`](Self::shutdown_token) — cancelled when graceful
-///   shutdown begins (after drain hooks), while in-flight HTTP requests are
-///   still finishing. Use it to stop accepting new work.
-/// - [`track`](Self::track) / [`track_named`](Self::track_named) — spawn a task
-///   whose completion is awaited after the HTTP drain, before user shutdown
-///   hooks (bounded **per handle** by
-///   [`AppBuilder::shutdown_grace_period`]). Track any server-like task that
-///   drains on the shutdown token so the process doesn't exit mid-drain.
-///   Prefer `track_named`: the label is what the grace-period warning names
-///   when that task is the one holding shutdown up.
-pub struct ServeContext {
-    tasks: TaskRegistryHandle,
-    shutdown: CancelToken,
-    handles: ServiceHandles,
-    /// The resolved bean graph, cloned into every task `track` spawns — see
-    /// [`ServeContext::track`].
-    graph: Arc<crate::beans::BeanContext>,
-}
-
-impl ServeContext {
-    /// The shared task registry (scheduled tasks, tagged subsystem tasks).
-    pub fn task_registry(&self) -> TaskRegistryHandle {
-        self.tasks.clone()
-    }
-
-    /// Token cancelled when graceful shutdown begins.
-    pub fn shutdown_token(&self) -> crate::rt::CancelToken {
-        self.shutdown.clone()
-    }
-
-    /// Bind the TCP listener a serve hook serves its own port from.
-    ///
-    /// In production this is a plain (async) bind and the returned
-    /// [`BoundListener::handover`] token never fires. Inside the `r2e dev`
-    /// hot-patch loop it goes through the same process-global listener store
-    /// the HTTP port uses, namespaced by `owner` (so a gRPC transport and the
-    /// HTTP server asking for the same address string get *different*
-    /// sockets): the socket is bound once and every later cycle receives a
-    /// clone of it, so the port stays open — and stays the *same* port, even
-    /// for `:0` — across patches. Taking the socket cancels the handover
-    /// token handed to the previous cycle and then **waits for that holder
-    /// to acknowledge** (its [`HandoverIncoming`] ending or being dropped,
-    /// or its [`BoundListener::stop_signal`] resolving) before returning:
-    /// the previous server has stopped accepting before the new cycle's
-    /// server starts, so no queued connection is answered with stale routes.
-    /// The wait is bounded (5 s): a holder that never acknowledges is logged
-    /// and overridden — fail-open, so a stuck task cannot wedge the dev
-    /// loop; only then can the old server still take a queued connection.
-    /// Serve through [`BoundListener::into_incoming`] to take part in that
-    /// protocol.
-    ///
-    /// Pair it with
-    /// [`on_serve_each_cycle`](crate::plugin::DeferredContext::on_serve_each_cycle):
-    /// a hook that only runs once cannot re-serve the port after a patch.
-    /// The future borrows nothing from the context, so a hook can move it
-    /// into the task it tracks.
-    pub fn bind_tcp(
-        &self,
-        owner: &'static str,
-        addr: &str,
-    ) -> impl std::future::Future<Output = Result<BoundListener, crate::beans::BootError>>
-           + Send
-           + 'static
-           + use<> {
-        let addr = addr.to_string();
-        async move {
-            #[cfg(feature = "dev-reload")]
-            if crate::runtime::dev::hot_reload_loop_active() {
-                return crate::runtime::dev::bind_listener(owner, addr).await;
-            }
-            #[cfg(not(feature = "dev-reload"))]
-            let _ = owner;
-            Ok(BoundListener {
-                listener: crate::rt::bind_tcp(&addr).await?,
-                handover: CancelToken::new(),
-                release: ReleaseGuard(CancelToken::new()),
-            })
-        }
-    }
-
-    /// Spawn a tracked task: its completion is awaited after the HTTP drain
-    /// completes, before user shutdown hooks.
-    ///
-    /// **Every task a serve hook starts belongs here** — a bare `rt::spawn` is
-    /// neither cancelled, nor awaited, nor graph-owning.
-    ///
-    /// The task is expected to stop when
-    /// [`shutdown_token`](Self::shutdown_token) fires: `run()` cancels it and
-    /// then joins the tracked handles on every exit it controls — the normal
-    /// shutdown *and* an aborted boot (a startup hook returning `Err` after
-    /// this hook ran, a serve error) — bounded by `shutdown_grace_period` when
-    /// one is configured.
-    ///
-    /// Takes the **future**, not a `JobHandle`, on purpose: the task is
-    /// wrapped so it owns a strong reference to the bean graph for its whole
-    /// lifetime, which makes `GraphHandle` resolution inside it sound even on
-    /// the exits where nothing joins it (the grace period elapsing, or the
-    /// whole `run()` future being dropped by an `r2e dev` hot patch). A
-    /// pre-spawned handle could not be given that ownership after the fact.
-    ///
-    /// Prefer [`track_named`](Self::track_named): an unnamed task that eats the
-    /// grace period is reported as `<unnamed>` and tells the operator nothing.
-    pub fn track<F>(&self, fut: F)
-    where
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
-        self.track_named(UNNAMED_TRACKED_TASK, fut);
-    }
-
-    /// [`track`](Self::track), with a label used in shutdown diagnostics.
-    ///
-    /// `name` identifies the task in the `shutdown_grace_period` warning that
-    /// fires when *this* handle is the one that did not finish in time —
-    /// without it the operator only learns that "a background task" hung.
-    /// Use a stable, human-readable name (`"grpc server"`,
-    /// `"scheduler driver"`, …).
-    pub fn track_named<F>(&self, name: &'static str, fut: F)
-    where
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
-        self.handles
-            .spawn_owning(name, Arc::clone(&self.graph), fut);
-    }
-}
-
-/// Label used for tracked tasks registered through the unnamed
-/// [`ServeContext::track`].
-pub(super) const UNNAMED_TRACKED_TASK: &str = "<unnamed>";
-
-/// A tracked task handle plus the name shutdown diagnostics report it under.
-pub(super) struct TrackedHandle {
-    /// Human-readable name of the task, from `track_named` /
-    /// `spawn_service`'s component type name. [`UNNAMED_TRACKED_TASK`] when
-    /// the caller did not give one.
-    pub(super) label: &'static str,
-    pub(super) handle: crate::rt::JobHandle<()>,
-}
-
-/// Shared collection of JobHandles awaited after the HTTP drain: services
-/// spawned via [`AppBuilder::spawn_service`] and serve-hook tasks registered
-/// through [`ServeContext::track`]. Shutdown awaits their completion, each
-/// handle bounded on its own by `shutdown_grace_period`, before returning.
-#[derive(Clone, Default)]
-struct ServiceHandles(Arc<Mutex<Vec<TrackedHandle>>>);
-
-impl ServiceHandles {
-    /// Spawn `fut` as a tracked task that **owns the bean graph while it
-    /// runs**, under the diagnostic name `label`.
-    ///
-    /// The single constructor for tracked work (`ServeContext::track`,
-    /// `spawn_service`, the QUIC endpoint drain), so the ownership rule holds
-    /// by construction: awaiting the handle is best-effort — abandoned when
-    /// `shutdown_grace_period` elapses, and skipped entirely when the `run()`
-    /// future itself is dropped — but the graph reference travels *inside* the
-    /// task and is released only when the task itself ends.
-    fn spawn_owning<F>(&self, label: &'static str, graph: Arc<crate::beans::BeanContext>, fut: F)
-    where
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
-        self.push(TrackedHandle {
-            label,
-            handle: crate::rt::spawn(async move {
-                // Named binding: lives until the end of this block, i.e. until
-                // the wrapped future has completed.
-                let _graph_keepalive = graph;
-                fut.await;
-            }),
-        });
-    }
-
-    /// [`spawn_owning`](Self::spawn_owning) on the **control plane**.
-    ///
-    /// Same ownership rule; the difference is which runtime the task lands on.
-    /// Used for work started from inside a request handler — today, upgraded
-    /// WebSocket sessions ([`WsSessions`]). Under SO_REUSEPORT sharded serving
-    /// a handler runs on a worker's `current_thread` runtime, torn down when
-    /// that worker leaves its serve loop, i.e. *before* these handles are
-    /// joined; `spawn_ctl` puts the task on the main runtime, which outlives
-    /// the workers. On the single-listener path it is a plain `spawn`.
-    #[cfg(feature = "ws")]
-    fn spawn_owning_ctl<F>(
-        &self,
-        label: &'static str,
-        graph: Arc<crate::beans::BeanContext>,
-        fut: F,
-    ) where
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
-        self.push(TrackedHandle {
-            label,
-            handle: crate::rt::spawn_ctl(async move {
-                let _graph_keepalive = graph;
-                fut.await;
-            }),
-        });
-    }
-
-    fn push(&self, handle: TrackedHandle) {
-        let mut handles = self.0.lock().unwrap();
-        // Drop what has already finished. Services and serve-hook tasks are
-        // registered once at boot, but WebSocket sessions push one handle per
-        // connection: without this the vector would grow for the lifetime of
-        // the process on a long-running server.
-        handles.retain(|h| !h.handle.is_finished());
-        handles.push(handle);
-    }
-
-    fn drain(&self) -> Vec<TrackedHandle> {
-        std::mem::take(&mut *self.0.lock().unwrap())
-    }
-
-    /// Whether any tracked task is still running.
-    ///
-    /// What [`RunningApp::has_shutdown_work`](crate::RunningApp::has_shutdown_work)
-    /// asks: a task on this lane is joined (under `shutdown_grace_period`) by
-    /// the shutdown sequence, so "there is one" means "shutdown has work".
-    /// Finished handles do not count — `push` already prunes them, and a
-    /// service that ended on its own needs no teardown.
-    fn has_live(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|h| !h.handle.is_finished())
-    }
-
-    /// Abort every tracked task and clear the lane, returning how many were
-    /// still running.
-    ///
-    /// The teardown of last resort, for the paths that cannot await a join:
-    /// [`RunningApp`](crate::RunningApp) dropped without `shutdown()`. These
-    /// handles are never joined afterwards — nothing else holds them — so
-    /// abort is the honest semantics: dropping the handle alone would *detach*
-    /// the task, leaving it running against a graph the test believes is gone.
-    fn abort_all(&self) -> usize {
-        let handles = self.drain();
-        let mut aborted = 0;
-        for h in handles {
-            if !h.handle.is_finished() {
-                aborted += 1;
-                h.handle.abort();
-            }
-        }
-        aborted
-    }
-}
-
-/// One service on the **after-drain** lane: a [`StopPhase::AfterDrain`]
-/// [`ServiceComponent`](crate::ServiceComponent). Unlike a [`TrackedHandle`]
-/// it carries its own token, because this lane is stopped one service at a
-/// time — cancel this one, join it, then move to the next — not by firing a
-/// single shared root.
-pub(super) struct PostDrainEntry {
-    /// [`stop_order`](crate::ServiceComponent::stop_order): lowest stops first.
-    pub(super) order: i32,
-    /// Diagnostic name (the component type name).
-    pub(super) label: &'static str,
-    /// This service's private token — a child of the [`PostDrainRoot`].
-    pub(super) token: CancelToken,
-    pub(super) handle: crate::rt::JobHandle<()>,
-}
-
-/// Shared collection of the `AfterDrain` services, the lane the shutdown
-/// sequence stops **after** the HTTP drain and the tracked-handle join.
-///
-/// Kept apart from [`ServiceHandles`] on purpose: everything on that lane is
-/// cancelled by the plugin sync hooks (step 2) or by the app root (step 3),
-/// and joined concurrently; this lane is untouched by both, so a sink fed by
-/// request handlers through a channel is still consuming while those
-/// handlers finish, and is only told to stop once the last of them has
-/// returned. See [`stop_post_drain_services`](prepared::stop_post_drain_services).
-#[derive(Clone, Default)]
-struct PostDrainServices(Arc<Mutex<Vec<PostDrainEntry>>>);
-
-impl PostDrainServices {
-    /// Spawn `fut` as an after-drain service that **owns the bean graph while
-    /// it runs** — the same ownership rule as
-    /// [`ServiceHandles::spawn_owning`], for the same reason: the join is
-    /// bounded by `shutdown_grace_period`, and skipped when the `run()`
-    /// future is dropped, so the graph reference has to travel inside the
-    /// task.
-    fn spawn_owning<F>(
-        &self,
-        label: &'static str,
-        order: i32,
-        graph: Arc<crate::beans::BeanContext>,
-        token: CancelToken,
-        fut: F,
-    ) where
-        F: std::future::Future<Output = ()> + Send + 'static,
-    {
-        let handle = crate::rt::spawn(async move {
-            let _graph_keepalive = graph;
-            fut.await;
-        });
-        let mut entries = self.0.lock().unwrap();
-        entries.retain(|e| !e.handle.is_finished());
-        entries.push(PostDrainEntry {
-            order,
-            label,
-            token,
-            handle,
-        });
-    }
-
-    /// Take every entry, **sorted by `order`** (stable, so services sharing
-    /// an order keep registration order).
-    fn drain(&self) -> Vec<PostDrainEntry> {
-        let mut entries = std::mem::take(&mut *self.0.lock().unwrap());
-        entries.sort_by_key(|e| e.order);
-        entries
-    }
-
-    /// Whether any after-drain service is still running — the term it adds to
-    /// [`RunningApp::has_shutdown_work`](crate::RunningApp::has_shutdown_work).
-    fn has_live(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap()
-            .iter()
-            .any(|e| !e.handle.is_finished())
-    }
-
-    /// Cancel and abort every after-drain service, returning how many were
-    /// still running. Same last-resort semantics as
-    /// [`ServiceHandles::abort_all`].
-    fn abort_all(&self) -> usize {
-        let mut aborted = 0;
-        for e in self.drain() {
-            e.token.cancel();
-            if !e.handle.is_finished() {
-                aborted += 1;
-                e.handle.abort();
-            }
-        }
-        aborted
-    }
-}
-
-/// The root of the **after-drain** service tokens, memoized in `plugin_data`
-/// like [`ShutdownRoot`] — and deliberately *not* a child of it.
-///
-/// Get-or-insert a cloneable value in the type-erased `plugin_data` map.
-pub(super) fn plugin_data_or_default<D: Default + Clone + Send + Sync + 'static>(
-    data: &mut HashMap<TypeId, Box<dyn Any + Send + Sync>>,
-) -> D {
-    data.entry(TypeId::of::<D>())
-        .or_insert_with(|| Box::new(D::default()))
-        .downcast_ref::<D>()
-        .expect("plugin_data type mismatch")
-        .clone()
-}
-
-/// Cancelling the app root at step 3 must not reach an `AfterDrain` service:
-/// that is the whole contract. What this root is for is the uncontrolled
-/// exits: `start_lifecycle` arms a `DropGuard` on it, so a panic unwinding
-/// out of `run_inner`, or the `run()` future being dropped by an `r2e dev`
-/// hot patch, still cancels every after-drain service — liveness never
-/// depends on the ordered stop sequence having run.
-#[derive(Clone, Default)]
-struct PostDrainRoot(CancelToken);
-
-/// Get-or-insert the one [`PostDrainRoot`] for this app (see
-/// [`shutdown_root`] for why this is a free function over `plugin_data`).
-fn post_drain_root(data: &mut HashMap<TypeId, Box<dyn Any + Send + Sync>>) -> CancelToken {
-    plugin_data_or_default::<PostDrainRoot>(data).0
-}
-
-/// The app-scope shutdown token, created **lazily** by whichever comes first
-/// (a `register_service` call or `run_inner`), memoized in
-/// `plugin_data` so `run_inner` and everything registered before it agree on
-/// one root.
-///
-/// Serving cancels this token on every exit — including the uncontrolled ones,
-/// where a `DropGuard` fires it (a panic unwinding out of `run_inner`, or the
-/// whole `run()` future being dropped by an `r2e dev` hot patch). That is only
-/// worth anything if the token a task waits on is *reachable* from here, which
-/// is why [`AppBuilder::register_service`] mints its per-service token as a
-/// `child_token()` of this one instead of a fresh, disconnected token: a child
-/// can be cancelled on its own (the plugin sync shutdown hooks still do that,
-/// early in the shutdown sequence) **and** is cancelled with its parent.
-#[derive(Clone, Default)]
-struct ShutdownRoot(CancelToken);
-
 /// The provision list every [`AppBuilder::new`] starts from.
 ///
 /// R2E provides exactly one bean before the app declares anything: the
@@ -586,15 +192,6 @@ struct ShutdownRoot(CancelToken);
 /// from the bean context at registration, never from the state, so putting it
 /// on `P` would only widen every app's state for nobody's benefit.
 pub type BuiltinProvisions = TCons<crate::rt::ShutdownToken, TNil>;
-
-/// Get-or-insert the one [`ShutdownRoot`] for this app.
-///
-/// Called from `register_service` (build time, first writer) and from
-/// `run_inner` (serve time), which is why it is a free function over the
-/// `plugin_data` map both phases own.
-fn shutdown_root(data: &mut HashMap<TypeId, Box<dyn Any + Send + Sync>>) -> CancelToken {
-    plugin_data_or_default::<ShutdownRoot>(data).0
-}
 
 /// Resolve the active profile: forced (`with_profile`) > `R2E_PROFILE` env >
 /// `r2e.profile` config > `"default"`.

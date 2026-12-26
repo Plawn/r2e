@@ -704,9 +704,8 @@ pub(crate) fn async_exec_method(
 // ── PostConstruct / PreDestroy / OnStart (re-exported from extract::lifecycle) ──
 
 pub(crate) use crate::extract::lifecycle::{
-    reject_bean_on_start_clash, reject_bean_pre_destroy_clash, scan_on_start_methods,
-    scan_post_construct_methods, scan_pre_destroy_methods, OnStartMethod, PostConstructMethod,
-    PreDestroyMethod,
+    reject_bean_lifecycle_clashes, scan_on_start_methods, scan_post_construct_methods,
+    scan_pre_destroy_methods, OnStartMethod, PostConstructMethod, PreDestroyMethod,
 };
 
 /// The per-method disposal call statements shared by the bean `PreDestroy`

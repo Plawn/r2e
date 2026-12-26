@@ -532,17 +532,16 @@ fn generate_field_construction(field: &ParamField, krate: &TokenStream) -> Token
         ParamSource::Header { .. } => quote! { #krate::web::params::ParamLocation::Header },
     };
 
-    let missing_fallback = |error_msg: &str| -> TokenStream {
+    let missing_fallback = |error_msg: TokenStream| -> TokenStream {
         match &field.default_value {
             Some(DefaultValue::Trait) => quote! { Default::default() },
             Some(DefaultValue::Expr(expr)) => quote! { (#expr).into() },
             None => {
-                let msg = error_msg.to_string();
                 quote! {
                     return Err(#krate::web::params::ParamError {
- location: #location,
-                            message: #msg.to_string(),
-                        })
+                        location: #location,
+                        message: #error_msg,
+                    })
                 }
             }
         }
@@ -559,22 +558,23 @@ fn generate_field_construction(field: &ParamField, krate: &TokenStream) -> Token
                             match v.parse() {
                                 Ok(val) => Some(val),
                                 Err(_) => return Err(#krate::web::params::ParamError {
- location: #location,
-                                        message: format!("Invalid path parameter '{}': parse error", #name_str),
-                                    }),
+                                    location: #location,
+                                    message: format!("Invalid path parameter '{}': parse error", #name_str),
+                                }),
                             }
                         }
                         None => None,
                     };
                 }
             } else {
-                let fallback = missing_fallback(&format!("Missing path parameter '{}'", name_str));
+                let msg = format!("Missing path parameter '{}'", name_str);
+                let fallback = missing_fallback(quote! { #msg.to_string() });
                 quote! {
                     let #ident = match __raw_path.iter().find(|(k, _)| *k == #name_str) {
                         Some((_, v)) => v.parse().map_err(|_| #krate::web::params::ParamError {
- location: #location,
-                                message: format!("Invalid path parameter '{}': parse error", #name_str),
-                            })?,
+                            location: #location,
+                            message: format!("Invalid path parameter '{}': parse error", #name_str),
+                        })?,
                         None => #fallback,
                     };
                 }
@@ -589,60 +589,26 @@ fn generate_field_construction(field: &ParamField, krate: &TokenStream) -> Token
                         let __key = #krate::web::params::prefixed_key(__prefix, #name_str);
                         match __query_pairs.iter().find(|(k, _)| k.as_str() == __key.as_ref()) {
                             Some((_, v)) => Some(v.parse().map_err(|_| #krate::web::params::ParamError {
- location: #location,
-                                    message: format!("Invalid query parameter '{}': parse error", __key),
-                                })?),
+                                location: #location,
+                                message: format!("Invalid query parameter '{}': parse error", __key),
+                            })?),
                             None => None,
                         }
                     };
                 }
             } else {
-                match &field.default_value {
-                    Some(DefaultValue::Trait) => {
-                        quote! {
-                            let #ident = {
-                                let __key = #krate::web::params::prefixed_key(__prefix, #name_str);
-                                match __query_pairs.iter().find(|(k, _)| k.as_str() == __key.as_ref()) {
-                                    Some((_, v)) => v.parse().map_err(|_| #krate::web::params::ParamError {
- location: #location,
-                                            message: format!("Invalid query parameter '{}': parse error", __key),
-                                        })?,
-                                    None => Default::default(),
-                                }
-                            };
+                let fallback = missing_fallback(quote! { format!("Missing query parameter '{}'", __key) });
+                quote! {
+                    let #ident = {
+                        let __key = #krate::web::params::prefixed_key(__prefix, #name_str);
+                        match __query_pairs.iter().find(|(k, _)| k.as_str() == __key.as_ref()) {
+                            Some((_, v)) => v.parse().map_err(|_| #krate::web::params::ParamError {
+                                location: #location,
+                                message: format!("Invalid query parameter '{}': parse error", __key),
+                            })?,
+                            None => #fallback,
                         }
-                    }
-                    Some(DefaultValue::Expr(expr)) => {
-                        quote! {
-                            let #ident = {
-                                let __key = #krate::web::params::prefixed_key(__prefix, #name_str);
-                                match __query_pairs.iter().find(|(k, _)| k.as_str() == __key.as_ref()) {
-                                    Some((_, v)) => v.parse().map_err(|_| #krate::web::params::ParamError {
- location: #location,
-                                            message: format!("Invalid query parameter '{}': parse error", __key),
-                                        })?,
-                                    None => (#expr).into(),
-                                }
-                            };
-                        }
-                    }
-                    None => {
-                        quote! {
-                            let #ident = {
-                                let __key = #krate::web::params::prefixed_key(__prefix, #name_str);
-                                match __query_pairs.iter().find(|(k, _)| k.as_str() == __key.as_ref()) {
-                                    Some((_, v)) => v.parse().map_err(|_| #krate::web::params::ParamError {
- location: #location,
-                                            message: format!("Invalid query parameter '{}': parse error", __key),
-                                        })?,
-                                    None => return Err(#krate::web::params::ParamError {
- location: #location,
-                                            message: format!("Missing query parameter '{}'", __key),
-                                        }),
-                                }
-                            };
-                        }
-                    }
+                    };
                 }
             }
         }
@@ -654,30 +620,31 @@ fn generate_field_construction(field: &ParamField, krate: &TokenStream) -> Token
                     let #ident: Option<#inner_ty> = match parts.headers.get(#name_str) {
                         Some(v) => {
                             let s = v.to_str().map_err(|_| #krate::web::params::ParamError {
- location: #location,
-                                    message: format!("Invalid header '{}': not valid UTF-8", #name_str),
-                                })?;
+                                location: #location,
+                                message: format!("Invalid header '{}': not valid UTF-8", #name_str),
+                            })?;
                             Some(s.parse().map_err(|_| #krate::web::params::ParamError {
- location: #location,
-                                    message: format!("Invalid header '{}': parse error", #name_str),
-                                })?)
+                                location: #location,
+                                message: format!("Invalid header '{}': parse error", #name_str),
+                            })?)
                         }
                         None => None,
                     };
                 }
             } else {
-                let fallback = missing_fallback(&format!("Missing required header '{}'", name_str));
+                let msg = format!("Missing required header '{}'", name_str);
+                let fallback = missing_fallback(quote! { #msg.to_string() });
                 quote! {
                     let #ident = match parts.headers.get(#name_str) {
                         Some(v) => {
                             let s = v.to_str().map_err(|_| #krate::web::params::ParamError {
- location: #location,
-                                    message: format!("Invalid header '{}': not valid UTF-8", #name_str),
-                                })?;
+                                location: #location,
+                                message: format!("Invalid header '{}': not valid UTF-8", #name_str),
+                            })?;
                             s.parse().map_err(|_| #krate::web::params::ParamError {
- location: #location,
-                                    message: format!("Invalid header '{}': parse error", #name_str),
-                                })?
+                                location: #location,
+                                message: format!("Invalid header '{}': parse error", #name_str),
+                            })?
                         }
                         None => #fallback,
                     };

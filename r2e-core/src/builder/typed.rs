@@ -850,27 +850,14 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
         self,
     ) -> Result<crate::http::Routes, crate::beans::BootError> {
         let built = self.build_inner();
-        // Controller `#[post_construct]` runs before consumers (mirroring bean
-        // post_construct at `build_state`, which runs before subscribers).
-        for pc in built.post_construct_registrations {
-            pc.await.map_err(|e| -> crate::beans::BootError {
-                format!("Controller #[post_construct] hook failed: {e}").into()
-            })?;
-        }
-        for reg in built.consumer_registrations {
-            reg(built.state.clone()).await;
-        }
-        // `#[on_start]` hooks DO run here (unlike `#[pre_destroy]`, which has no
-        // shutdown to fire on): the graph and every controller core exist, which
-        // is exactly the contract. `start_in_process` (what `TestApp::boot`
-        // boots through) runs the same hooks in the same order, so tests
-        // observe production startup behaviour either way. An `Err` aborts the
-        // boot, like the controller `#[post_construct]` above.
-        for (_, hook) in sort_on_start(built.on_start_hooks) {
-            hook().await.map_err(|e| -> crate::beans::BootError {
-                format!("#[on_start] hook failed: {e}").into()
-            })?;
-        }
+        super::lifecycle::run_core_startup(
+            &built.state,
+            built.post_construct_registrations,
+            built.consumer_registrations,
+            built.on_start_hooks,
+        )
+        .await
+        .map_err(super::lifecycle::CoreStartupError::into_boot_error)?;
         // This entry point has no builder `on_start` closures, but it DID run
         // the `#[on_start]` hooks — including `#[on_start(once)]` ones — so the
         // once-flag is consumed here too.
@@ -1092,7 +1079,7 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
             })?;
             let host = config
                 .try_get::<String>("server.host")
-                .unwrap_or_else(|| "0.0.0.0".into());
+                .unwrap_or_else(|| DEFAULT_SERVER_HOST.into());
             let addr_str = format!("{host}:{port}");
             let bind_addr: std::net::SocketAddr = addr_str.parse().ok().or_else(|| {
                 tracing::error!(addr = %addr_str, "Invalid QUIC bind address");
@@ -1230,15 +1217,20 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
             Some(config) => {
                 let host = config
                     .get::<String>("server.host")
-                    .unwrap_or_else(|_| "0.0.0.0".into());
-                let port = config.get::<u16>("server.port").unwrap_or(3000);
+                    .unwrap_or_else(|_| DEFAULT_SERVER_HOST.into());
+                let port = config
+                    .get::<u16>("server.port")
+                    .unwrap_or(DEFAULT_SERVER_PORT);
                 format!("{host}:{port}")
             }
-            None => "0.0.0.0:3000".into(),
+            None => format!("{DEFAULT_SERVER_HOST}:{DEFAULT_SERVER_PORT}"),
         };
         self.prepare(&addr).run().await
     }
 }
+
+const DEFAULT_SERVER_HOST: &str = "0.0.0.0";
+const DEFAULT_SERVER_PORT: u16 = 3000;
 
 /// Output of [`AppBuilder::build_inner`]: the assembled router plus everything
 /// the serving layer needs (hooks, state, plugin data).

@@ -533,55 +533,36 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
         }
 
         if !skip_lifecycle {
-            // Controller-core `#[post_construct]` hooks run before consumers
-            // (mirroring bean post_construct at `build_state`, before
-            // subscribers). A failure aborts startup.
-            for pc in std::mem::take(&mut self.post_construct_registrations) {
-                // Name the phase: a boot report that only says "cache priming
-                // failed" leaves the reader guessing which lifecycle step ran
-                // it. Same wording as `try_build_with_consumers`, so the two
-                // in-process entry points render identically.
-                if let Err(e) = pc.await {
-                    // Plugin builds can already have installed cancellation
-                    // signals. No serve hook has started tracked work yet.
-                    cancel_token.cancel();
-                    plugin_shutdown_hooks.fire();
-                    return Err(format!("Controller #[post_construct] hook failed: {e}").into());
+            if let Err(err) = super::lifecycle::run_core_startup(
+                &self.state,
+                std::mem::take(&mut self.post_construct_registrations),
+                std::mem::take(&mut self.consumer_registrations),
+                std::mem::take(&mut self.on_start_hooks),
+            )
+            .await
+            {
+                match err {
+                    super::lifecycle::CoreStartupError::PostConstruct(e) => {
+                        // Plugin builds can already have installed cancellation
+                        // signals. No serve hook has started tracked work yet.
+                        cancel_token.cancel();
+                        plugin_shutdown_hooks.fire();
+                        return Err(e);
+                    }
+                    super::lifecycle::CoreStartupError::OnStart(e) => {
+                        abort_started_work(
+                            &cancel_token,
+                            &plugin_shutdown_hooks,
+                            &service_handles,
+                            &post_drain_services,
+                            &post_drain_root,
+                            self.shutdown_grace_period,
+                            "#[on_start] hook failed",
+                        )
+                        .await;
+                        return Err(e);
+                    }
                 }
-            }
-
-            // Register event consumers
-            for reg in std::mem::take(&mut self.consumer_registrations) {
-                reg(self.state.clone()).await;
-            }
-
-            // Bean and controller `#[on_start]` hooks, in declared order. They
-            // run once the whole graph and every controller core exist, and
-            // before the plugin serve hooks / builder `on_start` closures — so
-            // a hook may safely observe the fully assembled application but
-            // still runs before anything binds or starts accepting. An `Err`
-            // aborts boot; nothing tracked has started yet at this point, but
-            // the wind-down is run anyway for the hooks a `serve`-less plugin
-            // may already have armed.
-            let mut on_start_error = None;
-            for (_, hook) in super::typed::sort_on_start(std::mem::take(&mut self.on_start_hooks)) {
-                if let Err(e) = hook().await {
-                    on_start_error = Some(e);
-                    break;
-                }
-            }
-            if let Some(e) = on_start_error {
-                abort_started_work(
-                    &cancel_token,
-                    &plugin_shutdown_hooks,
-                    &service_handles,
-                    &post_drain_services,
-                    &post_drain_root,
-                    self.shutdown_grace_period,
-                    "#[on_start] hook failed",
-                )
-                .await;
-                return Err(format!("#[on_start] hook failed: {e}").into());
             }
 
             // Call serve hooks (e.g., scheduler starts tasks).
@@ -871,16 +852,19 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
                     tracing::info!("Programmatic stop requested, starting graceful shutdown");
                 }
             }
-            for hook in drain_hooks {
-                hook(state_for_drain.clone()).await;
-            }
-            plugin_hooks_for_shutdown.fire();
-            // Ordered async shutdown: plugin async hooks, then controller
-            // `#[pre_destroy]` hooks, then bean `#[pre_destroy]` disposers
-            // (assembled in that order at build time).
-            for hook in async_shutdown_hooks {
-                hook().await;
-            }
+            let bound_drain: Vec<_> = drain_hooks
+                .into_iter()
+                .map(|hook| {
+                    let s = state_for_drain.clone();
+                    move || hook(s)
+                })
+                .collect();
+            super::lifecycle::run_pre_drain_shutdown(
+                bound_drain,
+                &plugin_hooks_for_shutdown,
+                async_shutdown_hooks,
+            )
+            .await;
             // `_cancel_guard` drops here and cancels the token.
         };
 
@@ -1054,310 +1038,31 @@ impl<T: Clone + Send + Sync + 'static> PreparedApp<T> {
             return Err(e);
         }
 
-        // ── Post-drain phase 1: tracked-handle join ─────────────────────────
-        // Await tracked JobHandles (spawn_service tasks, serve-hook tasks
-        // registered via `ServeContext::track` such as the gRPC server drain,
-        // the scheduler driver, and the QUIC endpoint drain). Handles are
-        // joined CONCURRENTLY, each bounded on its own by
-        // `shutdown_grace_period`: one service that ignores its CancelToken is
-        // abandoned (with a warning naming it) without eating the budget of the
-        // others, so this whole phase costs at most one grace period.
-        drain_tracked_handles(&service_handles, self.shutdown_grace_period).await;
-
-        // The tracked lane is closed: nothing pushed from here on would ever
-        // be joined, so any late WebSocket upgrade runs inline instead.
-        #[cfg(feature = "ws")]
-        disarm_ws_sessions(&serve_scope_graph);
-
-        // ── Post-drain phase 2: `AfterDrain` services + plugin after-drain hooks
-        finish_post_drain(
+        // ── Post-drain phases 4–6 (shared with RunningApp::shutdown) ────────
+        let state_for_stop = self.state.clone();
+        let bound_stop: Vec<_> = self
+            .shutdown_hooks
+            .into_iter()
+            .map(|hook| {
+                let s = state_for_stop.clone();
+                move || hook(s)
+            })
+            .collect();
+        super::lifecycle::run_post_drain_shutdown(
+            &service_handles,
+            Some(&serve_scope_graph),
             &post_drain_services,
             &post_drain_root,
             self.post_drain_async_hooks,
+            bound_stop,
             self.shutdown_grace_period,
         )
         .await;
 
-        // ── Post-drain phase 3: user `on_stop` hooks ────────────────────────
-        // MUST-RUN, outside every budget. These hooks carry application-state
-        // reconciliation (marking interrupted runs cancelled, releasing an
-        // advisory lock, flushing a final report); a stuck background service
-        // must never be able to skip them, which is exactly what happened while
-        // they shared one `shutdown_grace_period` timeout with the join above.
-        // A hook that hangs hangs shutdown — that is the app's own contract to
-        // keep, and it is strictly better than silently skipping the work.
-        for hook in self.shutdown_hooks {
-            hook(self.state.clone()).await;
-        }
-
-        // Explicit end of the serve-scope ownership window: both strong
-        // references this function holds — the named local and the
-        // `PreparedApp` field it was cloned from (the startup phase needs
-        // `self` intact, so the field cannot be moved out up front) — are
-        // released here. Note what this does NOT claim: that everything
-        // detached has finished. Tasks the grace period abandoned may still be
-        // running — they carry their own `Arc`
-        // (`ServiceHandles::spawn_owning`), so this drop is not the last one
-        // and the graph lives until the last of them ends.
         drop(serve_scope_graph);
         drop(self.graph);
 
         info!("R2E server stopped");
         Ok(())
     }
-}
-
-/// Run-once holder for the plugin *sync* shutdown hooks.
-///
-/// Those hooks are pure signals: they cancel the per-service tokens handed to
-/// `spawn_service` tasks (see [`AppBuilder::spawn_service`]) *early* — before
-/// the HTTP drain — which is the ordering guarantee the docs make. They are no
-/// longer what keeps those tasks from being stranded: since the per-service
-/// token is a child of the app shutdown root (see `ShutdownRoot`), cancelling
-/// the root reaches them even when no hook runs at all.
-///
-/// Both the normal shutdown future and the abort paths of `run_inner` fire the
-/// cell, and a `FnOnce` cannot be run twice, so the list lives behind a shared
-/// `Option` and each hook is taken out of it exactly once.
-#[derive(Clone)]
-pub(super) struct PluginShutdownCell(Arc<Mutex<Option<SyncShutdownHooks>>>);
-
-/// The plugin sync shutdown hooks, as `PreparedApp` receives them.
-type SyncShutdownHooks = Vec<Box<dyn FnOnce() + Send>>;
-
-impl PluginShutdownCell {
-    fn new(hooks: SyncShutdownHooks) -> Self {
-        Self(Arc::new(Mutex::new(Some(hooks))))
-    }
-
-    /// Run the hooks if nobody has yet. Subsequent calls are no-ops.
-    ///
-    /// Two failure modes are handled explicitly, because a shutdown signal that
-    /// silently stops halfway strands background tasks forever:
-    ///
-    /// - hooks are taken ONE AT A TIME, not as a whole vector: if a hook panics
-    ///   (or this call unwinds for any other reason) the ones not yet run stay
-    ///   in the cell, so a later `fire()` — the abort path, or the drop-guard
-    ///   ordering below — still delivers them;
-    /// - each hook runs inside `catch_unwind`, so one bad plugin cannot stop
-    ///   the rest of the list from being signalled.
-    fn pop(&self) -> Option<Box<dyn FnOnce() + Send>> {
-        // The lock is released before running a hook: a hook is user/plugin
-        // code and must never observe (or deadlock on) this mutex.
-        let mut guard = self.0.lock().unwrap_or_else(|e| e.into_inner());
-        // Front-first: registration order is the documented firing order.
-        match guard.as_mut() {
-            Some(hooks) if !hooks.is_empty() => Some(hooks.remove(0)),
-            _ => None,
-        }
-    }
-
-    /// Whether any hook is still waiting to be fired.
-    ///
-    /// `false` once [`fire`](Self::fire) has spent the cell, and `false` from
-    /// the start for an app whose plugins register none — which is what makes
-    /// it usable as a "does shutdown have work?" probe.
-    pub(super) fn is_pending(&self) -> bool {
-        self.0
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .as_ref()
-            .is_some_and(|hooks| !hooks.is_empty())
-    }
-
-    pub(super) fn fire(&self) {
-        while let Some(hook) = self.pop() {
-            if let Err(payload) = std::panic::catch_unwind(std::panic::AssertUnwindSafe(hook)) {
-                // The default panic hook already printed the location; repeat
-                // the message here so the shutdown log alone says which hook.
-                let msg = crate::error::panic::panic_message(payload.as_ref());
-                tracing::error!(panic = %msg, "plugin shutdown hook panicked; continuing shutdown");
-            }
-        }
-        // Mark the cell as spent so a later `fire()` is a cheap no-op.
-        *self.0.lock().unwrap_or_else(|e| e.into_inner()) = None;
-    }
-}
-
-/// Release the WebSocket session registry claimed at the start of this run, so
-/// later upgrades go back to running inline instead of pushing handles nobody
-/// will join. A no-op when the app has no `WsSessions` bean (a `with_state()`
-/// app, whose graph is empty).
-#[cfg(feature = "ws")]
-fn disarm_ws_sessions(graph: &Arc<crate::beans::BeanContext>) {
-    if let Some(sessions) = graph.try_get::<super::WsSessions>() {
-        sessions.disarm();
-    }
-}
-
-/// Await every tracked task handle, logging join failures.
-///
-/// The tracked set is the union of `spawn_service` tasks, `ServeContext::track`
-/// tasks (gRPC server drain, scheduler driver, tenant sweeper, …), upgraded
-/// WebSocket sessions and the QUIC endpoint drain.
-///
-/// `grace` is applied **per handle**, not to the phase: the handles are joined
-/// concurrently and each gets its own budget, so a service that ignores its
-/// `CancelToken` is abandoned after `grace` while its cooperative neighbours
-/// still get their full budget. That is what keeps the phase bounded by `grace`
-/// instead of `grace × services`, and it is why the warning can name the
-/// offending service — the label travels with the handle
-/// ([`ServeContext::track_named`](crate::builder::ServeContext::track_named),
-/// `spawn_service`'s component type name).
-///
-/// Abandoning drops the `JobHandle`, which **detaches** the task rather than
-/// aborting it (unchanged from the previous whole-phase timeout): the task owns
-/// its `Arc<BeanContext>`, so it stays sound if it eventually finishes.
-///
-/// `grace = None` waits indefinitely, the default.
-/// Await one `JobHandle` under an optional grace period, logging panics, join
-/// errors, or grace-period overflows uniformly across shutdown lanes.
-async fn join_bounded(
-    handle: crate::rt::JobHandle<()>,
-    grace: Option<Duration>,
-    phase: &'static str,
-    kind: &'static str,
-    label: &'static str,
-    order: Option<i32>,
-) {
-    let joined = match grace {
-        Some(g) => crate::rt::timeout(g, handle).await.ok(),
-        None => Some(handle.await),
-    };
-    match joined {
-        Some(Ok(())) => {}
-        Some(Err(e)) if e.is_panic() => {
-            tracing::warn!(service = label, ?order, error = %e, "{kind} panicked");
-        }
-        Some(Err(e)) if e.is_cancelled() => {}
-        Some(Err(e)) => {
-            tracing::warn!(service = label, ?order, error = %e, "{kind} join error");
-        }
-        None => tracing::warn!(
-            phase,
-            service = label,
-            ?order,
-            grace_ms = grace.map(|g| g.as_millis() as u64),
-            "shutdown_grace_period elapsed before this {kind} \
-             finished; abandoning it and continuing shutdown"
-        ),
-    }
-}
-
-pub(super) async fn drain_tracked_handles(handles: &ServiceHandles, grace: Option<Duration>) {
-    let handles = handles.drain();
-    if handles.is_empty() {
-        return;
-    }
-    tracing::info!(count = handles.len(), "Awaiting background tasks to finish");
-    let mut set = crate::rt::JoinSet::new();
-    for crate::builder::TrackedHandle { label, handle } in handles {
-        set.spawn(join_bounded(
-            handle,
-            grace,
-            "tracked-handle join",
-            "background task",
-            label,
-            None,
-        ));
-    }
-    // Every spawned wrapper is itself bounded by `grace`, so this join is too.
-    while set.join_next().await.is_some() {}
-}
-
-/// Stop the [`AfterDrain`](crate::StopPhase::AfterDrain) services, **one at a
-/// time** in `stop_order`: cancel a service's token, join it under `grace`,
-/// then move to the next. Sequential on purpose — the ordering exists so a
-/// producer can be stopped (and fully drained) before the sink it feeds, and
-/// that only holds if the join completes before the next cancel. The cost is
-/// up to one `grace` per service, which is why the phase is opt-in.
-///
-/// `root` is cancelled last, as a belt: a service that spawned helper tasks on
-/// child tokens of its own token is already covered (cancelling a parent
-/// reaches its children), and on the normal path every entry's token has
-/// fired by then anyway. The same per-handle policy as
-/// [`drain_tracked_handles`] applies — an overflow abandons (detaches) the
-/// task with a warning naming it.
-pub(super) async fn stop_post_drain_services(
-    lane: &PostDrainServices,
-    root: &CancelToken,
-    grace: Option<Duration>,
-) {
-    let entries = lane.drain();
-    if !entries.is_empty() {
-        tracing::info!(count = entries.len(), "Stopping after-drain services");
-    }
-    for crate::builder::PostDrainEntry {
-        order,
-        label,
-        token,
-        handle,
-    } in entries
-    {
-        token.cancel();
-        join_bounded(
-            handle,
-            grace,
-            "after-drain service stop",
-            "after-drain service",
-            label,
-            Some(order),
-        )
-        .await;
-    }
-    root.cancel();
-}
-
-/// Shared post-drain phase: stop `AfterDrain` services in `stop_order`, then
-/// await plugin after-drain hooks (e.g. the executor pool drain).
-pub(super) async fn finish_post_drain(
-    lane: &PostDrainServices,
-    root: &CancelToken,
-    post_drain_async_hooks: Vec<crate::plugin::AsyncShutdownHook>,
-    grace: Option<Duration>,
-) {
-    stop_post_drain_services(lane, root, grace).await;
-    for hook in post_drain_async_hooks {
-        hook().await;
-    }
-}
-
-/// Wind down work already started by the serve hooks when the boot aborts.
-///
-/// Called on the two error exits of `run_inner` that happen after serve hooks
-/// ran (a startup hook returning `Err`, and a serve error). Order mirrors the
-/// normal shutdown: signal first (app token, then the plugin hooks that cancel
-/// `spawn_service`'s private tokens), then await the tracked handles under the
-/// same `shutdown_grace_period` policy.
-///
-/// What it deliberately does NOT run: user `on_drain`/`on_stop` hooks and the
-/// async disposers (`#[pre_destroy]`, plugin `on_shutdown_async`). Those are
-/// the shutdown of a *running* app; on an aborted boot the app never served,
-/// and firing them would hand user code a half-initialized world. The caller
-/// still returns the original error, which is what aborts the process.
-async fn abort_started_work(
-    cancel: &CancelToken,
-    plugin_hooks: &PluginShutdownCell,
-    handles: &ServiceHandles,
-    post_drain: &PostDrainServices,
-    post_drain_root: &CancelToken,
-    grace: Option<Duration>,
-    reason: &'static str,
-) {
-    cancel.cancel();
-    plugin_hooks.fire();
-
-    // MUST: nothing here awaits work that is not in `handles`. A task detached
-    // with a bare `rt::spawn` (rather than `ServeContext::track`) is invisible
-    // to this drain — that is why every in-tree plugin routes serve-time work
-    // through `track`.
-    //
-    // Same per-handle policy as the normal shutdown: `drain_tracked_handles`
-    // bounds each handle by `grace` and names whichever one overflows.
-    drain_tracked_handles(handles, grace).await;
-    // An aborted boot never served, so there is no request path to outlive:
-    // the after-drain services are simply stopped after the tracked ones,
-    // under the same policy.
-    stop_post_drain_services(post_drain, post_drain_root, grace).await;
-    tracing::warn!(reason, "R2E boot aborted; background tasks wound down");
 }

@@ -268,17 +268,7 @@ pub(crate) fn parse_str(meta: &syn::meta::ParseNestedMeta) -> syn::Result<String
 
 /// Returns `true` if `ty` is a path type whose last segment is `name`
 /// (matches both `TestApp` and `r2e_test::TestApp`).
-pub(crate) fn type_ends_with(ty: &syn::Type, name: &str) -> bool {
-    match ty {
-        syn::Type::Path(p) => p
-            .path
-            .segments
-            .last()
-            .map(|seg| seg.ident == name)
-            .unwrap_or(false),
-        _ => false,
-    }
-}
+pub(crate) use super::type_utils::type_last_segment_is as type_ends_with;
 
 /// A `key = <expr>` macro argument that remembers **where it was written**.
 ///

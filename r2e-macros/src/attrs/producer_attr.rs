@@ -174,17 +174,10 @@ fn generate(item_fn: &ItemFn, args: &ProducerArgs) -> syn::Result<TokenStream2> 
                 has_config |= resolved.uses_config;
                 has_live_config |= resolved.uses_live_config;
 
-                // Build clean param (without #[config] attr)
+                // Build clean param (without R2E injection/config attrs)
                 let pat = &pat_type.pat;
-                let non_config_attrs: Vec<_> = pat_type
-                    .attrs
-                    .iter()
-                    .filter(|a| {
-                        !a.path().is_ident("config")
-                            && !a.path().is_ident("config_section")
-                            && !a.path().is_ident("live_config")
-                    })
-                    .collect();
+                let non_config_attrs =
+                    crate::model::field_resolver::strip_injection_param_attrs(&pat_type.attrs);
                 clean_params.push(quote! { #(#non_config_attrs)* #pat: #ty });
             }
         }

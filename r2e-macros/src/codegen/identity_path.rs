@@ -24,7 +24,10 @@
 //! ([`bind_core`]). MCP members always run on the façade.
 
 use proc_macro2::{Ident, TokenStream};
-use quote::quote;
+use quote::{quote, quote_spanned};
+use syn::spanned::Spanned;
+
+use crate::model::types::IdentityParam;
 
 /// Where a member's request-scoped data comes from.
 pub(crate) enum Arrival<'a> {
@@ -143,5 +146,43 @@ pub(crate) fn guard_identity(meta_mod: &Ident, source: GuardIdentity<'_>) -> Tok
             quote! { ::core::option::Option::<&#meta_mod::IdentityType>::None }
         }
         GuardIdentity::Facade => quote! { #meta_mod::guard_identity(__ctrl) },
+    }
+}
+
+/// The parameter-level `#[inject(identity)]` type as extracted (`I` or
+/// `Option<I>`), preserving the user's span for compile diagnostics.
+pub(crate) fn declared_identity_ty(param: &IdentityParam) -> TokenStream {
+    let ty = &param.ty;
+    if param.is_optional {
+        quote_spanned! {ty.span()=> ::core::option::Option<#ty> }
+    } else {
+        quote! { #ty }
+    }
+}
+
+/// Emit `const _: () = assert!(!<Spec as DecoratorSpec>::REQUIRES_IDENTITY || #cond, #message)`
+/// for every guard expression whose `DecoratorSpec` type can be inferred.
+///
+/// Shared by HTTP (`codegen`), MCP (`mcp_codegen`), and gRPC (`grpc_codegen`).
+pub(crate) fn emit_identity_requirement_asserts<'a>(
+    out: &mut Vec<TokenStream>,
+    guard_exprs: impl IntoIterator<Item = &'a syn::Expr>,
+    cond: &TokenStream,
+    krate: &TokenStream,
+    message: &str,
+) {
+    for expr in guard_exprs {
+        // Skip non-inferable specs — their spec-type error already fails the
+        // build; a second diagnostic here would just cascade.
+        let Ok((spec_ty, _)) = super::decorators::spec_type_of(expr) else {
+            continue;
+        };
+        let span = expr.span();
+        out.push(quote_spanned! { span =>
+            const _: () = ::core::assert!(
+                !<#spec_ty as #krate::DecoratorSpec>::REQUIRES_IDENTITY || #cond,
+                #message
+            );
+        });
     }
 }

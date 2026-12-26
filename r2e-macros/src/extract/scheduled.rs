@@ -25,7 +25,8 @@ fn parse_duration_value(meta: &syn::meta::ParseNestedMeta<'_>) -> syn::Result<u6
                 "duration must be greater than zero",
             ));
         }
-        Ok(secs * 1_000) // convert seconds to ms
+        secs.checked_mul(1_000)
+            .ok_or_else(|| syn::Error::new(lit.span(), "duration overflows u64 milliseconds"))
     } else if lookahead.peek(syn::LitStr) {
         let lit: syn::LitStr = value.parse()?;
         parse_duration_ms(&lit.value()).map_err(|e| {

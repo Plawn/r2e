@@ -380,91 +380,110 @@ fn gen_display(def: &ApiErrorDef) -> TokenStream2 {
 }
 
 fn gen_display_arm(enum_name: &Ident, variant: &ApiErrorVariant) -> TokenStream2 {
-    let vname = &variant.ident;
-
     match &variant.error_attr {
         ErrorAttr::Transparent | ErrorAttr::Rejection => {
-            // Delegate to inner Display (a `Rejection` displays its message)
             let (pattern, inner_expr) = single_field_pattern(enum_name, variant);
             quote! {
                 #pattern => ::core::fmt::Display::fmt(#inner_expr, f),
             }
         }
         ErrorAttr::Standard { message, .. } => {
-            match message {
-                Some(msg) => {
-                    // Explicit message with interpolation
-                    let (pattern, fmt_str) = interpolated_message_pattern(enum_name, variant, msg);
-                    quote! {
-                        #pattern => write!(f, #fmt_str),
-                    }
+            let plan = plan_standard_message(enum_name, variant, message.as_deref());
+            let pattern = plan.pattern;
+            match plan.source {
+                MessageSource::Interpolated(fmt_str) => quote! {
+                    #pattern => write!(f, #fmt_str),
+                },
+                MessageSource::Static(text) => quote! {
+                    #pattern => write!(f, #text),
+                },
+                MessageSource::DisplayExpr(expr) | MessageSource::OwnedString(expr) => quote! {
+                    #pattern => write!(f, "{}", #expr),
+                },
+            }
+        }
+    }
+}
+
+enum MessageSource {
+    Interpolated(String),
+    Static(String),
+    DisplayExpr(TokenStream2),
+    OwnedString(TokenStream2),
+}
+
+struct MessagePlan {
+    pattern: TokenStream2,
+    source: MessageSource,
+}
+
+/// Single source of truth for inferring the match pattern and message source
+/// of a standard `#[error(...)]` variant — shared by `Display` and
+/// `IntoResponse` so their messages can never drift.
+fn plan_standard_message(
+    enum_name: &Ident,
+    variant: &ApiErrorVariant,
+    message: Option<&str>,
+) -> MessagePlan {
+    let vname = &variant.ident;
+    if let Some(msg) = message {
+        let (pattern, fmt_str) = interpolated_message_pattern(enum_name, variant, msg);
+        return MessagePlan {
+            pattern,
+            source: MessageSource::Interpolated(fmt_str),
+        };
+    }
+
+    match &variant.fields {
+        VariantFields::Unit => MessagePlan {
+            pattern: quote! { #enum_name::#vname },
+            source: MessageSource::Static(humanize_ident(vname)),
+        },
+        VariantFields::Tuple(fields) => {
+            let bindings: Vec<TokenStream2> = fields
+                .iter()
+                .enumerate()
+                .map(|(i, _)| {
+                    let id = format_ident!("_{}", i);
+                    quote!(#id)
+                })
+                .collect();
+            if let Some(idx) = fields.iter().position(|f| f.is_from) {
+                let src = format_ident!("_{}", idx);
+                MessagePlan {
+                    pattern: quote! { #enum_name::#vname(#(#bindings),*) },
+                    source: MessageSource::DisplayExpr(quote! { #src }),
                 }
-                None => {
-                    // Infer message
-                    match &variant.fields {
-                        VariantFields::Unit => {
-                            let humanized = humanize_ident(vname);
-                            quote! {
-                                #enum_name::#vname => write!(f, #humanized),
-                            }
-                        }
-                        VariantFields::Tuple(fields) => {
-                            let from_field = fields.iter().position(|f| f.is_from);
-                            if let Some(idx) = from_field {
-                                // Use source.to_string()
-                                let bindings: Vec<TokenStream2> = fields
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, _)| {
-                                        let id = format_ident!("_{}", i);
-                                        quote!(#id)
-                                    })
-                                    .collect();
-                                let src = format_ident!("_{}", idx);
-                                quote! {
-                                    #enum_name::#vname(#(#bindings),*) => write!(f, "{}", #src),
-                                }
-                            } else if fields.len() == 1 && is_string_type(&fields[0].ty) {
-                                // Single String field → use field value
-                                quote! {
-                                    #enum_name::#vname(_0) => write!(f, "{}", _0),
-                                }
-                            } else {
-                                let humanized = humanize_ident(vname);
-                                let bindings: Vec<TokenStream2> = fields
-                                    .iter()
-                                    .enumerate()
-                                    .map(|(i, _)| {
-                                        let id = format_ident!("_{}", i);
-                                        quote!(#id)
-                                    })
-                                    .collect();
-                                quote! {
-                                    #enum_name::#vname(#(#bindings),*) => write!(f, #humanized),
-                                }
-                            }
-                        }
-                        VariantFields::Named(fields) => {
-                            let from_field = fields.iter().find(|f| f.is_from);
-                            let field_names: Vec<&Ident> = fields.iter().map(|f| &f.name).collect();
-                            if let Some(ff) = from_field {
-                                let src_name = &ff.name;
-                                quote! {
-                                    #enum_name::#vname { #(#field_names),* } => write!(f, "{}", #src_name),
-                                }
-                            } else if fields.len() == 1 && is_string_type(&fields[0].ty) {
-                                let fname = &fields[0].name;
-                                quote! {
-                                    #enum_name::#vname { #fname } => write!(f, "{}", #fname),
-                                }
-                            } else {
-                                let humanized = humanize_ident(vname);
-                                quote! {
-                                    #enum_name::#vname { .. } => write!(f, #humanized),
-                                }
-                            }
-                        }
-                    }
+            } else if fields.len() == 1 && type_last_segment_is(&fields[0].ty, "String") {
+                MessagePlan {
+                    pattern: quote! { #enum_name::#vname(_0) },
+                    source: MessageSource::OwnedString(quote! { _0 }),
+                }
+            } else {
+                MessagePlan {
+                    pattern: quote! { #enum_name::#vname(#(#bindings),*) },
+                    source: MessageSource::Static(humanize_ident(vname)),
+                }
+            }
+        }
+        VariantFields::Named(fields) => {
+            let field_names: Vec<&Ident> = fields.iter().map(|f| &f.name).collect();
+            if let Some(ff) = fields.iter().find(|f| f.is_from) {
+                let src_name = &ff.name;
+                MessagePlan {
+                    pattern: quote! { #enum_name::#vname { #(#field_names),* } },
+                    source: MessageSource::DisplayExpr(quote! { #src_name }),
+                }
+            } else if fields.len() == 1 && type_last_segment_is(&fields[0].ty, "String") {
+                let fname = &fields[0].name;
+                MessagePlan {
+                    pattern: quote! { #enum_name::#vname { #fname } },
+                    source: MessageSource::OwnedString(quote! { #fname }),
+                }
+            } else {
+                MessagePlan {
+                    pattern: quote! { #enum_name::#vname { .. } },
+                    source: MessageSource::Static(humanize_ident(vname)),
                 }
             }
         }
@@ -527,97 +546,30 @@ fn gen_response_arm_with_pattern(
     krate: &TokenStream2,
     message: Option<&str>,
 ) -> TokenStream2 {
-    let vname = &variant.ident;
-
-    match message {
-        Some(msg) => {
-            let (pattern, fmt_str) = interpolated_message_pattern(enum_name, variant, msg);
-            quote! {
-                #pattern => {
-                    let __msg = format!(#fmt_str);
-                    #krate::error::error_response(#status_tokens, __msg)
-                }
+    let plan = plan_standard_message(enum_name, variant, message);
+    let pattern = plan.pattern;
+    match plan.source {
+        MessageSource::Interpolated(fmt_str) => quote! {
+            #pattern => {
+                let __msg = format!(#fmt_str);
+                #krate::error::error_response(#status_tokens, __msg)
             }
-        }
-        None => {
-            // Infer message — same rules as Display
-            match &variant.fields {
-                VariantFields::Unit => {
-                    let humanized = humanize_ident(vname);
-                    quote! {
-                        #enum_name::#vname => {
-                            #krate::error::error_response(#status_tokens, #humanized)
-                        }
-                    }
-                }
-                VariantFields::Tuple(fields) => {
-                    let from_field = fields.iter().position(|f| f.is_from);
-                    if let Some(idx) = from_field {
-                        let bindings: Vec<TokenStream2> = fields
-                            .iter()
-                            .enumerate()
-                            .map(|(i, _)| {
-                                let id = format_ident!("_{}", i);
-                                quote!(#id)
-                            })
-                            .collect();
-                        let src = format_ident!("_{}", idx);
-                        quote! {
-                            #enum_name::#vname(#(#bindings),*) => {
-                                #krate::error::error_response(#status_tokens, #src.to_string())
-                            }
-                        }
-                    } else if fields.len() == 1 && is_string_type(&fields[0].ty) {
-                        quote! {
-                            #enum_name::#vname(_0) => {
-                                #krate::error::error_response(#status_tokens, _0)
-                            }
-                        }
-                    } else {
-                        let humanized = humanize_ident(vname);
-                        let bindings: Vec<TokenStream2> = fields
-                            .iter()
-                            .enumerate()
-                            .map(|(i, _)| {
-                                let id = format_ident!("_{}", i);
-                                quote!(#id)
-                            })
-                            .collect();
-                        quote! {
-                            #enum_name::#vname(#(#bindings),*) => {
-                                #krate::error::error_response(#status_tokens, #humanized)
-                            }
-                        }
-                    }
-                }
-                VariantFields::Named(fields) => {
-                    let from_field = fields.iter().find(|f| f.is_from);
-                    let field_names: Vec<&Ident> = fields.iter().map(|f| &f.name).collect();
-                    if let Some(ff) = from_field {
-                        let src_name = &ff.name;
-                        quote! {
-                            #enum_name::#vname { #(#field_names),* } => {
-                                #krate::error::error_response(#status_tokens, #src_name.to_string())
-                            }
-                        }
-                    } else if fields.len() == 1 && is_string_type(&fields[0].ty) {
-                        let fname = &fields[0].name;
-                        quote! {
-                            #enum_name::#vname { #fname } => {
-                                #krate::error::error_response(#status_tokens, #fname)
-                            }
-                        }
-                    } else {
-                        let humanized = humanize_ident(vname);
-                        quote! {
-                            #enum_name::#vname { .. } => {
-                                #krate::error::error_response(#status_tokens, #humanized)
-                            }
-                        }
-                    }
-                }
+        },
+        MessageSource::Static(text) => quote! {
+            #pattern => {
+                #krate::error::error_response(#status_tokens, #text)
             }
-        }
+        },
+        MessageSource::DisplayExpr(expr) => quote! {
+            #pattern => {
+                #krate::error::error_response(#status_tokens, #expr.to_string())
+            }
+        },
+        MessageSource::OwnedString(expr) => quote! {
+            #pattern => {
+                #krate::error::error_response(#status_tokens, #expr)
+            }
+        },
     }
 }
 
@@ -891,14 +843,6 @@ fn humanize_ident(ident: &Ident) -> String {
         }
     }
     result
-}
-
-fn is_string_type(ty: &Type) -> bool {
-    if let Type::Path(tp) = ty
-        && let Some(seg) = tp.path.segments.last() {
-            return seg.ident == "String";
-        }
-    false
 }
 
 /// Returns (match_pattern, inner_value_expr) for a single-field variant.

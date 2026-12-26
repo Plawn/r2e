@@ -24,7 +24,6 @@ mod wrapping;
 
 use proc_macro2::TokenStream;
 use quote::{format_ident, quote, quote_spanned};
-use syn::spanned::Spanned;
 
 use crate::model::types::MethodDecorators;
 use crate::parsing::routes_parsing::RoutesImplDef;
@@ -101,23 +100,16 @@ fn generate_identity_requirement_asserts(def: &RoutesImplDef) -> Vec<TokenStream
 
     let mut emit = |guard_exprs: &[syn::Expr], has_identity_param: bool, anonymous: bool| {
         let cond = can_hold_identity(has_identity_param, anonymous);
-        for expr in guard_exprs {
-            // Skip non-inferable specs — their spec-type error already fails the
-            // build; a second diagnostic here would just cascade.
-            let Ok((spec_ty, _)) = decorators::spec_type_of(expr) else {
-                continue;
-            };
-            let span = expr.span();
-            asserts.push(quote_spanned! { span =>
-                const _: () = ::core::assert!(
-                    !<#spec_ty as #krate::DecoratorSpec>::REQUIRES_IDENTITY || #cond,
-                    "this #[guard] requires an authenticated identity, but the route can never \
-                     provide one: add a struct-level `#[inject(identity)]` field or an identity \
-                     parameter on the route. An `#[anonymous]` route needs an `Option<..>` \
-                     identity parameter to opt back in."
-                );
-            });
-        }
+        identity_path::emit_identity_requirement_asserts(
+            &mut asserts,
+            guard_exprs.iter(),
+            &cond,
+            &krate,
+            "this #[guard] requires an authenticated identity, but the route can never \
+             provide one: add a struct-level `#[inject(identity)]` field or an identity \
+             parameter on the route. An `#[anonymous]` route needs an `Option<..>` \
+             identity parameter to opt back in.",
+        );
     };
 
     for rm in &def.route_methods {
