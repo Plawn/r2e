@@ -20,7 +20,7 @@ yaml = ["dep:yaml-rust2"]
 ws = ["r2e-http/ws", "dep:futures-util"]
 # Framework `RequestBodySchema`/`ResponseBodySchema` impls that need schemars
 # (`Json<T: JsonSchema>`, `schema_of`). Enabled by r2e-openapi.
-openapi = ["dep:schemars"]
+openapi = ["dep:schemars", "r2e-macros/openapi"]
 # Paused-clock runtimes for `#[r2e::test(start_paused = true)]`; forwarded to
 # the facade so the emitting macro never needs a tokio feature of its own.
 test-util = ["r2e-rt/test-util"]
@@ -73,6 +73,10 @@ tempfile = {workspace = true}
 # `JsonSchema` on the error_meta DTO fixtures: `Json<T>: RequestBodySchema`
 # requires it once the `openapi` feature is unified in (workspace builds).
 schemars = {workspace = true}
+# Enable OpenAPI route-metadata emission in `r2e-core`'s own `controller`
+# integration tests without unifying `r2e-macros/openapi` into downstream
+# consumers that do not enable `openapi`.
+r2e-macros = {workspace = true, features = ["openapi"]}
 http-body-util = {workspace = true}
 tokio = {workspace = true, features = ["full"]}
 tower = {workspace = true, features = ["util"]}

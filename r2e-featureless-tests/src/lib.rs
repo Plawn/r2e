@@ -111,3 +111,22 @@ impl MethodGatedWorker {
         shutdown.cancelled().await;
     }
 }
+
+// ── 3. A controller compiled without `r2e-macros/openapi` ───────────────────
+//
+// Proves `#[controller]` + `#[routes]` expand cleanly when `openapi` is off
+// (omitting the `register_meta` OpenAPI probe boilerplate).
+
+#[controller(path = "/featureless")]
+pub struct FeaturelessController {
+    #[inject]
+    pub sink: Sink,
+}
+
+#[routes]
+impl FeaturelessController {
+    #[get("/ping")]
+    async fn ping(&self) -> &'static str {
+        self.sink.name
+    }
+}

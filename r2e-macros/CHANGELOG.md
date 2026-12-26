@@ -21,6 +21,14 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   and MCP `#[routes]` members, aligning them with HTTP routes and `#[controller]`
   structs (use `#[inject(identity)]`).
 
+### Changed
+
+- Feature-gated `#[routes]` OpenAPI route-metadata / `register_meta` codegen
+  behind the new `openapi` feature (in `default`, and forwarded by
+  `r2e-core/openapi`, `r2e-openapi`, and `r2e/openapi`). Applications building
+  without the `openapi` feature no longer expand `RouteInfo`, `ErrorSchema`,
+  or `RequestBodySchema`/`ResponseBodySchema` probe boilerplate on every route.
+
 ### Fixed
 
 - MCP `#[routes]` codegen now emits the compile-time `DecoratorSpec::REQUIRES_IDENTITY`

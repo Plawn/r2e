@@ -22,7 +22,9 @@ mod plan;
 
 use emit::{generate_single_handler, generate_sse_handler, generate_ws_handler};
 use plan::{plan_endpoint, EndpointPlan};
-pub(crate) use plan::{extract_route_path_param_names, Projection};
+pub(crate) use plan::extract_route_path_param_names;
+#[cfg(feature = "openapi")]
+pub(crate) use plan::Projection;
 /// Generate all entry functions for a controller.
 pub fn generate_handlers(def: &RoutesImplDef) -> TokenStream {
     let route_handlers: Vec<_> = def
