@@ -156,6 +156,23 @@ pub struct HCons<H, T> {
     pub tail: T,
 }
 
+/// Value-level 16-slot block of resolved bean instances plus the remainder of
+/// the state.
+///
+/// [`BuildHList`](crate::beans::BuildHList) chunks provision lists of 16 or
+/// more beans into `HBlock` cells so the type nesting depth of
+/// [`BeanState<L>`] scales as `N / 16` instead of `N`. This keeps auto-trait
+/// (`Send`/`Sync`), [`HasBean`], [`Contains`], and [`BeanLookup`] resolution
+/// well below rustc's default recursion limit even for graphs with hundreds of
+/// beans, while [`HasBean`] still monomorphizes to a direct tuple-field access.
+#[derive(Clone, Copy, Debug)]
+pub struct HBlock<Slots, Tail> {
+    /// The 16 resolved bean instances in this block.
+    pub slots: Slots,
+    /// The rest of the state (`HBlock`, short `HCons`, or `HNil`).
+    pub tail: Tail,
+}
+
 /// Compile-time indexed access to a bean of type `T` stored in a value-level
 /// HList state.
 ///
@@ -186,6 +203,71 @@ impl<H: Clone, Tail> HasBean<H, Here> for HCons<H, Tail> {
 
 // Recursive case: T is somewhere in the tail.
 impl<H, Tail, T, I> HasBean<T, There<I>> for HCons<H, Tail>
+where
+    Tail: HasBean<T, I>,
+{
+    #[inline(always)]
+    fn get_bean(&self) -> T {
+        self.tail.get_bean()
+    }
+}
+
+// Resolve a bean slot on the 16-tuple alone so rustc never carries the remaining
+// `HBlock` tail across the 16 candidate checks.
+trait HasBeanSlot<T, const N: usize> {
+    fn get_slot(&self) -> T;
+}
+
+macro_rules! hblock_bean_slots {
+    ($(($bean:ident, $idx:tt)),+) => {
+        $(
+            impl<T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15>
+                HasBeanSlot<$bean, $idx>
+                for (T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15)
+            where
+                $bean: Clone,
+            {
+                #[inline(always)]
+                fn get_slot(&self) -> $bean {
+                    self.$idx.clone()
+                }
+            }
+        )+
+    };
+}
+
+hblock_bean_slots!(
+    (T0, 0),
+    (T1, 1),
+    (T2, 2),
+    (T3, 3),
+    (T4, 4),
+    (T5, 5),
+    (T6, 6),
+    (T7, 7),
+    (T8, 8),
+    (T9, 9),
+    (T10, 10),
+    (T11, 11),
+    (T12, 12),
+    (T13, 13),
+    (T14, 14),
+    (T15, 15)
+);
+
+#[diagnostic::do_not_recommend]
+impl<Slots, Tail, T, const N: usize> HasBean<T, provision_index::Slot<N>> for HBlock<Slots, Tail>
+where
+    Slots: HasBeanSlot<T, N>,
+{
+    #[inline(always)]
+    fn get_bean(&self) -> T {
+        self.slots.get_slot()
+    }
+}
+
+#[diagnostic::do_not_recommend]
+impl<Slots, Tail, T, I> HasBean<T, provision_index::Next<I>> for HBlock<Slots, Tail>
 where
     Tail: HasBean<T, I>,
 {
@@ -471,6 +553,67 @@ impl<
     #[inline(always)]
     fn lookup_bean(&self, tid: std::any::TypeId) -> Option<&(dyn std::any::Any + Send + Sync)> {
         lookup_fields!(@with_tail self, tid; T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15)
+    }
+}
+
+impl<
+        T0: Send + Sync + 'static,
+        T1: Send + Sync + 'static,
+        T2: Send + Sync + 'static,
+        T3: Send + Sync + 'static,
+        T4: Send + Sync + 'static,
+        T5: Send + Sync + 'static,
+        T6: Send + Sync + 'static,
+        T7: Send + Sync + 'static,
+        T8: Send + Sync + 'static,
+        T9: Send + Sync + 'static,
+        T10: Send + Sync + 'static,
+        T11: Send + Sync + 'static,
+        T12: Send + Sync + 'static,
+        T13: Send + Sync + 'static,
+        T14: Send + Sync + 'static,
+        T15: Send + Sync + 'static,
+        Tail: BeanLookup,
+    > BeanLookup
+    for HBlock<(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15), Tail>
+{
+    #[inline(always)]
+    fn lookup_bean(&self, tid: std::any::TypeId) -> Option<&(dyn std::any::Any + Send + Sync)> {
+        if std::any::TypeId::of::<T0>() == tid {
+            Some(&self.slots.0)
+        } else if std::any::TypeId::of::<T1>() == tid {
+            Some(&self.slots.1)
+        } else if std::any::TypeId::of::<T2>() == tid {
+            Some(&self.slots.2)
+        } else if std::any::TypeId::of::<T3>() == tid {
+            Some(&self.slots.3)
+        } else if std::any::TypeId::of::<T4>() == tid {
+            Some(&self.slots.4)
+        } else if std::any::TypeId::of::<T5>() == tid {
+            Some(&self.slots.5)
+        } else if std::any::TypeId::of::<T6>() == tid {
+            Some(&self.slots.6)
+        } else if std::any::TypeId::of::<T7>() == tid {
+            Some(&self.slots.7)
+        } else if std::any::TypeId::of::<T8>() == tid {
+            Some(&self.slots.8)
+        } else if std::any::TypeId::of::<T9>() == tid {
+            Some(&self.slots.9)
+        } else if std::any::TypeId::of::<T10>() == tid {
+            Some(&self.slots.10)
+        } else if std::any::TypeId::of::<T11>() == tid {
+            Some(&self.slots.11)
+        } else if std::any::TypeId::of::<T12>() == tid {
+            Some(&self.slots.12)
+        } else if std::any::TypeId::of::<T13>() == tid {
+            Some(&self.slots.13)
+        } else if std::any::TypeId::of::<T14>() == tid {
+            Some(&self.slots.14)
+        } else if std::any::TypeId::of::<T15>() == tid {
+            Some(&self.slots.15)
+        } else {
+            self.tail.lookup_bean(tid)
+        }
     }
 }
 

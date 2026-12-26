@@ -852,8 +852,7 @@ fn parse_name_attr(attr: &syn::Attribute) -> syn::Result<Option<String>> {
     }
 }
 
-use crate::codegen::controller_impl::type_to_openapi_str;
-use crate::util::type_utils::{is_option_type, unwrap_option_type};
+use crate::util::type_utils::{is_option_type, type_to_openapi_str, unwrap_option_type};
 
 /// Generate `ParamInfo` literal tokens for each parsed field.
 fn generate_param_infos(

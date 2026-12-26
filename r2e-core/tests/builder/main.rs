@@ -2,10 +2,6 @@
 //! materializes, pinned overrides, the prepared/served forms, and the `App`
 //! trait entry point.
 
-// Required by `hlist::superblock_graph_builds_above_150_beans` (>128 nested
-// `HCons` cells checked for auto traits `Send`/`Sync`).
-#![recursion_limit = "256"]
-
 #[path = "../support/mod.rs"]
 mod support;
 

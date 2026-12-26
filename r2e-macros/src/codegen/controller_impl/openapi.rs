@@ -4,7 +4,9 @@ use quote::{format_ident, quote};
 use crate::codegen::{decorators, handlers};
 use crate::parsing::routes_parsing::RoutesImplDef;
 use crate::util::crate_path::r2e_core_path;
-use crate::util::type_utils::{type_last_segment_is, unwrap_option_type, unwrap_result_type};
+use crate::util::type_utils::{
+    type_last_segment_is, type_to_openapi_str, unwrap_option_type, unwrap_result_type,
+};
 
 pub(super) fn generate_route_metadata(
     def: &RoutesImplDef,
@@ -414,23 +416,6 @@ fn unwrap_extractor_inner(ty: &syn::Type) -> syn::Type {
                     }
         }
     ty.clone()
-}
-
-/// Map a syn::Type to an OpenAPI type string by inspecting the last path segment.
-/// Shared with the `FromMultipart` derive so path params and multipart text
-/// fields classify primitives identically.
-pub(crate) fn type_to_openapi_str(ty: &syn::Type) -> &'static str {
-    if let syn::Type::Path(type_path) = ty
-        && let Some(segment) = type_path.path.segments.last() {
-            return match segment.ident.to_string().as_str() {
-                "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64"
-                | "i128" | "isize" => "integer",
-                "f32" | "f64" => "number",
-                "bool" => "boolean",
-                _ => "string",
-            };
-        }
-    "string"
 }
 
 /// Whether a route path contains an axum `{*wildcard}` segment. Such paths

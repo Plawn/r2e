@@ -10,9 +10,10 @@ use crate::parsing::routes_parsing::RoutesImplDef;
 use crate::util::crate_path::r2e_core_path;
 
 
+#[cfg(feature = "openapi")]
 mod openapi;
 
-pub(crate) use openapi::type_to_openapi_str;
+#[cfg(feature = "openapi")]
 use openapi::{generate_route_metadata, generate_sse_route_metadata, generate_ws_route_metadata};
 /// Generate the `Controller<State>` trait implementation.
 pub fn generate_controller_impl(def: &RoutesImplDef) -> TokenStream {
@@ -42,9 +43,29 @@ pub fn generate_controller_impl(def: &RoutesImplDef) -> TokenStream {
     let decorator_config_stmts = super::decorators::decorator_config_key_stmts(
         super::decorators::controller_site_exprs(def),
     );
-    let route_metadata_items = generate_route_metadata(def, name, &meta_mod);
-    let sse_metadata_items = generate_sse_route_metadata(def, name, &meta_mod);
-    let ws_metadata_items = generate_ws_route_metadata(def, name, &meta_mod);
+    #[cfg(feature = "openapi")]
+    let register_meta_fn = {
+        let route_metadata_items = generate_route_metadata(def, name, &meta_mod);
+        let sse_metadata_items = generate_sse_route_metadata(def, name, &meta_mod);
+        let ws_metadata_items = generate_ws_route_metadata(def, name, &meta_mod);
+        let mut stmts = Vec::new();
+        if !route_metadata_items.is_empty() {
+            stmts.push(quote! { __registry.extend(vec![#(#route_metadata_items),*]); });
+        }
+        if !sse_metadata_items.is_empty() {
+            stmts.push(quote! { __registry.extend(vec![#(#sse_metadata_items),*]); });
+        }
+        if !ws_metadata_items.is_empty() {
+            stmts.push(quote! { __registry.extend(vec![#(#ws_metadata_items),*]); });
+        }
+        quote! {
+            fn register_meta(__registry: &mut #krate::di::meta::MetaRegistry) {
+                #(#stmts)*
+            }
+        }
+    };
+    #[cfg(not(feature = "openapi"))]
+    let register_meta_fn = quote! {};
     // Off-request (transverse) wiring: ScheduledSource / EventSubscriber /
     // BeanDecoFill / PostConstruct impls (module scope) + the Controller method
     // overrides that delegate to them.
@@ -76,22 +97,6 @@ pub fn generate_controller_impl(def: &RoutesImplDef) -> TokenStream {
         }
     } else {
         quote! {}
-    };
-
-    // Only emit extend() calls for non-empty metadata lists to avoid
-    // type inference issues with empty vec![].
-    let register_meta_stmts = {
-        let mut stmts = Vec::new();
-        if !route_metadata_items.is_empty() {
-            stmts.push(quote! { __registry.extend(vec![#(#route_metadata_items),*]); });
-        }
-        if !sse_metadata_items.is_empty() {
-            stmts.push(quote! { __registry.extend(vec![#(#sse_metadata_items),*]); });
-        }
-        if !ws_metadata_items.is_empty() {
-            stmts.push(quote! { __registry.extend(vec![#(#ws_metadata_items),*]); });
-        }
-        stmts
     };
 
     // Controller-level (impl-level) decorator products (`#[intercept]`,
@@ -239,9 +244,7 @@ pub fn generate_controller_impl(def: &RoutesImplDef) -> TokenStream {
                 (#application_router_body)(__core, __ctx)
             }
 
-            fn register_meta(__registry: &mut #krate::di::meta::MetaRegistry) {
-                #(#register_meta_stmts)*
-            }
+            #register_meta_fn
 
             #transverse_fns
 

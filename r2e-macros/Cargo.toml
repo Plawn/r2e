@@ -15,11 +15,12 @@ description = "Procedural macros for R2E framework - Controller derive and route
 proc-macro = true
 
 [features]
-default = ["scheduler", "grpc", "mcp", "multipart"]
+default = ["scheduler", "grpc", "mcp", "multipart", "openapi"]
 scheduler = ["dep:cron"]
 grpc = []
 mcp = []
 multipart = []
+openapi = []
 
 [dependencies]
 syn = {workspace = true}

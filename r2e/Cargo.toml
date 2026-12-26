@@ -59,7 +59,7 @@ executor = ["dep:r2e-executor"]
 cache = ["dep:r2e-cache"]
 rate-limit = ["dep:r2e-rate-limit"]
 oidc = ["dep:r2e-oidc"]
-openapi = ["dep:r2e-openapi"]
+openapi = ["dep:r2e-openapi", "r2e-macros/openapi"]
 prometheus = ["dep:r2e-prometheus"]
 # HTTP request metrics through the `metrics` facade instead of the `prometheus`
 # crate: `MetricsFacade` installs only the tracking layer, the application owns

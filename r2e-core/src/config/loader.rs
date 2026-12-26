@@ -71,20 +71,28 @@ pub(crate) fn load_yaml_file(path: &Path, _out: &mut Flat) -> Result<(), ConfigE
 /// Parse a YAML string and flatten it into `out`.
 #[cfg(feature = "yaml")]
 pub(crate) fn load_yaml_str(content: &str, out: &mut Flat) -> Result<(), ConfigError> {
-    let yaml: serde_yaml::Value =
-        serde_yaml::from_str(content).map_err(|e| ConfigError::Load(e.to_string()))?;
-    flatten_yaml("", &mut Vec::new(), &yaml, out);
+    let docs = yaml_rust2::YamlLoader::load_from_str(content)
+        .map_err(|e| ConfigError::Load(e.to_string()))?;
+    if docs.len() > 1 {
+        return Err(ConfigError::Load(
+            "YAML config contains more than one document".to_string(),
+        ));
+    }
+    if let Some(doc) = docs.first() {
+        flatten_yaml("", &mut Vec::new(), doc, out);
+    }
     Ok(())
 }
 
 /// The text of a YAML mapping key. Scalars keep their YAML spelling (`200`,
 /// `true`), so an unquoted numeric key reads like the quoted one.
 #[cfg(feature = "yaml")]
-pub(crate) fn mapping_key(key: &serde_yaml::Value) -> String {
+pub(crate) fn mapping_key(key: &yaml_rust2::Yaml) -> String {
     match key {
-        serde_yaml::Value::String(s) => s.clone(),
-        serde_yaml::Value::Number(n) => n.to_string(),
-        serde_yaml::Value::Bool(b) => b.to_string(),
+        yaml_rust2::Yaml::String(s) | yaml_rust2::Yaml::Real(s) => s.clone(),
+        yaml_rust2::Yaml::Integer(i) => i.to_string(),
+        yaml_rust2::Yaml::Boolean(b) => b.to_string(),
+        yaml_rust2::Yaml::Null => "null".to_string(),
         other => format!("{other:?}"),
     }
 }
@@ -95,9 +103,14 @@ pub(crate) fn mapping_key(key: &serde_yaml::Value) -> String {
 /// (`key.0`, `key.1`, …) for env var compat. An empty mapping is stored as an
 /// empty `Map` at its own key, so it does not vanish from the rebuilt tree.
 #[cfg(feature = "yaml")]
-fn flatten_yaml(prefix: &str, path: &mut Vec<Segment>, value: &serde_yaml::Value, out: &mut Flat) {
+fn flatten_yaml(
+    prefix: &str,
+    path: &mut Vec<Segment>,
+    value: &yaml_rust2::Yaml,
+    out: &mut Flat,
+) {
     match value {
-        serde_yaml::Value::Mapping(map) => {
+        yaml_rust2::Yaml::Hash(map) => {
             if map.is_empty() && !prefix.is_empty() {
                 out.insert(prefix, path, ConfigValue::Map(HashMap::new()));
             }
@@ -105,7 +118,7 @@ fn flatten_yaml(prefix: &str, path: &mut Vec<Segment>, value: &serde_yaml::Value
                 flatten_child(prefix, path, mapping_key(k), true, v, out);
             }
         }
-        serde_yaml::Value::Sequence(seq) => {
+        yaml_rust2::Yaml::Array(seq) => {
             if !prefix.is_empty() {
                 out.insert(
                     prefix,
@@ -131,7 +144,7 @@ fn flatten_child(
     path: &mut Vec<Segment>,
     text: String,
     key: bool,
-    value: &serde_yaml::Value,
+    value: &yaml_rust2::Yaml,
     out: &mut Flat,
 ) {
     let full_key = if prefix.is_empty() {

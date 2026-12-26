@@ -322,3 +322,45 @@ fn arc_state_delegates_bean_lookup() {
     assert!(state.lookup_bean(std::any::TypeId::of::<Alpha>()).is_some());
     assert_eq!(state.bean::<u8>(), None);
 }
+
+#[test]
+fn hblock_preserves_unified_witness_for_contains_and_has_bean() {
+    use r2e_core::type_list::{Contains, HBlock};
+
+    fn check<S, T, I>()
+    where
+        S: Contains<T, I> + HasBean<T, I>,
+    {
+    }
+
+    type Block = HBlock<
+        (
+            u8, u16, u32, u64, u128, usize, i8, i16, i32, i64, i128, isize, f32, f64, bool, char,
+        ),
+        HCons<Alpha, HNil>,
+    >;
+    type State = BeanState<Block>;
+
+    check::<State, u8, _>();
+    check::<State, i32, _>();
+    check::<State, char, _>();
+    check::<State, Alpha, _>();
+
+    let state = BeanState::new(HBlock {
+        slots: (
+            1u8, 2u16, 3u32, 4u64, 5u128, 6usize, -1i8, -2i16, -3i32, -4i64, -5i128, -6isize,
+            1.5f32, 2.5f64, true, 'z',
+        ),
+        tail: HCons {
+            head: Alpha(99),
+            tail: HNil,
+        },
+    });
+    assert_eq!(state.get::<u8>(), 1);
+    assert_eq!(state.get::<i32>(), -3);
+    assert_eq!(state.get::<char>(), 'z');
+    assert_eq!(state.get::<Alpha>(), Alpha(99));
+    assert_eq!(state.bean::<f64>(), Some(2.5f64));
+    assert_eq!(state.bean::<Alpha>(), Some(Alpha(99)));
+    assert_eq!(state.bean::<Beta>(), None);
+}

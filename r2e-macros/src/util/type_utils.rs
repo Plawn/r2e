@@ -6,6 +6,24 @@ pub fn is_option_type(ty: &Type) -> bool {
     unwrap_option_type(ty).is_some()
 }
 
+/// Map a `syn::Type` to an OpenAPI primitive type string by inspecting the last
+/// path segment. Shared between OpenAPI route metadata, `FromMultipart`, and
+/// `Params` derives so every surface classifies primitives identically.
+pub(crate) fn type_to_openapi_str(ty: &Type) -> &'static str {
+    if let Type::Path(type_path) = ty
+        && let Some(segment) = type_path.path.segments.last()
+    {
+        return match segment.ident.to_string().as_str() {
+            "u8" | "u16" | "u32" | "u64" | "u128" | "usize" | "i8" | "i16" | "i32" | "i64"
+            | "i128" | "isize" => "integer",
+            "f32" | "f64" => "number",
+            "bool" => "boolean",
+            _ => "string",
+        };
+    }
+    "string"
+}
+
 /// Check whether `ty` is a path type whose last segment ident equals `name`.
 ///
 /// Matches `Name`, `a::b::Name`, `Name<T>`, etc. — but not `NotName`, `NameExt`,
