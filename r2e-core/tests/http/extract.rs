@@ -102,3 +102,76 @@ fn request_head_exposes_the_path_and_the_query_string() {
     let head = RequestHead { uri: &bare, ..head };
     assert_eq!(head.query_string(), None);
 }
+
+#[r2e_core::test]
+async fn stateless_and_stateful_extraction_probes_dispatch_correctly() {
+    use r2e_core::http::extract::{FromRequestParts, Request};
+    use r2e_core::http::{Body, Json};
+    use r2e_core::type_list::BeanLookup;
+    use r2e_core::web::extract::{
+        ExtractBodyPartsStateless as _, ExtractBodyProbe, ExtractBodyStateless as _,
+        ExtractBodyWithState as _, ExtractPartsProbe, ExtractPartsStateless as _,
+        ExtractPartsWithState as _,
+    };
+
+    #[derive(Clone)]
+    struct SecretTag(&'static str);
+
+    struct NeedsState(&'static str);
+    impl<S: Send + Sync + BeanLookup> FromRequestParts<S> for NeedsState {
+        type Rejection = Infallible;
+        async fn from_request_parts(_parts: &mut Parts, state: &S) -> Result<Self, Infallible> {
+            Ok(NeedsState(state.bean_ref::<SecretTag>().unwrap().0))
+        }
+    }
+
+    let state = HCons {
+        head: SecretTag("from-state"),
+        tail: HNil,
+    };
+
+    // 1. Stateless parts extractor (`Query`) hits `ExtractPartsStateless`.
+    let req = Request::builder().uri("/?k=v").body(Body::empty()).unwrap();
+    let (mut parts, _) = req.into_parts();
+    let Query(map): Query<HashMap<String, String>> =
+        (&ExtractPartsProbe::<Query<HashMap<String, String>>>::new())
+            .extract(&mut parts, &state)
+            .await
+            .unwrap();
+    assert_eq!(map.get("k").map(String::as_str), Some("v"));
+
+    // 2. Stateful parts extractor (`NeedsState`) falls back to `ExtractPartsWithState`.
+    let tag: NeedsState = (&ExtractPartsProbe::<NeedsState>::new())
+        .extract(&mut parts, &state)
+        .await
+        .unwrap();
+    assert_eq!(tag.0, "from-state");
+
+    // 3. Stateless body extractor (`Json`) hits `ExtractBodyStateless` (tier 1).
+    let req = Request::builder()
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"a":1}"#))
+        .unwrap();
+    let Json(val): Json<serde_json::Value> = (&&ExtractBodyProbe::<Json<serde_json::Value>>::new())
+        .extract(req, &state)
+        .await
+        .unwrap();
+    assert_eq!(val["a"], 1);
+
+    // 4. Stateless parts extractor in trailing body position (`Query`) hits tier 2.
+    let req = Request::builder().uri("/?x=42").body(Body::empty()).unwrap();
+    let Query(q): Query<HashMap<String, String>> =
+        (&&ExtractBodyProbe::<Query<HashMap<String, String>>>::new())
+            .extract(req, &state)
+            .await
+            .unwrap();
+    assert_eq!(q.get("x").map(String::as_str), Some("42"));
+
+    // 5. Stateful extractor in trailing body position (`NeedsState`) hits tier 3.
+    let req = Request::builder().uri("/").body(Body::empty()).unwrap();
+    let tag2: NeedsState = (&&ExtractBodyProbe::<NeedsState>::new())
+        .extract(req, &state)
+        .await
+        .unwrap();
+    assert_eq!(tag2.0, "from-state");
+}
