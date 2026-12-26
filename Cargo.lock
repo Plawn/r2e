@@ -6209,6 +6209,8 @@ dependencies = [
  "http",
  "http-body",
  "http-body-util",
+ "hyper",
+ "hyper-util",
  "quinn",
  "r2e-rt",
  "rcgen",
