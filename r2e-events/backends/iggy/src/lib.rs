@@ -38,6 +38,7 @@
 //!   point-to-point request-reply.
 //! - One event type per topic (determined by first `subscribe` call).
 
+mod batcher;
 mod builder;
 mod bus;
 mod config;
@@ -49,6 +50,8 @@ mod topic;
 
 pub use builder::IggyEventBusBuilder;
 pub use bus::IggyEventBus;
+#[doc(hidden)]
+pub use batcher::{run_batcher, BatchKey, PendingItem};
 #[doc(hidden)]
 pub use bus::{headers_from_pairs, reply_headers_from_message};
 pub use config::{IggyConfig, IggyConfigBuilder, Transport};

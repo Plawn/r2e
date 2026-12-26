@@ -191,4 +191,63 @@ mod challenge {
             Some("Bearer")
         );
     }
+
+    #[r2e_core::test]
+    async fn authenticated_user_extractor_uses_token_cache_and_shared_helper_avoids_clone() {
+        use jsonwebtoken::{Algorithm, DecodingKey, EncodingKey, Header};
+        use r2e_security::{extract_jwt_claims_shared, TokenCacheConfig};
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let secret = b"extractor-token-cache-secret-32-bytes!";
+        let config = SecurityConfig::new("http://unused", "test-iss", "test-aud")
+            .with_allowed_algorithm(Algorithm::HS256)
+            .with_token_cache(TokenCacheConfig::new(Duration::from_secs(60), 64));
+        let validator = Arc::new(JwtClaimsValidator::new_with_static_key(
+            DecodingKey::from_secret(secret),
+            config,
+        ));
+        let st: State = HCons {
+            head: validator.clone(),
+            tail: HNil,
+        };
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let token = jsonwebtoken::encode(
+            &Header::new(Algorithm::HS256),
+            &serde_json::json!({
+                "sub": "alice",
+                "iss": "test-iss",
+                "aud": "test-aud",
+                "exp": now + 3600,
+                "roles": ["admin"],
+            }),
+            &EncodingKey::from_secret(secret),
+        )
+        .unwrap();
+        let auth = format!("Bearer {token}");
+
+        // Extracting `AuthenticatedUser` must populate and reuse the token cache.
+        assert_eq!(validator.token_cache_len(), 0);
+        let user =
+            <AuthenticatedUser as FromRequestPartsVia<State, Marker>>::from_request_parts_via(
+                &mut parts(Some(&auth)),
+                &st,
+            )
+            .await
+            .unwrap();
+        assert_eq!(user.sub, "alice");
+        assert_eq!(validator.token_cache_len(), 1);
+
+        // `extract_jwt_claims_shared` returns the exact same cached Arc on hits.
+        let first = extract_jwt_claims_shared(&parts(Some(&auth)), &st)
+            .await
+            .unwrap();
+        let second = extract_jwt_claims_shared(&parts(Some(&auth)), &st)
+            .await
+            .unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+    }
 }

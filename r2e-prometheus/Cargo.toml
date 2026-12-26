@@ -20,6 +20,7 @@ metrics-facade = ["dep:metrics"]
 
 [dependencies]
 r2e-core = {workspace = true}
+dashmap = {workspace = true}
 prometheus = {workspace = true}
 tracing = {workspace = true}
 tower = {workspace = true}

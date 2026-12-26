@@ -255,6 +255,182 @@ fn plain_message_has_no_reply_headers() {
     assert!(reply_headers_from_message(&msg).is_none());
 }
 
+// ── Producer batcher ─────────────────────────────────────────────────
+
+#[r2e_core::test]
+async fn batcher_coalesces_same_topic_and_partition_key() {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use r2e_core::rt;
+    use r2e_events_iggy::{run_batcher, BatchKey, PendingItem};
+
+    let sent: Arc<Mutex<Vec<(String, Vec<u32>)>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent_clone = sent.clone();
+
+    let (tx, rx) = rt::sync::mpsc::channel(64);
+    let task = rt::spawn(run_batcher(
+        rx,
+        16,
+        Duration::from_millis(50),
+        move |target: String, msgs: Vec<u32>| {
+            let sent = sent_clone.clone();
+            async move {
+                sent.lock().unwrap().push((target, msgs));
+                Ok(())
+            }
+        },
+    ));
+
+    let mut receipts = Vec::new();
+    for (topic, pk, id) in [
+        ("orders", Some("p1"), 1),
+        ("orders", Some("p1"), 2),
+        ("orders", Some("p2"), 3),
+        ("users", None, 4),
+        ("orders", Some("p1"), 5),
+        ("users", None, 6),
+    ] {
+        let (rtx, rrx) = rt::sync::oneshot::channel();
+        let target = format!("{topic}:{}", pk.unwrap_or("*"));
+        tx.send(PendingItem {
+            key: BatchKey {
+                topic: Arc::from(topic),
+                partition_key: pk.map(str::to_owned),
+            },
+            target,
+            message: id,
+            receipt: rtx,
+        })
+        .await
+        .unwrap();
+        receipts.push(rrx);
+    }
+
+    // Closing the sender triggers immediate drain & flush without waiting for linger.
+    drop(tx);
+    task.await.unwrap();
+
+    for rx in receipts {
+        rx.await.unwrap().expect("receipt ok");
+    }
+
+    let batches = sent.lock().unwrap().clone();
+    assert_eq!(
+        batches,
+        vec![
+            ("orders:p1".to_string(), vec![1, 2, 5]),
+            ("orders:p2".to_string(), vec![3]),
+            ("users:*".to_string(), vec![4, 6]),
+        ]
+    );
+}
+
+#[r2e_core::test]
+async fn batcher_flushes_immediately_when_max_batch_size_reached() {
+    use std::sync::{Arc, Mutex};
+    use std::time::{Duration, Instant};
+
+    use r2e_core::rt;
+    use r2e_events_iggy::{run_batcher, BatchKey, PendingItem};
+
+    let sent: Arc<Mutex<Vec<Vec<u32>>>> = Arc::new(Mutex::new(Vec::new()));
+    let sent_clone = sent.clone();
+
+    let (tx, rx) = rt::sync::mpsc::channel(64);
+    // Deliberately long linger (5s): reaching max_batch_size=4 must flush right away.
+    let task = rt::spawn(run_batcher(
+        rx,
+        4,
+        Duration::from_secs(5),
+        move |_target: (), msgs: Vec<u32>| {
+            let sent = sent_clone.clone();
+            async move {
+                sent.lock().unwrap().push(msgs);
+                Ok(())
+            }
+        },
+    ));
+
+    let start = Instant::now();
+    let mut receipts = Vec::new();
+    for id in 0..4u32 {
+        let (rtx, rrx) = rt::sync::oneshot::channel();
+        tx.send(PendingItem {
+            key: BatchKey {
+                topic: Arc::from("events"),
+                partition_key: None,
+            },
+            target: (),
+            message: id,
+            receipt: rtx,
+        })
+        .await
+        .unwrap();
+        receipts.push(rrx);
+    }
+
+    for rx in receipts {
+        rx.await.unwrap().expect("receipt ok");
+    }
+    assert!(
+        start.elapsed() < Duration::from_secs(1),
+        "batch should flush immediately once full without waiting for linger"
+    );
+
+    drop(tx);
+    task.await.unwrap();
+    assert_eq!(*sent.lock().unwrap(), vec![vec![0, 1, 2, 3]]);
+}
+
+#[r2e_core::test]
+async fn batcher_propagates_send_error_to_all_receipts_in_group() {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use r2e_core::rt;
+    use r2e_events::EventBusError;
+    use r2e_events_iggy::{run_batcher, BatchKey, PendingItem};
+
+    let (tx, rx) = rt::sync::mpsc::channel(16);
+    let task = rt::spawn(run_batcher(
+        rx,
+        8,
+        Duration::from_millis(5),
+        |_target: (), _msgs: Vec<u32>| async move {
+            Err(EventBusError::Connection("broker down".into()))
+        },
+    ));
+
+    let mut receipts = Vec::new();
+    for id in 0..3u32 {
+        let (rtx, rrx) = rt::sync::oneshot::channel();
+        tx.send(PendingItem {
+            key: BatchKey {
+                topic: Arc::from("events"),
+                partition_key: None,
+            },
+            target: (),
+            message: id,
+            receipt: rtx,
+        })
+        .await
+        .unwrap();
+        receipts.push(rrx);
+    }
+
+    drop(tx);
+    task.await.unwrap();
+
+    for rx in receipts {
+        let err = rx.await.unwrap().expect_err("expected error");
+        assert!(
+            matches!(err, EventBusError::Connection(ref msg) if msg == "broker down"),
+            "unexpected error: {err:?}"
+        );
+    }
+}
+
 #[cfg(feature = "integration")]
 #[tokio::test(flavor = "multi_thread")]
 async fn live_broker_request_reply_roundtrip() {

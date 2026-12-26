@@ -1,10 +1,64 @@
+use dashmap::DashMap;
 use prometheus::{
-    exponential_buckets, histogram_opts, opts, Encoder, HistogramVec, IntCounterVec, IntGauge,
-    Registry, TextEncoder,
+    exponential_buckets, histogram_opts, opts, Encoder, Histogram, HistogramVec, IntCounter,
+    IntCounterVec, IntGauge, Registry, TextEncoder,
 };
 use std::sync::OnceLock;
 
 static METRICS: OnceLock<Metrics> = OnceLock::new();
+static SERIES_CACHE: OnceLock<SeriesCache> = OnceLock::new();
+
+/// Maximum number of distinct label-tuples cached per metric family.
+///
+/// Route labels are already bounded by the registered route set, but direct
+/// callers of [`record_request`] can pass arbitrary paths; capping the cache
+/// keeps memory strictly bounded while still falling through to Prometheus.
+const MAX_CACHED_SERIES: usize = 4096;
+
+struct SeriesCache {
+    totals: DashMap<Box<str>, IntCounter>,
+    durations: DashMap<Box<str>, Histogram>,
+}
+
+impl SeriesCache {
+    fn new() -> Self {
+        Self {
+            totals: DashMap::new(),
+            durations: DashMap::new(),
+        }
+    }
+}
+
+fn series_cache() -> &'static SeriesCache {
+    SERIES_CACHE.get_or_init(SeriesCache::new)
+}
+
+/// Stack-allocated key formatter for zero-allocation steady-state lookups.
+/// Returns `Some(len)` when the formatted key fits in `buf`.
+fn format_two(buf: &mut [u8; 256], a: &str, b: &str) -> Option<usize> {
+    let total = a.len().checked_add(1)?.checked_add(b.len())?;
+    if total > buf.len() {
+        return None;
+    }
+    buf[..a.len()].copy_from_slice(a.as_bytes());
+    buf[a.len()] = 0;
+    buf[a.len() + 1..total].copy_from_slice(b.as_bytes());
+    Some(total)
+}
+
+fn format_three(buf: &mut [u8; 256], a: &str, b: &str, c: &str) -> Option<usize> {
+    let ab = a.len().checked_add(1)?.checked_add(b.len())?;
+    let total = ab.checked_add(1)?.checked_add(c.len())?;
+    if total > buf.len() {
+        return None;
+    }
+    buf[..a.len()].copy_from_slice(a.as_bytes());
+    buf[a.len()] = 0;
+    buf[a.len() + 1..ab].copy_from_slice(b.as_bytes());
+    buf[ab] = 0;
+    buf[ab + 1..total].copy_from_slice(c.as_bytes());
+    Some(total)
+}
 
 /// Global metrics instance.
 pub struct Metrics {
@@ -145,15 +199,56 @@ fn status_label(status: u16, buf: &mut [u8; 5]) -> &str {
 }
 
 /// Record an HTTP request.
+///
+/// Resolved `IntCounter` / `Histogram` handles are cached per `(method, path, status)`
+/// and `(method, path)` in a bounded sharded map so steady-state requests avoid
+/// the `prometheus` crate's global `RwLock` + label-vector hashing on every hit
+/// with zero heap allocation.
 pub fn record_request(method: &str, path: &str, status: u16, duration_secs: f64) {
     let m = metrics();
+    let cache = series_cache();
     let mut status_buf = [0u8; 5];
-    m.http_requests_total
-        .with_label_values(&[method, path, status_label(status, &mut status_buf)])
-        .inc();
-    m.http_request_duration_seconds
-        .with_label_values(&[method, path])
-        .observe(duration_secs);
+    let status_str = status_label(status, &mut status_buf);
+
+    let mut key_buf = [0u8; 256];
+    if let Some(len) = format_three(&mut key_buf, method, path, status_str) {
+        // SAFETY: `method`, `path`, `status_str` are valid UTF-8 and `\0` is ASCII.
+        let key = std::str::from_utf8(&key_buf[..len]).expect("UTF-8 segments + NUL");
+        if let Some(counter) = cache.totals.get(key) {
+            counter.inc();
+        } else {
+            let counter = m
+                .http_requests_total
+                .with_label_values(&[method, path, status_str]);
+            counter.inc();
+            if cache.totals.len() < MAX_CACHED_SERIES {
+                cache.totals.insert(Box::<str>::from(key), counter);
+            }
+        }
+    } else {
+        m.http_requests_total
+            .with_label_values(&[method, path, status_str])
+            .inc();
+    }
+
+    if let Some(len) = format_two(&mut key_buf, method, path) {
+        let key = std::str::from_utf8(&key_buf[..len]).expect("UTF-8 segments + NUL");
+        if let Some(hist) = cache.durations.get(key) {
+            hist.observe(duration_secs);
+        } else {
+            let hist = m
+                .http_request_duration_seconds
+                .with_label_values(&[method, path]);
+            hist.observe(duration_secs);
+            if cache.durations.len() < MAX_CACHED_SERIES {
+                cache.durations.insert(Box::<str>::from(key), hist);
+            }
+        }
+    } else {
+        m.http_request_duration_seconds
+            .with_label_values(&[method, path])
+            .observe(duration_secs);
+    }
 }
 
 /// Increment in-flight requests counter.

@@ -6,6 +6,7 @@ use r2e_core::rt::CancelToken;
 
 use r2e_events::backend::{BackendState, PendingRequests};
 
+use crate::batcher::BatcherSlot;
 use crate::config::IggyConfig;
 
 /// Shared inner state for `IggyEventBus`, behind an `Arc`.
@@ -34,6 +35,8 @@ pub(crate) struct IggyInner {
     pub request_cancel: CancelToken,
     /// Cancellation tokens for the request-reply poller tasks.
     pub rr_cancels: Mutex<RequestReplyCancels>,
+    /// Lazily-started producer batcher for `emit_nowait` / `emit_nowait_with`.
+    pub batcher: Mutex<BatcherSlot>,
 }
 
 /// Cancellation handles for the request-reply pollers.

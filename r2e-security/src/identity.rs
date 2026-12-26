@@ -86,15 +86,24 @@ macro_rules! impl_claims_identity_extractor {
     ($identity:ty $(,)?) => {
         $crate::impl_claims_identity_extractor!(
             @impl $identity,
-            $crate::__macro_support::StandardClaims
+            $crate::__macro_support::StandardClaims,
+            extract_jwt_claims
         );
     };
 
     ($identity:ty, claims = $claims:ty $(,)?) => {
-        $crate::impl_claims_identity_extractor!(@impl $identity, $claims);
+        $crate::impl_claims_identity_extractor!(@impl $identity, $claims, extract_jwt_claims_as);
     };
 
-    (@impl $identity:ty, $claims:ty) => {
+    (@extract extract_jwt_claims, $s:ty, $i:ty, $claims:ty, $parts:expr, $state:expr) => {
+        $crate::extract_jwt_claims::<$s, $i>($parts, $state).await?
+    };
+
+    (@extract extract_jwt_claims_as, $s:ty, $i:ty, $claims:ty, $parts:expr, $state:expr) => {
+        $crate::extract_jwt_claims_as::<$s, $i, $claims>($parts, $state).await?
+    };
+
+    (@impl $identity:ty, $claims:ty, $extractor:ident) => {
         impl<S, I>
             $crate::__macro_support::FromRequestPartsVia<S, $crate::__macro_support::ViaBean<I>>
             for $identity
@@ -112,7 +121,9 @@ macro_rules! impl_claims_identity_extractor {
                 parts: &mut $crate::__macro_support::http::header::Parts,
                 state: &S,
             ) -> Result<Self, Self::Rejection> {
-                let claims = $crate::extract_jwt_claims_as::<S, I, $claims>(parts, state).await?;
+                let claims = $crate::impl_claims_identity_extractor!(
+                    @extract $extractor, S, I, $claims, parts, state
+                );
                 <$identity as $crate::FromValidatedJwtClaims<S, $claims>>::from_jwt_claims(
                     claims, state,
                 )
@@ -147,7 +158,9 @@ macro_rules! impl_claims_identity_extractor {
                     return Ok(None);
                 }
 
-                let claims = $crate::extract_jwt_claims_as::<S, I, $claims>(parts, state).await?;
+                let claims = $crate::impl_claims_identity_extractor!(
+                    @extract $extractor, S, I, $claims, parts, state
+                );
                 let identity =
                     <$identity as $crate::FromValidatedJwtClaims<S, $claims>>::from_jwt_claims(
                         claims, state,

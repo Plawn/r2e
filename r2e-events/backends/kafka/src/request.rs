@@ -244,9 +244,7 @@ async fn run_responder_consumer_inner(
     };
     let _ = rt::timeout(COMPLETION_DRAIN_TIMEOUT, drain).await;
 
-    if let Err(e) = consumer.commit_consumer_state(CommitMode::Sync) {
-        tracing::debug!(topic = %topic_name, "responder final commit skipped: {e}");
-    }
+    crate::bus::commit_final_offsets_blocking(consumer, topic_name, "responder final commit").await;
 }
 
 /// Apply a single responder completion to the watermark tracker and store the
