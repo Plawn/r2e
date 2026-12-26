@@ -97,3 +97,93 @@ fn evict_expired_keeps_live_entries() {
     assert_eq!(cache.entry_count(), 2);
     assert_eq!(cache.get(&"a"), Some(1));
 }
+
+#[test]
+fn in_memory_store_sync_fast_paths_round_trip() {
+    let store = InMemoryStore::new();
+    assert_eq!(store.try_get_sync("missing"), Some(None));
+
+    assert!(store
+        .try_set_sync("users:1", Bytes::from_static(b"alice"), Duration::from_secs(60))
+        .is_ok());
+    assert!(store
+        .try_set_sync("posts:1", Bytes::from_static(b"hello"), Duration::from_secs(60))
+        .is_ok());
+    assert_eq!(
+        store.try_get_sync("users:1"),
+        Some(Some(Bytes::from_static(b"alice")))
+    );
+
+    // Updating an existing key works in place.
+    assert!(store
+        .try_set_sync("users:1", Bytes::from_static(b"alice-v2"), Duration::from_secs(60))
+        .is_ok());
+    assert_eq!(
+        store.try_get_sync("users:1"),
+        Some(Some(Bytes::from_static(b"alice-v2")))
+    );
+
+    assert!(store.try_remove_by_prefix_sync("users:"));
+    assert_eq!(store.try_get_sync("users:1"), Some(None));
+    assert_eq!(
+        store.try_get_sync("posts:1"),
+        Some(Some(Bytes::from_static(b"hello")))
+    );
+
+    assert!(store.try_remove_sync("posts:1"));
+    assert_eq!(store.try_get_sync("posts:1"), Some(None));
+}
+
+#[test]
+fn in_memory_store_enforces_max_entries_bound() {
+    let store = InMemoryStore::with_max_entries(4);
+    for i in 0..20 {
+        let key = format!("k-{i}");
+        assert!(store
+            .try_set_sync(&key, Bytes::from(key.clone()), Duration::from_secs(60))
+            .is_ok());
+        assert!(
+            store.entry_count() <= 4,
+            "store size {} exceeded max_entries 4",
+            store.entry_count()
+        );
+    }
+}
+
+#[test]
+fn in_memory_store_evicts_expired_before_live_on_capacity() {
+    let store = InMemoryStore::with_max_entries(2);
+    // Insert two already-expired entries (TTL = 0).
+    assert!(store
+        .try_set_sync("exp1", Bytes::from_static(b"1"), Duration::ZERO)
+        .is_ok());
+    assert!(store
+        .try_set_sync("exp2", Bytes::from_static(b"2"), Duration::ZERO)
+        .is_ok());
+    // Next insert should sweep the expired entries instead of evicting live ones.
+    assert!(store
+        .try_set_sync("live1", Bytes::from_static(b"a"), Duration::from_secs(60))
+        .is_ok());
+    assert!(store
+        .try_set_sync("live2", Bytes::from_static(b"b"), Duration::from_secs(60))
+        .is_ok());
+    assert_eq!(store.entry_count(), 2);
+    assert_eq!(
+        store.try_get_sync("live1"),
+        Some(Some(Bytes::from_static(b"a")))
+    );
+    assert_eq!(
+        store.try_get_sync("live2"),
+        Some(Some(Bytes::from_static(b"b")))
+    );
+}
+
+#[test]
+fn in_memory_store_zero_capacity_stores_nothing() {
+    let store = InMemoryStore::with_max_entries(0);
+    assert!(store
+        .try_set_sync("k", Bytes::from_static(b"v"), Duration::from_secs(60))
+        .is_ok());
+    assert_eq!(store.entry_count(), 0);
+    assert_eq!(store.try_get_sync("k"), Some(None));
+}

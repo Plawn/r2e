@@ -293,18 +293,27 @@ where
         let key = self.config.full_key(ctx.controller_name, ctx.method_name);
         let ttl = self.config.ttl;
         async move {
-            // Cache hit
-            if let Some(cached) = store.get(&key).await {
+            // Cache hit — use synchronous fast path when supported (avoids
+            // boxing a `Future` on every in-memory lookup).
+            let cached = match store.try_get_sync(&key) {
+                Some(hit) => hit,
+                None => store.get(&key).await,
+            };
+            if let Some(cached) = cached {
                 if let Some(val) = R::from_cache(&cached) {
                     return val;
                 }
                 // Deserialization failed — remove stale entry
-                store.remove(&key).await;
+                if !store.try_remove_sync(&key) {
+                    store.remove(&key).await;
+                }
             }
             // Cache miss
             let result = next().await;
             if let Some(bytes) = result.to_cache() {
-                store.set(&key, bytes, ttl).await;
+                if let Err(bytes) = store.try_set_sync(&key, bytes, ttl) {
+                    store.set(&key, bytes, ttl).await;
+                }
             }
             result
         }
@@ -368,7 +377,9 @@ impl<R: Send> Interceptor<R> for CacheInvalidateInterceptor {
         let prefix = std::sync::Arc::clone(&self.prefix);
         async move {
             let result = next().await;
-            store.remove_by_prefix(&prefix).await;
+            if !store.try_remove_by_prefix_sync(&prefix) {
+                store.remove_by_prefix(&prefix).await;
+            }
             result
         }
     }
