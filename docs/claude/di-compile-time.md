@@ -14,29 +14,28 @@ target is downstream `cargo check` with dependencies already compiled.
    the group is empty — `.when(cond, |b| b.plugin(Health))` needs the builder
    type to stay the same. Keep registering the runtime factory in the original
    call order.
-2. **Index the final provisions once at the type level.** In
-   `type_list/provision_index.rs`, `ProvisionIndex` maps eight adjacent
-   `TCons` cells to one block containing a tuple of eight types and the
-   index of the tail. Zero to seven trailing cells use their original list.
-   The two `Contains` implementations on a block either select a local
-   `Slot<N>` or continue to the next block with `Next<I>`. Keep the eight
-   `HasSlot<Bean, N>` implementations on the tuple alone. Putting them
-   on the block makes rustc match the entire remaining index for each
-   candidate. Each occurrence has its own witness, including duplicates.
+2. **Index the final provisions in two tiers at the type level.** In
+   `type_list/provision_index.rs`, `ProvisionIndex` maps 16 adjacent
+   `TCons` cells to one 16-slot `Block` (with 0–15 trailing cells kept as
+   their original list) and groups eight `Block`s into a 128-slot
+   `SuperBlock`. Slot lookup (`HasSlot` on the 16-tuple, `HasSuperSlot` on the
+   8-tuple of 16-tuples) runs on tuples alone so rustc never carries the
+   remaining index tail across candidate checks. Each occurrence still has its
+   own witness, including duplicates.
 3. **Check the completed graph.** Both `build_state` and `try_build_state`
    require `R: AllGroupsSatisfied<P::Index, W>`, which checks each group with
-   `AllSatisfied`. This permits forward references. The solver depth is the
-   number of registrations plus the widest group — with a flat list it was the
-   total number of dependency edges, which overflowed rustc's stack (SIGBUS)
-   between 1 500 and 1 900 edges.
-   Materialize the original `P` with `BuildHList`. Runtime sort, overrides,
-   hooks, and controller access continue to use the existing paths.
+   `AllSatisfied` (unrolled in 16-group strides). This permits forward
+   references. Materialize the original `P` with `BuildHList` (also unrolled
+   in 16-cell strides, without requiring `HCons: Clone` since `BeanState<L>`
+   wraps `Arc<L>`). Runtime sort, overrides, hooks, and controller access
+   continue to use the existing paths.
 4. **Check controller and service dependencies on the materialized state.**
-   `BeanState<L>` uses `L::Index` for `Contains`. For each eight-cell run of
-   `HCons`, a `StateBlock` reuses the tuple's `HasSlot` checks. It consumes
-   eight `There` steps in one obligation when searching the next block.
+   `BeanState<L>` uses `L::Index` for `Contains`. For each 16-cell run of
+   `HCons`, a `StateBlock` reuses the 16-tuple's `HasSlot` checks. It consumes
+   16 `There` steps in one obligation when searching the next block.
    The witnesses remain the same `Here` and `There<I>` used by `HasBean`.
-   Runtime access still reads the original HList. See the
+   Runtime access still reads the original HList (with `BeanLookup` unrolled
+   in 16-cell strides). See the
    [generic bounds and custom list migration](../migration/di-provision-index.md#controller-and-service-dependencies).
 
 ## Reproduce and verify
@@ -76,18 +75,29 @@ Each time is the median of three checks with dependencies already built.
 | 250 × 10 | 1.69 s | 1.52 s |
 | 500 × 5 | 5.39 s | 3.93 s |
 
+## CT-5: Two-tier 16×8 `ProvisionIndex` + 16-stride unrolling (2026-12-26)
+
+Medians of two checks on Linux (`scripts/bench-di-check.py --runs 2`,
+dependencies already compiled):
+
+| beans × deps | edges | 8-slot flat | 2-tier 16×8 + 16-stride | Delta |
+|---|---:|---:|---:|---:|
+| 100 × 5 | 485 | 0.60 s | **0.53 s** | -12% |
+| 100 × 10 | 945 | 0.71 s | **0.64 s** | -10% |
+| 250 × 5 | 1 235 | 1.90 s | **1.34 s** | -29% |
+| 250 × 10 | 2 445 | 2.39 s | **1.79 s** | -25% |
+| 500 × 5 | 2 485 | 6.84 s | **3.73 s** | **-45%** |
+| 500 × 10 | 4 945 | 8.63 s | **5.18 s** | **-40%** |
+
 ## What is left
 
 - The cost of checking **distinct required types** still grows superlinearly.
-  Compare graphs with similar edge counts, such as 250 × 10 and 500 × 5,
-  to distinguish this from the cost of emitting constructor arguments.
-- Wider blocks had little effect before tuple-local lookup. With `HasSlot`,
-  a 16-slot experiment improved the 500 × 5 case further, but would change
-  `ProvisionIndex::Index` and the inferred witnesses. Keep the eight-slot
-  shape for compatibility.
-- `recursion_limit` now depends on the number of provisions only (the HList
-  state), not on dependencies: the default 128 holds up to about 110 beans,
-  512 up to about 500.
+- With 16-stride unrolling of `BuildHList`, `AllGroupsSatisfied`, and
+  `BeanLookup` (and dropping the redundant `Clone` bound on
+  `BuildHList::Output`), trait recursion depth is now $N/16$ (and $N/128$ for
+  `SuperBlock` lookup). Auto-trait checking (`Send`/`Sync`) on the nested
+  `HCons` state still walks one cell per bean, so apps with >~125 beans still
+  need `#![recursion_limit = "256"]` (or `"512"` above ~250 beans).
 
 Run `cargo test -p r2e-core --test builder --test di` and
 `cargo test -p r2e-compile-tests --test compile_tests -- compile_fail`.

@@ -23,8 +23,9 @@
 //!
 //! At `build_state()`, [`AllGroupsSatisfied`] checks the requirement groups
 //! in `R` against the provisions in `P`. [`ProvisionIndex`] groups `P` into
-//! blocks of eight. At `register_controller()`, the controller's dependencies
-//! are checked against the materialized [`BeanState`] with the same grouping.
+//! two-tier blocks (16-slot blocks grouped into 128-slot superblocks). At
+//! `register_controller()`, the controller's dependencies are checked against
+//! the materialized [`BeanState`] using 16-slot blocks.
 //! In both cases [`AllSatisfied`] resolves one [`Contains`] bound per dependency.
 //!
 //! If a required type is missing, the compiler produces a clear error message
@@ -364,6 +365,65 @@ pub trait BeanLookup {
     }
 }
 
+macro_rules! hlist_ty {
+    ($head:ident => $tail:ty) => { HCons<$head, $tail> };
+    ($head:ident, $($rest:ident),+ => $tail:ty) => {
+        HCons<$head, hlist_ty!($($rest),+ => $tail)>
+    };
+}
+
+macro_rules! tlist_ty {
+    ($head:ident => $tail:ty) => { TCons<$head, $tail> };
+    ($head:ident, $($rest:ident),+ => $tail:ty) => {
+        TCons<$head, tlist_ty!($($rest),+ => $tail)>
+    };
+}
+
+macro_rules! lookup_fields {
+    ($self:expr, $tid:expr; $head:ident) => {
+        if std::any::TypeId::of::<$head>() == $tid {
+            Some(&$self.head)
+        } else {
+            None
+        }
+    };
+    ($self:expr, $tid:expr; $head:ident, $($rest:ident),+) => {
+        if std::any::TypeId::of::<$head>() == $tid {
+            Some(&$self.head)
+        } else {
+            lookup_fields!($self.tail, $tid; $($rest),+)
+        }
+    };
+    (@with_tail $self:expr, $tid:expr; $head:ident) => {
+        if std::any::TypeId::of::<$head>() == $tid {
+            Some(&$self.head)
+        } else {
+            $self.tail.lookup_bean($tid)
+        }
+    };
+    (@with_tail $self:expr, $tid:expr; $head:ident, $($rest:ident),+) => {
+        if std::any::TypeId::of::<$head>() == $tid {
+            Some(&$self.head)
+        } else {
+            lookup_fields!(@with_tail $self.tail, $tid; $($rest),+)
+        }
+    };
+}
+
+macro_rules! short_bean_lookup {
+    ($($T:ident),+) => {
+        impl<$($T: Send + Sync + 'static),+> BeanLookup for hlist_ty!($($T),+ => HNil) {
+            #[inline(always)]
+            fn lookup_bean(
+                &self,
+                tid: std::any::TypeId,
+            ) -> Option<&(dyn std::any::Any + Send + Sync)> {
+                lookup_fields!(self, tid; $($T),+)
+            }
+        }
+    };
+}
+
 impl BeanLookup for HNil {
     #[inline(always)]
     fn lookup_bean(&self, _tid: std::any::TypeId) -> Option<&(dyn std::any::Any + Send + Sync)> {
@@ -371,14 +431,46 @@ impl BeanLookup for HNil {
     }
 }
 
-impl<H: Send + Sync + 'static, T: BeanLookup> BeanLookup for HCons<H, T> {
+short_bean_lookup!(T0);
+short_bean_lookup!(T0, T1);
+short_bean_lookup!(T0, T1, T2);
+short_bean_lookup!(T0, T1, T2, T3);
+short_bean_lookup!(T0, T1, T2, T3, T4);
+short_bean_lookup!(T0, T1, T2, T3, T4, T5);
+short_bean_lookup!(T0, T1, T2, T3, T4, T5, T6);
+short_bean_lookup!(T0, T1, T2, T3, T4, T5, T6, T7);
+short_bean_lookup!(T0, T1, T2, T3, T4, T5, T6, T7, T8);
+short_bean_lookup!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9);
+short_bean_lookup!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10);
+short_bean_lookup!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11);
+short_bean_lookup!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12);
+short_bean_lookup!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13);
+short_bean_lookup!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14);
+
+impl<
+        T0: Send + Sync + 'static,
+        T1: Send + Sync + 'static,
+        T2: Send + Sync + 'static,
+        T3: Send + Sync + 'static,
+        T4: Send + Sync + 'static,
+        T5: Send + Sync + 'static,
+        T6: Send + Sync + 'static,
+        T7: Send + Sync + 'static,
+        T8: Send + Sync + 'static,
+        T9: Send + Sync + 'static,
+        T10: Send + Sync + 'static,
+        T11: Send + Sync + 'static,
+        T12: Send + Sync + 'static,
+        T13: Send + Sync + 'static,
+        T14: Send + Sync + 'static,
+        T15: Send + Sync + 'static,
+        Tail: BeanLookup,
+    > BeanLookup
+    for hlist_ty!(T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15 => Tail)
+{
     #[inline(always)]
     fn lookup_bean(&self, tid: std::any::TypeId) -> Option<&(dyn std::any::Any + Send + Sync)> {
-        if std::any::TypeId::of::<H>() == tid {
-            Some(&self.head)
-        } else {
-            self.tail.lookup_bean(tid)
-        }
+        lookup_fields!(@with_tail self, tid; T0, T1, T2, T3, T4, T5, T6, T7, T8, T9, T10, T11, T12, T13, T14, T15)
     }
 }
 
@@ -388,6 +480,7 @@ impl<L: BeanLookup> BeanLookup for BeanState<L> {
         self.0.lookup_bean(tid)
     }
 }
+
 
 // ── Type-level list concatenation ────────────────────────────────────────
 
@@ -477,12 +570,57 @@ impl<H, T, R> PushRequired<R> for TCons<H, T> {
 )]
 pub trait AllGroupsSatisfied<P, Indices> {}
 
+macro_rules! short_all_groups {
+    ($(($G:ident, $I:ident)),+) => {
+        impl<$($G, $I,)+ P> AllGroupsSatisfied<P, ($($I,)+)> for tlist_ty!($($G),+ => TNil)
+        where
+            $($G: AllSatisfied<P, $I>,)+
+        {}
+    };
+}
+
 impl<P> AllGroupsSatisfied<P, ()> for TNil {}
 
-impl<G, T, P, IG, IT> AllGroupsSatisfied<P, (IG, IT)> for TCons<G, T>
+short_all_groups!((G0, I0));
+short_all_groups!((G0, I0), (G1, I1));
+short_all_groups!((G0, I0), (G1, I1), (G2, I2));
+short_all_groups!((G0, I0), (G1, I1), (G2, I2), (G3, I3));
+short_all_groups!((G0, I0), (G1, I1), (G2, I2), (G3, I3), (G4, I4));
+short_all_groups!((G0, I0), (G1, I1), (G2, I2), (G3, I3), (G4, I4), (G5, I5));
+short_all_groups!((G0, I0), (G1, I1), (G2, I2), (G3, I3), (G4, I4), (G5, I5), (G6, I6));
+short_all_groups!((G0, I0), (G1, I1), (G2, I2), (G3, I3), (G4, I4), (G5, I5), (G6, I6), (G7, I7));
+short_all_groups!((G0, I0), (G1, I1), (G2, I2), (G3, I3), (G4, I4), (G5, I5), (G6, I6), (G7, I7), (G8, I8));
+short_all_groups!((G0, I0), (G1, I1), (G2, I2), (G3, I3), (G4, I4), (G5, I5), (G6, I6), (G7, I7), (G8, I8), (G9, I9));
+short_all_groups!((G0, I0), (G1, I1), (G2, I2), (G3, I3), (G4, I4), (G5, I5), (G6, I6), (G7, I7), (G8, I8), (G9, I9), (G10, I10));
+short_all_groups!((G0, I0), (G1, I1), (G2, I2), (G3, I3), (G4, I4), (G5, I5), (G6, I6), (G7, I7), (G8, I8), (G9, I9), (G10, I10), (G11, I11));
+short_all_groups!((G0, I0), (G1, I1), (G2, I2), (G3, I3), (G4, I4), (G5, I5), (G6, I6), (G7, I7), (G8, I8), (G9, I9), (G10, I10), (G11, I11), (G12, I12));
+short_all_groups!((G0, I0), (G1, I1), (G2, I2), (G3, I3), (G4, I4), (G5, I5), (G6, I6), (G7, I7), (G8, I8), (G9, I9), (G10, I10), (G11, I11), (G12, I12), (G13, I13));
+short_all_groups!((G0, I0), (G1, I1), (G2, I2), (G3, I3), (G4, I4), (G5, I5), (G6, I6), (G7, I7), (G8, I8), (G9, I9), (G10, I10), (G11, I11), (G12, I12), (G13, I13), (G14, I14));
+
+impl<
+        G0, G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11, G12, G13, G14, G15,
+        I0, I1, I2, I3, I4, I5, I6, I7, I8, I9, I10, I11, I12, I13, I14, I15,
+        Tail, P, IT,
+    > AllGroupsSatisfied<P, ((I0, I1, I2, I3, I4, I5, I6, I7, I8, I9, I10, I11, I12, I13, I14, I15), IT)>
+    for tlist_ty!(G0, G1, G2, G3, G4, G5, G6, G7, G8, G9, G10, G11, G12, G13, G14, G15 => Tail)
 where
-    G: AllSatisfied<P, IG>,
-    T: AllGroupsSatisfied<P, IT>,
+    G0: AllSatisfied<P, I0>,
+    G1: AllSatisfied<P, I1>,
+    G2: AllSatisfied<P, I2>,
+    G3: AllSatisfied<P, I3>,
+    G4: AllSatisfied<P, I4>,
+    G5: AllSatisfied<P, I5>,
+    G6: AllSatisfied<P, I6>,
+    G7: AllSatisfied<P, I7>,
+    G8: AllSatisfied<P, I8>,
+    G9: AllSatisfied<P, I9>,
+    G10: AllSatisfied<P, I10>,
+    G11: AllSatisfied<P, I11>,
+    G12: AllSatisfied<P, I12>,
+    G13: AllSatisfied<P, I13>,
+    G14: AllSatisfied<P, I14>,
+    G15: AllSatisfied<P, I15>,
+    Tail: AllGroupsSatisfied<P, IT>,
 {
 }
 

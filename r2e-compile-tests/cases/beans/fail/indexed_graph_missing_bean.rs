@@ -22,9 +22,17 @@ fn main() {
             .provide(0u16)
             .provide(0u32)
             .provide(0u64)
+            .provide(0u128)
+            .provide(0usize)
             .provide(0i8)
             .provide(0i16)
             .provide(0i32)
+            .provide(0i64)
+            .provide(0i128)
+            .provide(0isize)
+            .provide(0.0f32)
+            .provide(0.0f64)
+            .provide(false)
             .build_state()
             .await
     };

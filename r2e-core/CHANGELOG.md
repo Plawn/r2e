@@ -17,6 +17,13 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ### Breaking
 
+- `ProvisionIndex` (CT-5): widened to a two-tier 16×8 (128-slot `SuperBlock` over
+  16-slot `Block`) index for `TCons` provisions and 16-slot `StateBlock` for `HCons`
+  state, with 16-stride unrolling of `BuildHList`, `AllGroupsSatisfied`, and
+  `BeanLookup` (and `BuildHList::Output` no longer requires `Clone` since `BeanState<L>`
+  wraps `Arc<L>`). Fluent `AppBuilder` chains and `Here`/`There` state witnesses are
+  unaffected; generic code spelling `ProvisionIndex::Index` directly or wrapping a
+  non-`TNil`/`HNil`-terminated custom tail should follow `docs/migration/di-provision-index.md`.
 - Unified the two `ParamLocation` enums (`r2e_core::di::meta::ParamLocation` and
   `r2e_core::web::params::ParamLocation`) into a single type defined in
   `r2e_core::web::params` and re-exported at `r2e_core::di::meta::ParamLocation`

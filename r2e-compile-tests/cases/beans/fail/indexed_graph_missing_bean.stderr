@@ -1,13 +1,13 @@
-error[E0599]: the method `build_state` exists for struct `r2e::AppBuilder<NoState, TCons<i32, TCons<i16, TCons<i8, TCons<u64, TCons<u32, TCons<u16, TCons<u8, TCons<Consumer, TCons<ShutdownToken, TNil>>>>>>>>>, TCons<TCons<Missing, TNil>, TNil>>`, but its trait bounds were not satisfied
-  --> cases/beans/fail/indexed_graph_missing_bean.rs:28:14
+error[E0599]: the method `build_state` exists for struct `r2e::AppBuilder<NoState, TCons<bool, TCons<f64, TCons<f32, TCons<isize, TCons<i128, TCons<i64, TCons<i32, TCons<i16, TCons<i8, TCons<usize, TCons<u128, TCons<u64, TCons<u32, TCons<u16, TCons<u8, TCons<Consumer, TCons<ShutdownToken, TNil>>>>>>>>>>>>>>>>>, TCons<TCons<Missing, TNil>, TNil>>`, but its trait bounds were not satisfied
+  --> cases/beans/fail/indexed_graph_missing_bean.rs:36:14
    |
 19 | /         AppBuilder::new()
 20 | |             .register::<Consumer>()
 21 | |             .provide(0u8)
 22 | |             .provide(0u16)
 ...  |
-27 | |             .provide(0i32)
-28 | |             .build_state()
+35 | |             .provide(false)
+36 | |             .build_state()
    | |             -^^^^^^^^^^^ method cannot be called due to unsatisfied trait bounds
    | |_____________|
    |
@@ -18,4 +18,4 @@ error[E0599]: the method `build_state` exists for struct `r2e::AppBuilder<NoStat
    |   ----------------------------- doesn't satisfy `_: Contains<Missing, _>`
    |
    = note: the following trait bounds were not satisfied:
-           `type_list::provision_index::Block<(i32, i16, i8, u64, u32, u16, u8, Consumer), TCons<ShutdownToken, TNil>>: Contains<Missing, _>`
+           `type_list::provision_index::Block<(bool, f64, f32, isize, i128, i64, i32, i16, i8, usize, u128, u64, u32, u16, u8, Consumer), TCons<ShutdownToken, TNil>>: Contains<Missing, _>`
