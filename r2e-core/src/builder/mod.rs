@@ -213,15 +213,40 @@ fn resolve_profile(forced: Option<&str>, config: &crate::config::R2eConfig) -> S
 fn live_config_registry_for_cycle(
     config: &crate::config::R2eConfig,
     pinned_keys: std::collections::HashSet<String>,
+    secret_graph: crate::config::templates::SecretGraphData,
+    refresh_cooldown: Duration,
 ) -> crate::config::LiveConfigRegistry {
     #[cfg(feature = "dev-reload")]
     if crate::runtime::dev::hot_reload_loop_active() {
         let registry = crate::runtime::dev::carried_live_config_registry().unwrap_or_default();
-        registry.reseed(config, pinned_keys);
+        registry.reseed_with_secrets(config, pinned_keys, secret_graph, refresh_cooldown);
         crate::runtime::dev::carry_live_config_registry(&registry);
         return registry;
     }
-    crate::config::LiveConfigRegistry::from_config(config, pinned_keys)
+    crate::config::LiveConfigRegistry::from_config_with_secrets(
+        config,
+        pinned_keys,
+        secret_graph,
+        refresh_cooldown,
+    )
+}
+
+/// Deferred typed-config validation & registration closure stashed by
+/// `load_config::<C>()` and executed in Phase 2 (`try_build_state().await`)
+/// once async secret providers and `ConfigProvider::load` have completed.
+type ConfigFinalizer = Box<
+    dyn FnOnce(
+            &crate::config::R2eConfig,
+            &mut BeanRegistry,
+        ) -> Result<(), crate::beans::BeanError>
+        + Send,
+>;
+
+/// Phase-1 config snapshot held between `load_config::<C>()` (sync) and
+/// `try_build_state().await` (async Phase 2).
+struct PendingConfigLoad {
+    raw: crate::config::RawLoadedConfig,
+    finalizer: ConfigFinalizer,
 }
 
 /// Marker type: application state has not been set yet.
@@ -297,8 +322,14 @@ struct BuilderConfig {
     /// dev-reload loop set it. Left `Some` at `build_state` (never consumed by
     /// a `load_config` call) is a panic — the config would be silently ignored.
     preloaded_config: Option<crate::config::R2eConfig>,
-    /// External config providers applied by `load_config`.
+    /// External config providers applied during Phase 2 (`try_build_state`).
     config_providers: Vec<Arc<dyn crate::config::ConfigProvider>>,
+    /// External secret providers applied during Phase 2 (`try_build_state`).
+    secret_providers: Vec<Box<dyn crate::config::SecretProvider>>,
+    /// Optional minimum cooldown between on-demand refreshes of the same secret ref.
+    secret_refresh_cooldown: Duration,
+    /// Raw Phase-1 config load awaiting Phase-2 async finalization in `try_build_state`.
+    pending_config: Option<PendingConfigLoad>,
     /// The live-config registry created by `load_config` (the very same
     /// `Arc`-shared instance handed to the bean registry and to provider watch
     /// tasks). Retained so a *late*

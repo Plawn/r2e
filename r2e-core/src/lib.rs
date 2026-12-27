@@ -114,12 +114,14 @@ pub use builtins::WorkerHealth;
 #[allow(deprecated)]
 pub use builtins::ConfiguredTracing;
 pub use config::{
-    deserialize_value, validate_declared_keys, validate_declared_sections, validate_keys,
-    validate_section, ConfigError, ConfigProperties, ConfigProvider, ConfigProviderContext,
-    ConfigUpdateSink, ConfigValidationDetail, ConfigValidationError, ConfigValue,
-    ConfigWatchContext, DefaultSecretResolver, FromConfigValue, LiveConfig, LiveConfigReceiver,
-    LiveConfigRegistry, LiveConfigSnapshot, MissingKeyError, PluginConfig,
-    PropertyMeta, R2eConfig, SecretResolver, SectionValidator,
+    deserialize_value, supervise_secret_watch, supervise_secret_watch_with_backoff,
+    validate_declared_keys, validate_declared_sections, validate_keys, validate_section,
+    ConfigError, ConfigProperties, ConfigProvider, ConfigProviderContext, ConfigUpdateSink,
+    ConfigValidationDetail, ConfigValidationError, ConfigValue, ConfigWatchContext,
+    DefaultSecretResolver, FromConfigValue, LiveConfig, LiveConfigReceiver, LiveConfigRegistry,
+    LiveConfigSnapshot, MissingKeyError, PluginConfig, PropertyMeta, R2eConfig, SecretProvider,
+    SecretProviderContext, SecretRef, SecretResolver, SecretSource, SecretString, SecretUpdateSink,
+    SecretWatchContext, SectionValidator,
 };
 pub use controller::{ContextConstruct, Controller, EndpointDeps};
 pub use decorators::claims::{Audience, ClientAccess, RealmAccess, StandardClaims};

@@ -60,6 +60,16 @@ pub use r2e_core::*;
 #[cfg(feature = "security")]
 pub use r2e_security;
 
+#[cfg(feature = "secrets")]
+pub use r2e_secrets;
+
+/// External secret providers (`PollingSecretEngine`, `HttpJsonSecretProvider`,
+/// `InfisicalSecretProvider`).
+#[cfg(feature = "secrets")]
+pub mod secrets {
+    pub use r2e_secrets::*;
+}
+
 #[cfg(feature = "events")]
 pub use r2e_events;
 
@@ -337,6 +347,9 @@ pub mod prelude {
 
     #[cfg(feature = "security")]
     pub use r2e_security::prelude::*;
+
+    #[cfg(feature = "secrets")]
+    pub use r2e_secrets::prelude::*;
 
     // The two data backends deliberately export mirrored names (`DbPool`,
     // `DbTx`, `Tx`, `DataSourceHealth`, `TenantPools`, `TenantTx`), so their

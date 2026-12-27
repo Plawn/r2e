@@ -106,7 +106,8 @@ pub use crate::config::{
     ConfigError, ConfigProperties, ConfigProvider, ConfigProviderContext, ConfigUpdateSink,
     ConfigValidationDetail, ConfigValue, ConfigWatchContext, FromConfigValue, LiveConfig,
     LiveConfigReceiver, LiveConfigRegistry, LiveConfigSnapshot, NoChildren, PluginConfig,
-    PropertyMeta, R2eConfig, SerdeConfig,
+    PropertyMeta, R2eConfig, SecretProvider, SecretProviderContext, SecretRef, SecretSource,
+    SecretString, SecretUpdateSink, SecretWatchContext, SerdeConfig,
 };
 pub use crate::controller::ContextConstruct;
 pub use crate::controller::Controller as ControllerTrait;

@@ -22,10 +22,13 @@ features = ["full"]
 
 [features]
 default = ["yaml", "validation", "events", "utils"]
-full = ["yaml", "validation", "security", "events", "utils", "scheduler", "executor", "cache", "rate-limit", "openapi", "oidc", "prometheus", "observability", "ws", "multipart", "grpc", "grpc-reflection", "grpc-web", "static", "tenant", "mcp"]
+full = ["yaml", "validation", "security", "secrets", "events", "utils", "scheduler", "executor", "cache", "rate-limit", "openapi", "oidc", "prometheus", "observability", "ws", "multipart", "grpc", "grpc-reflection", "grpc-web", "static", "tenant", "mcp"]
 yaml = ["r2e-core/yaml"]
 validation = ["r2e-core/validation"]
 security = ["dep:r2e-security"]
+secrets = ["dep:r2e-secrets"]
+secrets-http = ["secrets", "r2e-secrets/http"]
+secrets-infisical = ["secrets", "r2e-secrets/infisical"]
 events = ["dep:r2e-events"]
 utils = ["dep:r2e-utils"]
 # Compatibility marker: pagination now lives in r2e-core and is always available.
@@ -96,6 +99,7 @@ test-util = ["r2e-core/test-util"]
 r2e-core = {workspace = true}
 r2e-macros = {workspace = true}
 r2e-security = {workspace = true, optional = true}
+r2e-secrets = {workspace = true, optional = true}
 r2e-events = {workspace = true, optional = true}
 r2e-utils = {workspace = true, optional = true}
 r2e-data-sqlx = {workspace = true, optional = true}

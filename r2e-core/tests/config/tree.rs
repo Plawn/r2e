@@ -22,6 +22,7 @@ fn map(entries: &[(&str, ConfigValue)]) -> ConfigValue {
 fn render(v: &ConfigValue) -> String {
     match v {
         ConfigValue::String(s) => format!("{s:?}"),
+        ConfigValue::Secret(_) => "secret([REDACTED])".to_string(),
         ConfigValue::Integer(i) => i.to_string(),
         ConfigValue::Float(f) => format!("{f:?}"),
         ConfigValue::Bool(b) => b.to_string(),
@@ -39,6 +40,7 @@ fn render(v: &ConfigValue) -> String {
                 .collect();
             format!("{{{}}}", entries.join(", "))
         }
+        _ => "unknown".to_string(),
     }
 }
 

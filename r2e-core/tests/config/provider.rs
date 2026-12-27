@@ -25,13 +25,15 @@ struct StaticProvider {
 }
 
 impl ConfigProvider for StaticProvider {
-    fn load(
-        &self,
-        config: &mut R2eConfig,
-        _ctx: ConfigProviderContext<'_>,
-    ) -> Result<(), ConfigError> {
-        config.set(self.key, ConfigValue::String(self.value.to_string()));
-        Ok(())
+    fn load<'a>(
+        &'a self,
+        config: &'a mut R2eConfig,
+        _ctx: ConfigProviderContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ConfigError>> + Send + 'a>> {
+        Box::pin(async move {
+            config.set(self.key, ConfigValue::String(self.value.to_string()));
+            Ok(())
+        })
     }
 }
 
@@ -42,13 +44,15 @@ struct WatchProvider {
 }
 
 impl ConfigProvider for WatchProvider {
-    fn load(
-        &self,
-        config: &mut R2eConfig,
-        _ctx: ConfigProviderContext<'_>,
-    ) -> Result<(), ConfigError> {
-        config.set(self.key, ConfigValue::String("initial".to_string()));
-        Ok(())
+    fn load<'a>(
+        &'a self,
+        config: &'a mut R2eConfig,
+        _ctx: ConfigProviderContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ConfigError>> + Send + 'a>> {
+        Box::pin(async move {
+            config.set(self.key, ConfigValue::String("initial".to_string()));
+            Ok(())
+        })
     }
 
     fn watch(
@@ -259,12 +263,12 @@ struct FlakyWatchProvider {
 }
 
 impl ConfigProvider for FlakyWatchProvider {
-    fn load(
-        &self,
-        _config: &mut R2eConfig,
-        _ctx: ConfigProviderContext<'_>,
-    ) -> Result<(), ConfigError> {
-        Ok(())
+    fn load<'a>(
+        &'a self,
+        _config: &'a mut R2eConfig,
+        _ctx: ConfigProviderContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ConfigError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn watch(
@@ -378,12 +382,12 @@ struct WedgedWatchProvider {
 }
 
 impl ConfigProvider for WedgedWatchProvider {
-    fn load(
-        &self,
-        _config: &mut R2eConfig,
-        _ctx: ConfigProviderContext<'_>,
-    ) -> Result<(), ConfigError> {
-        Ok(())
+    fn load<'a>(
+        &'a self,
+        _config: &'a mut R2eConfig,
+        _ctx: ConfigProviderContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ConfigError>> + Send + 'a>> {
+        Box::pin(async { Ok(()) })
     }
 
     fn watch(

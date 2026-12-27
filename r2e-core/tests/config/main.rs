@@ -16,6 +16,7 @@ mod properties;
 mod provider;
 mod registry;
 mod report;
+mod secret_providers;
 mod secrets;
 mod sections;
 mod serde_config;

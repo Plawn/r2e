@@ -34,6 +34,9 @@ impl AppBuilder<NoState, BuiltinProvisions, TNil, TNil> {
                 config_overrides: Vec::new(),
                 preloaded_config: None,
                 config_providers: Vec::new(),
+                secret_providers: Vec::new(),
+                secret_refresh_cooldown: Duration::ZERO,
+                pending_config: None,
                 live_config: None,
                 stop_handle: None,
                 bean_disposers: Vec::new(),
@@ -582,7 +585,7 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
         C::Children: TAppend<P>,
     {
         let profile = self.shared.forced_profile.as_deref();
-        let mut config = match self.shared.preloaded_config.take() {
+        let raw = match self.shared.preloaded_config.take() {
             // A pre-loaded config (override_config / dev-reload) replaces the
             // disk read entirely.
             Some(preloaded) => {
@@ -592,131 +595,363 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
                      the pre-loaded config replaces the disk read, so the custom file \
                      would be silently ignored. Drop one of them."
                 );
-                preloaded
+                preloaded.into_raw()
             }
-            // An explicitly requested file must exist (load_profiled_from is
-            // strict, and its error names the file); the default is optional.
+            // An explicitly requested file must exist (load_raw_impl with
+            // require_file = true); the default `application.yaml` is optional.
             None => match match self.shared.config_file.take() {
-                Some(file) => crate::config::R2eConfig::load_profiled_from(&file, profile),
-                None => crate::config::R2eConfig::load_profiled(profile),
+                Some(file) => crate::config::R2eConfig::load_raw_impl(&file, profile, true),
+                None => crate::config::R2eConfig::load_raw_impl(
+                    std::path::Path::new(crate::config::DEFAULT_CONFIG_FILE),
+                    profile,
+                    false,
+                ),
             } {
-                Ok(config) => config,
-                // A missing/malformed config file is an operational boot
-                // failure, not a bug: record it and keep the chain going with
-                // an empty config so `try_build_state()` can report it through
-                // `BootError` (one `error:` line + exit 1, or `Err` from
-                // `TestApp::try_boot`) instead of unwinding here.
+                Ok(raw) => raw,
                 Err(e) => {
                     self.shared
                         .record_boot_error(crate::beans::BeanError::ConfigLoad {
                             context: "Failed to load config",
                             source: Box::new(e),
                         });
-                    crate::config::R2eConfig::empty()
+                    crate::config::R2eConfig::empty().into_raw()
                 }
             },
         };
-        if !self.shared.config_providers.is_empty() {
-            let provider_profile = resolve_profile(self.shared.forced_profile.as_deref(), &config);
-            let mut provider_errors: Vec<crate::beans::BeanError> = Vec::new();
-            for provider in &self.shared.config_providers {
-                if let Err(e) = provider.load(
-                    &mut config,
-                    crate::config::ConfigProviderContext {
-                        profile: &provider_profile,
-                    },
-                ) {
-                    provider_errors.push(crate::beans::BeanError::ConfigLoad {
-                        context: "Failed to load config provider",
-                        source: Box::new(e),
-                    });
-                }
-            }
-            if let Err(e) = config.resolve_placeholders_with(&crate::config::DefaultSecretResolver)
-            {
-                provider_errors.push(crate::beans::BeanError::ConfigLoad {
-                    context: "Failed to resolve provider config placeholders",
-                    source: Box::new(e),
-                });
-            }
-            for err in provider_errors {
-                self.shared.record_boot_error(err);
-            }
-            config.apply_current_env_overlay();
-        }
-        let mut pinned_keys: std::collections::HashSet<String> =
-            crate::config::R2eConfig::current_env_overlay_keys()
-                .into_iter()
-                .collect();
-        for (key, value) in self.shared.config_overrides.drain(..) {
-            pinned_keys.insert(key.clone());
-            config.set(&key, value);
-        }
-        let live = live_config_registry_for_cycle(&config, pinned_keys);
-        if !self.shared.config_providers.is_empty() {
-            // A provider may fill a key in at runtime that is absent at boot, so
-            // "absent" stops being evidence of a typo — silence the dead-key
-            // warning `live_config()` would otherwise emit.
-            live.mark_has_providers();
-        }
-        // Typed-section binding is validated BEFORE construction so the report
-        // names *every* missing key at once (`from_config` short-circuits on
-        // the first `NotFound`, which used to make a five-key gap take five
-        // boots to fix). The aggregated form is the same one controllers get.
-        let section_errors = C::validate(&config);
-        if section_errors.is_empty() {
-            if let Err(e) = C::register(&config, &mut self.shared.bean_registry) {
-                self.shared
-                    .record_boot_error(crate::beans::BeanError::ConfigLoad {
-                        context: "Failed to construct typed config",
-                        source: Box::new(e),
-                    });
-            }
-        } else {
-            // `register` is skipped: it would fail on the very first of these
-            // keys and overwrite nothing useful. `try_build_state` returns the
-            // recorded error before a single bean is constructed, so the
-            // unprovided typed slot is never observed.
-            self.shared
-                .record_boot_error(crate::beans::BeanError::MissingConfigKeys(
-                    crate::config::ConfigValidationError {
-                        errors: section_errors,
-                    },
-                ));
+
+        // Build a best-effort Phase-1 bootstrap preview so `r2e_config()`,
+        // `config_flag()`, `active_profile()`, and `profile_is()` work
+        // immediately after `load_config()`. Authoritative fail-fast bootstrap
+        // + async provider initialization + secret resolution run in Phase 2
+        // at the top of `try_build_state().await`.
+        let deferred_prefixes: std::collections::HashSet<String> = self
+            .shared
+            .secret_providers
+            .iter()
+            .map(|p| p.prefix().to_string())
+            .collect();
+        let mut preview_values = raw.values.clone();
+        let _ = crate::config::templates::resolve_bootstrap_values(
+            &mut preview_values,
+            &deferred_prefixes,
+            true,
+        );
+        let mut preview = crate::config::R2eConfig::from_raw_parts(
+            preview_values,
+            Arc::new(raw.paths.clone()),
+        );
+        preview.apply_current_env_overlay();
+        for (key, value) in &self.shared.config_overrides {
+            preview.set(key, value.clone());
         }
         self.shared.active_profile =
-            resolve_profile(self.shared.forced_profile.as_deref(), &config);
+            resolve_profile(self.shared.forced_profile.as_deref(), &preview);
         if self.shared.forced_profile.is_some()
             || self.shared.active_profile != crate::config::DEFAULT_PROFILE
         {
-            config.set(
+            preview.set(
                 crate::config::PROFILE_KEY,
                 crate::config::ConfigValue::String(self.shared.active_profile.clone()),
             );
         }
-        self.shared.config = Some(config.clone());
-        // Both are recomputed from the fresh config on every dev-reload cycle,
-        // so the partial rebuild must not pin them from the previous one.
+        self.shared.config = Some(preview);
+
+        // Defer typed-section validation & registration to Phase 2 so it runs
+        // against the final config (after async secret & config providers).
+        let finalizer: ConfigFinalizer = Box::new(|config, bean_registry| {
+            let section_errors = C::validate(config);
+            if !section_errors.is_empty() {
+                return Err(crate::beans::BeanError::MissingConfigKeys(
+                    crate::config::ConfigValidationError {
+                        errors: section_errors,
+                    },
+                ));
+            }
+            C::register(config, bean_registry).map_err(|e| crate::beans::BeanError::ConfigLoad {
+                context: "Failed to construct typed config",
+                source: Box::new(e),
+            })
+        });
+        self.shared.pending_config = Some(PendingConfigLoad { raw, finalizer });
+
+        self.with_updated_types()
+    }
+
+    /// Register an external [`ConfigProvider`](crate::config::ConfigProvider)
+    /// executed asynchronously during Phase 2 (`try_build_state().await`).
+    ///
+    /// Order-independent with respect to [`load_config`](Self::load_config):
+    /// calling this before or after `load_config()` behaves identically.
+    pub fn with_config_provider<Pv: crate::config::ConfigProvider>(mut self, provider: Pv) -> Self {
+        self.shared.config_providers.push(Arc::new(provider));
+        self
+    }
+
+    /// Register an external [`SecretProvider`](crate::config::SecretProvider)
+    /// owning `${<prefix>:<ref>}` placeholders.
+    ///
+    /// Runs in Phase 2 (`try_build_state().await`) with access to the Phase-1
+    /// bootstrap config (`application.yaml` with `env:` and `file:` already
+    /// resolved), so the provider can read its own connection settings directly
+    /// from `application.yaml`. Order-independent with respect to
+    /// [`load_config`](Self::load_config).
+    pub fn with_secret_provider<Sp: crate::config::SecretProvider>(mut self, provider: Sp) -> Self {
+        self.shared.secret_providers.push(Box::new(provider));
+        self
+    }
+
+    /// Register an already-constructed [`SecretSource`](crate::config::SecretSource)
+    /// under `prefix` (`${<prefix>:<ref>}`).
+    ///
+    /// Shorthand over [`with_secret_provider`](Self::with_secret_provider) when
+    /// the source does not need to read bootstrap settings from `application.yaml`.
+    pub fn with_secret_source<S: crate::config::SecretSource>(
+        mut self,
+        prefix: impl Into<String>,
+        source: S,
+    ) -> Self {
+        let adapter = crate::config::secrets::StaticSecretSourceProvider::new(
+            prefix.into(),
+            Arc::new(source),
+        );
+        self.shared.secret_providers.push(Box::new(adapter));
+        self
+    }
+
+    /// Register a synchronous [`SecretResolver`](crate::config::SecretResolver)
+    /// under `prefix` (`${<prefix>:<ref>}`).
+    pub fn with_secret_resolver<Rs: crate::config::SecretResolver + 'static>(
+        self,
+        prefix: impl Into<String>,
+        resolver: Rs,
+    ) -> Self {
+        let source = crate::config::secrets::SyncSecretResolverSource::new(resolver);
+        self.with_secret_source(prefix, source)
+    }
+
+    /// Set a minimum cooldown interval between on-demand refreshes
+    /// (`LiveConfig::refresh` / `LiveConfigRegistry::refresh_secret`) of the
+    /// same secret reference (default: `Duration::ZERO`, no cooldown; concurrent
+    /// in-flight single-flight coalescing is always enabled).
+    pub fn with_secret_refresh_cooldown(mut self, cooldown: Duration) -> Self {
+        self.shared.secret_refresh_cooldown = cooldown;
+        self
+    }
+
+    /// Phase 2 of configuration loading, executed asynchronously at the top of
+    /// [`try_build_state`](Self::try_build_state).
+    async fn finalize_config_async(&mut self) -> Result<(), crate::beans::BeanError> {
+        assert!(
+            self.shared.config.is_some()
+                || (self.shared.secret_providers.is_empty()
+                    && self.shared.config_providers.is_empty()),
+            "with_secret_provider() / with_config_provider() was called but \
+             load_config() was never called — add .load_config::<()>() (or a \
+             typed variant) to the app assembly"
+        );
+
+        // If Phase 1 already recorded a file-load failure, keep it as the first
+        // boot error and skip Phase 2.
+        if self.shared.deferred_boot_error.is_some() {
+            return Ok(());
+        }
+
+        let Some(pending) = self.shared.pending_config.take() else {
+            return Ok(());
+        };
+
+        let secret_providers = std::mem::take(&mut self.shared.secret_providers);
+        let mut deferred_prefixes: std::collections::HashSet<String> =
+            std::collections::HashSet::with_capacity(secret_providers.len());
+        for provider in &secret_providers {
+            let prefix = provider.prefix();
+            crate::config::secrets::validate_secret_prefix(prefix).map_err(|e| {
+                crate::beans::BeanError::ConfigLoad {
+                    context: "Invalid secret provider prefix",
+                    source: Box::new(e),
+                }
+            })?;
+            if !deferred_prefixes.insert(prefix.to_string()) {
+                return Err(crate::beans::BeanError::ConfigLoad {
+                    context: "Duplicate secret provider prefix",
+                    source: Box::new(crate::config::ConfigError::Load(format!(
+                        "Duplicate secret provider prefix '{prefix}'"
+                    ))),
+                });
+            }
+        }
+
+        // Compute pinned keys (`R2E_*` env overlay + `override_config_value`).
+        let mut pinned_keys: std::collections::HashSet<String> =
+            crate::config::R2eConfig::current_env_overlay_keys()
+                .into_iter()
+                .collect();
+        let overrides = std::mem::take(&mut self.shared.config_overrides);
+        for (key, _) in &overrides {
+            pinned_keys.insert(key.clone());
+        }
+
+        let paths = Arc::new(pending.raw.paths);
+        let mut unpinned_values = pending.raw.values;
+        // Strip pinned keys before placeholder resolution so an overridden key's
+        // YAML template (e.g. `${infisical:DB_PASS}`) is neither required nor
+        // evaluated, and literal override strings are never expanded as templates.
+        for key in &pinned_keys {
+            unpinned_values.remove(key);
+        }
+
+        // Phase 2a: strict bootstrap resolution (`env:`, `file:`, plain `${VAR}`).
+        crate::config::templates::resolve_bootstrap_values(
+            &mut unpinned_values,
+            &deferred_prefixes,
+            false,
+        )
+        .map_err(|e| crate::beans::BeanError::ConfigLoad {
+            context: "Failed to resolve bootstrap config placeholders",
+            source: Box::new(e),
+        })?;
+
+        let mut bootstrap =
+            crate::config::R2eConfig::from_raw_parts(unpinned_values.clone(), Arc::clone(&paths));
+        bootstrap.apply_current_env_overlay();
+        for (key, value) in &overrides {
+            bootstrap.set(key, value.clone());
+        }
+        let provider_profile =
+            resolve_profile(self.shared.forced_profile.as_deref(), &bootstrap);
+
+        // Phase 2b: connect secret providers (async, with access to bootstrap config).
+        let mut connected_sources: HashMap<String, crate::config::templates::ConnectedSource> =
+            HashMap::with_capacity(secret_providers.len());
+        for provider in secret_providers {
+            let prefix = provider.prefix().to_string();
+            let supports_default = provider.supports_default();
+            let source = provider
+                .build(crate::config::SecretProviderContext {
+                    profile: &provider_profile,
+                    bootstrap_config: &bootstrap,
+                })
+                .await
+                .map_err(|e| crate::beans::BeanError::ConfigLoad {
+                    context: "Failed to initialize secret provider",
+                    source: Box::new(e),
+                })?;
+            connected_sources.insert(
+                prefix,
+                crate::config::templates::ConnectedSource {
+                    supports_default,
+                    source,
+                },
+            );
+        }
+
+        // Run async `ConfigProvider::load` (providers also see the full bootstrap config).
+        let mut working_cfg = bootstrap;
+        if !self.shared.config_providers.is_empty() {
+            for provider in &self.shared.config_providers {
+                provider
+                    .load(
+                        &mut working_cfg,
+                        crate::config::ConfigProviderContext {
+                            profile: &provider_profile,
+                        },
+                    )
+                    .await
+                    .map_err(|e| crate::beans::BeanError::ConfigLoad {
+                        context: "Failed to load config provider",
+                        source: Box::new(e),
+                    })?;
+            }
+        }
+
+        // Phase 2c: compile templates & batch-resolve external secrets asynchronously.
+        let mut values_for_secrets = working_cfg.into_raw().values;
+        for key in &pinned_keys {
+            values_for_secrets.remove(key);
+        }
+        let secret_graph = crate::config::templates::resolve_secrets_async(
+            &mut values_for_secrets,
+            &connected_sources,
+        )
+        .await
+        .map_err(|e| crate::beans::BeanError::ConfigLoad {
+            context: "Failed to resolve secret placeholders",
+            source: Box::new(e),
+        })?;
+
+        // Re-apply highest-priority pins (`R2E_*` < `override_config_value`).
+        let mut final_config =
+            crate::config::R2eConfig::from_raw_parts(values_for_secrets, paths);
+        final_config.apply_current_env_overlay();
+        for (key, value) in overrides {
+            final_config.set(&key, value);
+        }
+
+        self.shared.active_profile =
+            resolve_profile(self.shared.forced_profile.as_deref(), &final_config);
+        if self.shared.forced_profile.is_some()
+            || self.shared.active_profile != crate::config::DEFAULT_PROFILE
+        {
+            final_config.set(
+                crate::config::PROFILE_KEY,
+                crate::config::ConfigValue::String(self.shared.active_profile.clone()),
+            );
+        }
+
+        // Prepare watch entries before handing `secret_graph` to `LiveConfigRegistry`.
+        let mut watch_sources: Vec<(
+            String,
+            Arc<dyn crate::config::SecretSource>,
+            Vec<String>,
+        )> = connected_sources
+            .into_iter()
+            .map(|(prefix, conn)| {
+                let refs = secret_graph
+                    .references_by_prefix
+                    .get(&prefix)
+                    .cloned()
+                    .unwrap_or_default();
+                (prefix, conn.source, refs)
+            })
+            .collect();
+        watch_sources.sort_by(|a, b| a.0.cmp(&b.0));
+
+        let has_any_providers =
+            !self.shared.config_providers.is_empty() || !watch_sources.is_empty();
+        let live = live_config_registry_for_cycle(
+            &final_config,
+            pinned_keys,
+            secret_graph,
+            self.shared.secret_refresh_cooldown,
+        );
+        if has_any_providers {
+            live.mark_has_providers();
+        }
+
+        // Validate & register typed `LoadableConfig` against the final resolved config.
+        (pending.finalizer)(&final_config, &mut self.shared.bean_registry)?;
+
+        self.shared.config = Some(final_config.clone());
         let live_for_registry = live.clone();
         self.shared
             .bean_registry
             .config_derived_scope(move |registry| {
-                registry.provide(config);
+                registry.provide(final_config);
                 registry.provide(live_for_registry);
             });
-        // Retained so a late `override_config_value` patches (and pins) the
-        // same shared registry the beans and provider watchers see.
         self.shared.live_config = Some(live.clone());
+
         if !self.shared.config_providers.is_empty() {
             let providers = self.shared.config_providers.clone();
             let profile = self.shared.active_profile.clone();
+            let live_for_cfg = live.clone();
             self.shared
                 .deferred_actions
                 .push(crate::plugin::DeferredAction::new(
                     "ConfigProviderWatch",
                     move |ctx| {
                         for provider in providers {
-                            let live = live.clone();
+                            let live = live_for_cfg.clone();
                             let profile = profile.clone();
                             ctx.on_serve(move |serve_ctx| {
                                 let watch_ctx = crate::config::ConfigWatchContext::new(
@@ -724,12 +959,6 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
                                     serve_ctx.shutdown_token(),
                                 );
                                 let sink = crate::config::ConfigUpdateSink::new(live);
-                                // Supervised: a watch that FAILS is restarted
-                                // with backoff (an `Ok(())` return means the
-                                // provider is done on purpose). Nothing else
-                                // would ever restart it — serve hooks run once
-                                // per process, and are skipped entirely from
-                                // the second `r2e dev` hot-patch cycle on.
                                 serve_ctx.track_named(
                                     "live-config watch supervisor",
                                     crate::config::supervise_config_watch(
@@ -741,18 +970,36 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
                     },
                 ));
         }
-        self.with_updated_types()
-    }
 
-    /// Register an external config provider applied by a later [`load_config`](Self::load_config).
-    pub fn with_config_provider<Pv: crate::config::ConfigProvider>(mut self, provider: Pv) -> Self {
-        assert!(
-            self.shared.config.is_none(),
-            "with_config_provider() was called after load_config() - providers must be \
-             registered before load_config() so typed config and beans see their values."
-        );
-        self.shared.config_providers.push(Arc::new(provider));
-        self
+        if !watch_sources.is_empty() {
+            let profile = self.shared.active_profile.clone();
+            self.shared
+                .deferred_actions
+                .push(crate::plugin::DeferredAction::new(
+                    "SecretProviderWatch",
+                    move |ctx| {
+                        for (prefix, source, refs) in watch_sources {
+                            let live = live.clone();
+                            let profile = profile.clone();
+                            ctx.on_serve(move |serve_ctx| {
+                                let watch_ctx = crate::config::SecretWatchContext::new(
+                                    profile,
+                                    prefix.clone(),
+                                    refs,
+                                    serve_ctx.shutdown_token(),
+                                );
+                                let sink = crate::config::SecretUpdateSink::new(prefix, live);
+                                serve_ctx.track_named(
+                                    "secret-provider watch supervisor",
+                                    crate::config::supervise_secret_watch(source, watch_ctx, sink),
+                                );
+                            });
+                        }
+                    },
+                ));
+        }
+
+        Ok(())
     }
 
     // ── Test-harness pre-configuration ─────────────────────────────────
@@ -873,17 +1120,22 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
     ) -> Self {
         let key = key.into();
         let value = value.into();
+        if self.shared.pending_config.is_some() {
+            // `load_config()` already built a Phase-1 preview; patch it so
+            // `r2e_config()` / `config_flag()` reflect the override right away,
+            // and stash it for Phase 2 so it pins both `R2eConfig`, typed
+            // `ConfigProperties`, and `LiveConfigRegistry`.
+            if let Some(config) = self.shared.config.as_mut() {
+                config.set(&key, value.clone());
+            }
+            self.shared.config_overrides.push((key, value));
+            return self;
+        }
         match self.shared.config.as_mut() {
             Some(config) => {
                 config.set(&key, value.clone());
-                // Keep the registry copy in sync with the patched config.
                 let patched = config.clone();
                 self.shared.bean_registry.provide(patched);
-                // …and the live registry, which is the read path for
-                // `#[live_config]` handles. `pin_set` also pins the key, so a
-                // provider watch cannot clobber the override at runtime — the
-                // same guarantee the pre-`load_config` path gets through
-                // `pinned_keys`.
                 if let Some(live) = self.shared.live_config.as_ref() {
                     live.pin_set(key, value);
                 }
@@ -1132,6 +1384,13 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
         R: AllGroupsSatisfied<P::Index, W>,
         Mods: ModuleList<BeanState<<P as BuildHList>::Output>, MW>,
     {
+        // Phase 2 of configuration loading runs first (async secret providers,
+        // `ConfigProvider::load`, batch placeholder resolution, typed section
+        // binding) so `tracing:` can come from the final resolved config and
+        // any boot logs emitted by providers replay right after subscriber
+        // installation.
+        let config_outcome = self.finalize_config_async().await;
+
         // The subscriber first, before anything fallible: every later boot
         // error (including the asserts and a parked config failure below) is
         // logged through it, and the logs buffered since `capture_boot_logs()`
@@ -1168,6 +1427,8 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
         if let Some(err) = self.shared.deferred_boot_error.take() {
             return Err(err);
         }
+
+        config_outcome?;
 
         let mut registry = std::mem::take(&mut self.shared.bean_registry);
         let scheduled_sources = registry.take_scheduled_sources();
@@ -1318,6 +1579,11 @@ impl<P, R> AppBuilder<NoState, P, R, TNil> {
     /// The `tracing` subscriber is installed here exactly as `build_state()`
     /// does (the `tracing:` section plus the contributed layers).
     pub fn with_state<S: Clone + Send + Sync + 'static>(mut self, state: S) -> AppBuilder<S> {
+        assert!(
+            self.shared.secret_providers.is_empty() && self.shared.config_providers.is_empty(),
+            "with_secret_provider() / with_config_provider() requires build_state().await — \
+             with_state() is synchronous and skips async config/secret provider resolution"
+        );
         crate::runtime::tracing::install_tracing(
             self.shared.config.as_ref(),
             std::mem::take(&mut self.shared.tracing_layers),

@@ -5924,6 +5924,7 @@ dependencies = [
  "r2e-prometheus",
  "r2e-rate-limit",
  "r2e-scheduler",
+ "r2e-secrets",
  "r2e-security",
  "r2e-static",
  "r2e-tenant",
@@ -6461,6 +6462,19 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "r2e-secrets"
+version = "0.1.0"
+dependencies = [
+ "r2e-core",
+ "reqwest 0.13.4",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "url",
 ]
 
 [[package]]

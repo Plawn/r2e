@@ -154,6 +154,12 @@ macro_rules! coerce_signed {
                         Ok(i) => visitor.visit_i64(i),
                         Err(_) => self.deserialize_any(visitor),
                     },
+                    ConfigValue::Secret(s) => match s.expose_secret().parse::<i64>() {
+                        Ok(i) => visitor.visit_i64(i),
+                        Err(_) => Err(de::Error::custom(
+                            "invalid secret value: expected signed integer",
+                        )),
+                    },
                     _ => self.deserialize_any(visitor),
                 }
             }
@@ -175,6 +181,18 @@ macro_rules! coerce_unsigned {
                             self.deserialize_any(visitor)
                         }
                     }
+                    ConfigValue::Secret(s) => {
+                        let raw = s.expose_secret();
+                        if let Ok(i) = raw.parse::<i64>() {
+                            visitor.visit_i64(i)
+                        } else if let Ok(u) = raw.parse::<u64>() {
+                            visitor.visit_u64(u)
+                        } else {
+                            Err(de::Error::custom(
+                                "invalid secret value: expected unsigned integer",
+                            ))
+                        }
+                    }
                     _ => self.deserialize_any(visitor),
                 }
             }
@@ -191,6 +209,12 @@ macro_rules! coerce_float {
                         Ok(f) => visitor.visit_f64(f),
                         Err(_) => self.deserialize_any(visitor),
                     },
+                    ConfigValue::Secret(s) => match s.expose_secret().parse::<f64>() {
+                        Ok(f) => visitor.visit_f64(f),
+                        Err(_) => Err(de::Error::custom(
+                            "invalid secret value: expected floating-point number",
+                        )),
+                    },
                     _ => self.deserialize_any(visitor),
                 }
             }
@@ -204,6 +228,7 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     fn deserialize_any<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
         match self.value {
             ConfigValue::String(s) => visitor.visit_borrowed_str(s),
+            ConfigValue::Secret(s) => visitor.visit_borrowed_str(s.expose_secret()),
             ConfigValue::Integer(i) => visitor.visit_i64(*i),
             ConfigValue::Float(f) => visitor.visit_f64(*f),
             ConfigValue::Bool(b) => visitor.visit_bool(*b),
@@ -232,6 +257,10 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
             ConfigValue::String(s) => match parse_bool(s) {
                 Some(b) => visitor.visit_bool(b),
                 None => self.deserialize_any(visitor),
+            },
+            ConfigValue::Secret(s) => match parse_bool(s.expose_secret()) {
+                Some(b) => visitor.visit_bool(b),
+                None => Err(de::Error::custom("invalid secret value: expected bool")),
             },
             _ => self.deserialize_any(visitor),
         }
@@ -331,6 +360,11 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     ) -> Result<V::Value, DeError> {
         match self.value {
             ConfigValue::String(s) => visitor.visit_enum(BorrowedStrDeserializer::new(s)),
+            ConfigValue::Secret(s) => visitor
+                .visit_enum(BorrowedStrDeserializer::new(s.expose_secret()))
+                .map_err(|_: DeError| {
+                    de::Error::custom("invalid secret value: unknown enum variant")
+                }),
             ConfigValue::Map(map) if map.len() == 1 => {
                 let (variant, value) = map.iter().next().expect("len == 1");
                 visitor.visit_enum(EnumDeserializer {
@@ -365,6 +399,7 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
 fn unexpected(value: &ConfigValue) -> de::Unexpected<'_> {
     match value {
         ConfigValue::String(s) => de::Unexpected::Str(s),
+        ConfigValue::Secret(_) => de::Unexpected::Other("redacted secret"),
         ConfigValue::Integer(i) => de::Unexpected::Signed(*i),
         ConfigValue::Float(f) => de::Unexpected::Float(*f),
         ConfigValue::Bool(b) => de::Unexpected::Bool(*b),
