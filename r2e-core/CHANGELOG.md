@@ -39,6 +39,44 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   `r2e_core::web::params::ParamLocation`) into a single type defined in
   `r2e_core::web::params` and re-exported at `r2e_core::di::meta::ParamLocation`
   (and crate root), with a shared `ParamLocation::rejection_kind()` method.
+- `ConfigValue` is now `#[non_exhaustive]` and adds `ConfigValue::Secret(SecretString)`
+  so secrets resolved from external providers and `${file:...}` are redacted by
+  construction in `Debug`, `R2eConfig`, `LiveConfigSnapshot`, `R2eConfig::tree()`,
+  and serde deserialization errors. `FromConfigValue` for `String`, integers,
+  floats, `bool`, `Duration`, `PathBuf`, and `SerdeConfig<T>` accepts
+  `ConfigValue::Secret` seamlessly.
+- `ConfigProvider::load` is now `async` (returning a boxed `Send` future,
+  symmetric with `ConfigProvider::watch`) and executes in Phase 2 inside
+  `try_build_state().await` with access to the Phase-1 bootstrap configuration.
+
+### Added
+
+- `SecretString`: redacted-in-`Debug`, no-`Display`, no-`Serialize`, `Arc`-backed
+  secret value with constant-time equality and zeroize-on-drop, implementing
+  `FromConfigValue` and `serde::Deserialize`.
+- Two-phase async secret loading and prefix-routed secret providers on
+  `AppBuilder`: `.with_secret_provider(...)`, `.with_secret_source(prefix, ...)`,
+  `.with_secret_resolver(prefix, ...)`, `.override_secret_source(prefix, ...)`,
+  `.override_secret_provider(...)` (first-wins pinned test/dev overrides), and
+  `.with_secret_refresh_cooldown(...)` (order-independent with `.load_config::<C>()`).
+  New traits `SecretProvider` (configured from Phase-1 bootstrap YAML via
+  `SecretProviderContext`, automatically skipped when unreferenced and unconfigured)
+  and `SecretSource` (`resolve`, `resolve_batch`, `refresh`, `refresh_batch`,
+  supervised `watch` via `supervise_secret_watch`), plus built-in
+  `InMemorySecretSource` and `DisabledSecretSource`.
+- Compiled secret template dependency graph inside `LiveConfigRegistry`:
+  `SecretUpdateSink` (`set`, atomic `set_many`, `set_error`, `set_all_errors`,
+  `mark_healthy`) automatically re-renders impacted YAML keys (including
+  interpolated strings, lists, maps, and 1-to-N fan-out) while preserving pins,
+  deduplicating unchanged values, preventing env-var double-interpolation,
+  preserving `${file:...}` taint, and propagating `is_stale()`.
+- Cancellation-safe single-flight on-demand secret refresh (`LiveConfig::refresh()`,
+  `LiveConfigRegistry::refresh_key()`, `refresh_secret()`, and batch
+  `refresh_prefix()`), dynamic runtime secret lookup (`secret_source()`,
+  `resolve_secret()`, `resolve_secret_ref()`), provider health introspection
+  (`SecretProviderStatus`, `secret_provider_statuses()`, `has_stale_secrets()`),
+  `R2eConfig::is_secret()`, `LiveConfigSnapshot::is_secret()`, and
+  `R2eConfig::load_with_secret_providers()`.
 
 ### Changed
 

@@ -2,14 +2,16 @@ mod de;
 mod loader;
 pub mod layered;
 mod runtime;
+pub mod secret_string;
 pub mod secrets;
 mod serde_config;
+pub(crate) mod templates;
 mod tree;
 pub mod typed;
 pub mod validation;
 pub mod value;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -17,9 +19,14 @@ pub use layered::Layered;
 pub use runtime::{
     supervise_config_watch, supervise_config_watch_with_backoff, ConfigProvider,
     ConfigProviderContext, ConfigUpdateSink, ConfigWatchContext, LiveConfig, LiveConfigReceiver,
-    LiveConfigRegistry, LiveConfigSnapshot,
+    LiveConfigRegistry, LiveConfigSnapshot, SecretProviderStatus, SecretUpdateSink,
 };
-pub use secrets::{DefaultSecretResolver, SecretResolver};
+pub use secret_string::SecretString;
+pub use secrets::{
+    supervise_secret_watch, supervise_secret_watch_with_backoff, DefaultSecretResolver,
+    DisabledSecretSource, InMemorySecretSource, SecretProvider, SecretProviderContext, SecretRef,
+    SecretResolver, SecretSource, SecretWatchContext,
+};
 pub use serde_config::SerdeConfig;
 pub use typed::{ConfigProperties, NoChildren, PropertyMeta};
 pub use validation::{
@@ -291,12 +298,14 @@ impl R2eConfig {
         Self::load_impl(file.as_ref(), profile, resolver, true)
     }
 
-    fn load_impl(
+    /// Raw pre-placeholder YAML values + paths + resolved profile, used by
+    /// `AppBuilder::load_config` Phase 1 so Phase 2 can run bootstrap and async
+    /// secret resolution cleanly without re-reading disk.
+    pub(crate) fn load_raw_impl(
         file: &Path,
         profile: Option<&str>,
-        resolver: &dyn SecretResolver,
         require_file: bool,
-    ) -> Result<Self, ConfigError> {
+    ) -> Result<RawLoadedConfig, ConfigError> {
         let mut flat = loader::Flat::default();
 
         // 1. Load base config. `is_file()` (not `exists()`) so a directory
@@ -321,14 +330,115 @@ impl R2eConfig {
                 Some(ConfigValue::String(s)) => Some(s.clone()),
                 _ => None,
             });
-        if let Some(p) = resolved_profile {
+        if let Some(ref p) = resolved_profile {
             if p != DEFAULT_PROFILE {
-                loader::load_yaml_file(&profile_file_for(file, &p), &mut flat)?;
+                loader::load_yaml_file(&profile_file_for(file, p), &mut flat)?;
             }
             flat.values
-                .insert(PROFILE_KEY.to_string(), ConfigValue::String(p));
+                .insert(PROFILE_KEY.to_string(), ConfigValue::String(p.clone()));
         }
-        let loader::Flat { mut values, paths } = flat;
+
+        Ok(RawLoadedConfig {
+            values: flat.values,
+            paths: flat.paths,
+        })
+    }
+
+    pub(crate) fn into_raw(self) -> RawLoadedConfig {
+        RawLoadedConfig {
+            values: (*self.values).clone(),
+            paths: (*self.paths).clone(),
+        }
+    }
+
+    pub(crate) fn from_raw_parts(
+        values: HashMap<String, ConfigValue>,
+        paths: Arc<loader::KeyPaths>,
+    ) -> Self {
+        Self {
+            values: Arc::new(values),
+            paths,
+        }
+    }
+
+    /// Load configuration asynchronously using a set of [`SecretProvider`]s
+    /// (two-phase: YAML + `env:`/`file:` bootstrap → provider `build()` → async
+    /// batch secret resolution → `R2E_` env overlay).
+    ///
+    /// Useful for standalone callers (`App::setup`, CLI tools, tests) that want
+    /// the same two-phase async loading outside `AppBuilder`.
+    pub async fn load_with_secret_providers(
+        file: Option<&Path>,
+        profile: Option<&str>,
+        providers: Vec<Box<dyn SecretProvider>>,
+    ) -> Result<Self, ConfigError> {
+        let (path, require_file) = match file {
+            Some(p) => (p, true),
+            None => (Path::new(DEFAULT_CONFIG_FILE), false),
+        };
+        let raw = Self::load_raw_impl(path, profile, require_file)?;
+        let paths = Arc::new(raw.paths);
+        let mut deferred_prefixes = HashSet::new();
+        for p in &providers {
+            secrets::validate_secret_prefix(p.prefix())?;
+            if !deferred_prefixes.insert(p.prefix().to_string()) {
+                return Err(ConfigError::Load(format!(
+                    "Duplicate secret provider prefix '{}'",
+                    p.prefix()
+                )));
+            }
+        }
+
+        // Phase 2a: bootstrap resolution on a clone (keeps `raw.values` intact
+        // so Phase 2c compiles templates in one pass without double-interpolation
+        // or loss of `file:` taint).
+        let mut raw_values = raw.values;
+        let mut bootstrap_values = raw_values.clone();
+        templates::resolve_bootstrap_values(&mut bootstrap_values, &deferred_prefixes, false)?;
+        let mut bootstrap = Self::from_raw_parts(bootstrap_values, Arc::clone(&paths));
+        bootstrap.apply_current_env_overlay();
+
+        // Phase 2b: connect providers using bootstrap config (skip unused
+        // providers that have no config section in YAML).
+        let referenced = templates::scan_referenced_prefixes(&raw_values, &deferred_prefixes);
+        let resolved_profile = resolve_profile(profile, Some(&bootstrap));
+        let mut connected = HashMap::with_capacity(providers.len());
+        for provider in providers {
+            let prefix = provider.prefix().to_string();
+            let supports_default = provider.supports_default();
+            if !referenced.contains(&prefix) && !bootstrap.has_prefix(&prefix) {
+                continue;
+            }
+            let source = provider
+                .build(SecretProviderContext {
+                    profile: &resolved_profile,
+                    bootstrap_config: &bootstrap,
+                })
+                .await?;
+            connected.insert(
+                prefix,
+                templates::ConnectedSource {
+                    supports_default,
+                    source,
+                },
+            );
+        }
+
+        // Phase 2c: compile & resolve external secret placeholders in one pass
+        let _graph = templates::resolve_secrets_async(&mut raw_values, &connected).await?;
+        let mut final_cfg = Self::from_raw_parts(raw_values, paths);
+        final_cfg.apply_current_env_overlay();
+        Ok(final_cfg)
+    }
+
+    fn load_impl(
+        file: &Path,
+        profile: Option<&str>,
+        resolver: &dyn SecretResolver,
+        require_file: bool,
+    ) -> Result<Self, ConfigError> {
+        let RawLoadedConfig { mut values, paths } =
+            Self::load_raw_impl(file, profile, require_file)?;
 
         // 4. Resolve ${...} placeholders in string values
         resolve_string_values(&mut values, resolver)?;
@@ -495,6 +605,13 @@ impl R2eConfig {
     /// Check whether a key exists in the config.
     pub fn contains_key(&self, key: &str) -> bool {
         self.values.contains_key(key)
+    }
+
+    /// Returns `true` if `key` exists and holds a [`ConfigValue::Secret`] (or a
+    /// container holding at least one secret value).
+    #[must_use]
+    pub fn is_secret(&self, key: &str) -> bool {
+        self.values.get(key).is_some_and(ConfigValue::is_secret)
     }
 
     /// Check whether any key lives under the given prefix.
@@ -716,6 +833,8 @@ fn resolve_string_values(
 }
 
 /// Resolve `${...}` placeholders in one value, recursing through containers.
+///
+/// Values resolved from `file:` references are tainted as [`ConfigValue::Secret`].
 fn resolve_in_value(
     value: &mut ConfigValue,
     resolver: &dyn SecretResolver,
@@ -724,7 +843,13 @@ fn resolve_in_value(
     match value {
         ConfigValue::String(s) => {
             if s.contains("${") {
-                *s = secrets::resolve_collecting(s, resolver, missing)?;
+                let (rendered, tainted) =
+                    secrets::resolve_collecting_tainted(s, resolver, missing)?;
+                if tainted {
+                    *value = ConfigValue::Secret(SecretString::new(rendered));
+                } else {
+                    *s = rendered;
+                }
             }
         }
         ConfigValue::List(items) => {
@@ -737,12 +862,20 @@ fn resolve_in_value(
                 resolve_in_value(entry, resolver, missing)?;
             }
         }
-        ConfigValue::Integer(_)
+        ConfigValue::Secret(_)
+        | ConfigValue::Integer(_)
         | ConfigValue::Float(_)
         | ConfigValue::Bool(_)
         | ConfigValue::Null => {}
     }
     Ok(())
+}
+
+/// Raw pre-placeholder YAML values + ambiguous key paths captured during
+/// Phase 1 (`load_config`) and consumed during Phase 2 (`try_build_state`).
+pub(crate) struct RawLoadedConfig {
+    pub(crate) values: HashMap<String, ConfigValue>,
+    pub(crate) paths: loader::KeyPaths,
 }
 
 impl R2eConfig {

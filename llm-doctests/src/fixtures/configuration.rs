@@ -77,12 +77,14 @@ impl VaultConfigProvider {
 }
 
 impl ConfigProvider for VaultConfigProvider {
-    fn load(
-        &self,
-        _config: &mut R2eConfig,
-        _ctx: ConfigProviderContext<'_>,
-    ) -> Result<(), ConfigError> {
-        Ok(())
+    fn load<'a>(
+        &'a self,
+        _config: &'a mut R2eConfig,
+        _ctx: ConfigProviderContext<'a>,
+    ) -> std::pin::Pin<
+        Box<dyn std::future::Future<Output = Result<(), ConfigError>> + Send + 'a>,
+    > {
+        Box::pin(async { Ok(()) })
     }
 }
 

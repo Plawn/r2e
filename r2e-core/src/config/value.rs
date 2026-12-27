@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
 use std::path::PathBuf;
 
+use super::secret_string::SecretString;
 use super::ConfigError;
 
 /// Deserialize any `T: DeserializeOwned` from a `ConfigValue` via serde.
@@ -24,8 +25,12 @@ pub fn deserialize_value<T: serde::de::DeserializeOwned>(
 
 /// A single configuration value that can be converted to various types.
 #[derive(Debug, Clone)]
+#[non_exhaustive]
 pub enum ConfigValue {
     String(String),
+    /// Sensitive string value whose contents are redacted in `Debug` output and
+    /// in deserialization error messages.
+    Secret(SecretString),
     Integer(i64),
     Float(f64),
     Bool(bool),
@@ -34,11 +39,39 @@ pub enum ConfigValue {
     Map(HashMap<String, ConfigValue>),
 }
 
+impl ConfigValue {
+    /// Returns `true` if this value is a [`Secret`](ConfigValue::Secret), or a
+    /// container (`List` / `Map`) that contains at least one secret value.
+    #[must_use]
+    pub fn is_secret(&self) -> bool {
+        match self {
+            ConfigValue::Secret(_) => true,
+            ConfigValue::List(items) => items.iter().any(ConfigValue::is_secret),
+            ConfigValue::Map(map) => map.values().any(ConfigValue::is_secret),
+            ConfigValue::String(_)
+            | ConfigValue::Integer(_)
+            | ConfigValue::Float(_)
+            | ConfigValue::Bool(_)
+            | ConfigValue::Null => false,
+        }
+    }
+
+    /// Borrow the underlying string slice for either `String` or `Secret`.
+    pub(crate) fn as_str(&self) -> Option<&str> {
+        match self {
+            ConfigValue::String(s) => Some(s.as_str()),
+            ConfigValue::Secret(s) => Some(s.expose_secret()),
+            _ => None,
+        }
+    }
+}
+
 impl Hash for ConfigValue {
     fn hash<H: Hasher>(&self, state: &mut H) {
         std::mem::discriminant(self).hash(state);
         match self {
             ConfigValue::String(s) => s.hash(state),
+            ConfigValue::Secret(s) => s.hash(state),
             ConfigValue::Integer(i) => i.hash(state),
             ConfigValue::Float(f) => f.to_bits().hash(state),
             ConfigValue::Bool(b) => b.hash(state),
@@ -109,6 +142,12 @@ impl From<String> for ConfigValue {
     }
 }
 
+impl From<SecretString> for ConfigValue {
+    fn from(v: SecretString) -> Self {
+        ConfigValue::Secret(v)
+    }
+}
+
 impl From<i64> for ConfigValue {
     fn from(v: i64) -> Self {
         ConfigValue::Integer(v)
@@ -153,6 +192,7 @@ impl FromConfigValue for String {
     fn from_config_value(value: &ConfigValue, key: &str) -> Result<Self, ConfigError> {
         match value {
             ConfigValue::String(s) => Ok(s.clone()),
+            ConfigValue::Secret(s) => Ok(s.expose_secret().to_string()),
             ConfigValue::Integer(i) => Ok(i.to_string()),
             ConfigValue::Float(f) => Ok(f.to_string()),
             ConfigValue::Bool(b) => Ok(b.to_string()),
@@ -172,14 +212,37 @@ impl FromConfigValue for String {
     }
 }
 
+impl FromConfigValue for SecretString {
+    fn from_config_value(value: &ConfigValue, key: &str) -> Result<Self, ConfigError> {
+        match value {
+            ConfigValue::Secret(s) => Ok(s.clone()),
+            ConfigValue::String(s) => Ok(SecretString::new(s.clone())),
+            ConfigValue::Integer(i) => Ok(SecretString::new(i.to_string())),
+            ConfigValue::Float(f) => Ok(SecretString::new(f.to_string())),
+            ConfigValue::Bool(b) => Ok(SecretString::new(b.to_string())),
+            ConfigValue::Null | ConfigValue::List(_) | ConfigValue::Map(_) => {
+                Err(ConfigError::TypeMismatch {
+                    key: key.to_string(),
+                    expected: "SecretString",
+                })
+            }
+        }
+    }
+}
+
 impl FromConfigValue for i64 {
     fn from_config_value(value: &ConfigValue, key: &str) -> Result<Self, ConfigError> {
         match value {
             ConfigValue::Integer(i) => Ok(*i),
-            ConfigValue::String(s) => s.parse().map_err(|_| ConfigError::TypeMismatch {
-                key: key.to_string(),
-                expected: "i64",
-            }),
+            v if v.as_str().is_some() => {
+                v.as_str()
+                    .unwrap()
+                    .parse()
+                    .map_err(|_| ConfigError::TypeMismatch {
+                        key: key.to_string(),
+                        expected: "i64",
+                    })
+            }
             _ => Err(ConfigError::TypeMismatch {
                 key: key.to_string(),
                 expected: "i64",
@@ -193,10 +256,15 @@ impl FromConfigValue for f64 {
         match value {
             ConfigValue::Float(f) => Ok(*f),
             ConfigValue::Integer(i) => Ok(*i as f64),
-            ConfigValue::String(s) => s.parse().map_err(|_| ConfigError::TypeMismatch {
-                key: key.to_string(),
-                expected: "f64",
-            }),
+            v if v.as_str().is_some() => {
+                v.as_str()
+                    .unwrap()
+                    .parse()
+                    .map_err(|_| ConfigError::TypeMismatch {
+                        key: key.to_string(),
+                        expected: "f64",
+                    })
+            }
             _ => Err(ConfigError::TypeMismatch {
                 key: key.to_string(),
                 expected: "f64",
@@ -219,10 +287,12 @@ impl FromConfigValue for bool {
     fn from_config_value(value: &ConfigValue, key: &str) -> Result<Self, ConfigError> {
         match value {
             ConfigValue::Bool(b) => Ok(*b),
-            ConfigValue::String(s) => parse_bool_str(s).ok_or_else(|| ConfigError::TypeMismatch {
-                key: key.to_string(),
-                expected: "bool",
-            }),
+            v if v.as_str().is_some() => {
+                parse_bool_str(v.as_str().unwrap()).ok_or_else(|| ConfigError::TypeMismatch {
+                    key: key.to_string(),
+                    expected: "bool",
+                })
+            }
             _ => Err(ConfigError::TypeMismatch {
                 key: key.to_string(),
                 expected: "bool",
@@ -281,10 +351,15 @@ impl FromConfigValue for u64 {
                 key: key.to_string(),
                 expected: "u64",
             }),
-            ConfigValue::String(s) => s.parse::<u64>().map_err(|_| ConfigError::TypeMismatch {
-                key: key.to_string(),
-                expected: "u64",
-            }),
+            v if v.as_str().is_some() => {
+                v.as_str()
+                    .unwrap()
+                    .parse::<u64>()
+                    .map_err(|_| ConfigError::TypeMismatch {
+                        key: key.to_string(),
+                        expected: "u64",
+                    })
+            }
             _ => Err(ConfigError::TypeMismatch {
                 key: key.to_string(),
                 expected: "u64",
@@ -316,10 +391,12 @@ impl FromConfigValue for std::time::Duration {
                 })?;
                 Ok(std::time::Duration::from_secs(secs))
             }
-            ConfigValue::String(s) => parse_duration_string(s).ok_or_else(|| ConfigError::TypeMismatch {
-                key: key.to_string(),
-                expected: "Duration (positive integer seconds or string like \"30s\", \"5m\", \"1h\")",
-            }),
+            v if v.as_str().is_some() => parse_duration_string(v.as_str().unwrap()).ok_or_else(
+                || ConfigError::TypeMismatch {
+                    key: key.to_string(),
+                    expected: "Duration (positive integer seconds or string like \"30s\", \"5m\", \"1h\")",
+                },
+            ),
             _ => Err(ConfigError::TypeMismatch {
                 key: key.to_string(),
                 expected: "Duration",

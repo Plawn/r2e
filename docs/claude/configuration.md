@@ -97,35 +97,37 @@ The `deserialize_value<T: DeserializeOwned>(value, key)` helper is also availabl
 
 ---
 
-## Secrets
+## Secrets & External Secret Providers
 
-Syntax in YAML string values:
+### Syntax in YAML string values
 
-| Pattern | Source |
-|---|---|
-| `${VAR}` | Env var (shorthand) |
-| `${VAR:default}` | Env var with fallback value |
-| `${env:VAR}` | Env var (explicit) |
-| `${env:VAR:default}` | Explicit env var with fallback |
-| `${file:/path}` | File contents (trimmed) |
+| Pattern | Source | Redacted (`ConfigValue::Secret`) |
+|---|---|---|
+| `${VAR}` / `${VAR:default}` | Env var (bootstrap Phase 1) | no (use `SecretString` field type to redact) |
+| `${env:VAR}` / `${env:VAR:default}` | Explicit env var (bootstrap Phase 1) | no |
+| `${file:/path}` | File contents (trimmed, bootstrap Phase 1, no default) | **yes** |
+| `${<prefix>:<ref>}` / `${<prefix>:<ref>:default}` | External `SecretProvider` / `SecretSource` (Phase 2 async) | **yes** |
 
-Rules (`secrets::resolve_placeholders`):
+Rules (`secrets::resolve_placeholders` & `templates`):
 
-- **The default is everything after the first colon, verbatim** — `${VAR:-1}`
-  is `-1`, `${VAR:http://localhost:8080}` keeps its colons, `${VAR:}` is the
-  empty string. There is **no shell-style `:-` operator**: `${VAR:-fallback}`
-  yields `-fallback`. `file:` takes no default (`:` belongs to the path).
-- **The default applies only when the variable is not set.** A variable set to
-  the empty string stays empty.
-- **Placeholders nest**: a default may hold one (`${A:${B:x}}`), and a resolved
-  value is rendered in turn (`URL=postgres://${HOST}/app`). A value that refers
-  back to itself fails with `ConfigError::Load("Placeholder cycle A -> B -> A")`.
-  Cycles and unclosed placeholders omit the surrounding value because it
-  may contain credentials.
-- **One error names every missing variable**: `ConfigError::NotFound("A, B,
-  env:C")`, gathered over the whole config (strings, lists and maps).
+- **Two-phase boot resolution**:
+  1. Phase 1 (`load_config`, sync) reads raw YAML + `.env` + profile overlay and builds a bootstrap preview (`r2e_config()`, `config_flag()`, `active_profile()`).
+  2. Phase 2 (`try_build_state().await`, async) resolves bootstrap placeholders (`env:`, `file:`, plain `${VAR}`) on a bootstrap view, runs async `ConfigProvider::load`, skips any unreferenced `SecretProvider` with no YAML section (so test overrides don't require vault credentials), initializes needed `SecretProvider`s with `SecretProviderContext { profile, bootstrap_config }`, single-pass compiles raw YAML templates (preventing double-interpolation from env vars and preserving `${file:...}` taint), batch-resolves all `${<prefix>:...}` references via `SecretSource::resolve_batch`, renders `ConfigValue::Secret(SecretString)`, and binds `LoadableConfig`.
+- **Registration & testing overrides on `AppBuilder`** (order-independent with `load_config`):
+  - `.with_secret_provider(provider)` (`SecretProvider` configured from bootstrap YAML, e.g. `InfisicalSecretProvider::new()`, `HttpJsonSecretProvider::new("vault")`),
+  - `.with_secret_source(prefix, source)` (already-connected `SecretSource`),
+  - `.with_secret_resolver(prefix, resolver)` (bridges a sync `SecretResolver`),
+  - `.override_secret_source(prefix, source)` / `.override_secret_provider(provider)` (first-wins pinned test/dev override matching `override_bean`, e.g. with `InMemorySecretSource` or `DisabledSecretSource`),
+  - `.with_secret_refresh_cooldown(duration)` (optional minimum cooldown between on-demand refreshes).
+- **External secret values are opaque & anti-double-interpolation**: values returned by a `SecretSource` or `${file:...}` are never re-expanded, and env var expansion (`${VAR}`) can never inject `${<prefix>:...}` references into external secret providers.
+- **Confidentiality**: `SecretString` redacts `Debug` (`SecretString([REDACTED])`), implements neither `Display` nor `Serialize`, compares in constant time, and zeroes memory on drop. `ConfigValue` is `#[non_exhaustive]` with `ConfigValue::Secret(SecretString)` so `Debug` (`R2eConfig`, `LiveConfigSnapshot`) and serde `ValueDeserializer` errors (including `char`) never echo secret bytes.
+- **Live template hot-reload, dynamic lookup & introspection**: `LiveConfigRegistry` retains the compiled template dependency graph (`SecretRef -> YAML keys`) and connected `SecretSource` handles. `SecretSource::watch` (supervised by `supervise_secret_watch`) pushes rotations via `SecretUpdateSink::set` / atomic `set_many` (re-rendering interpolated strings, lists, maps, and 1-to-N fan-out) and signals outages via `set_error` / `set_all_errors` (`is_stale() == true`, last value preserved) / `mark_healthy()`. Call `live_handle.refresh().await` or `registry.refresh_key/refresh_secret/refresh_prefix` for cancellation-safe single-flight on-demand refresh (`refresh_prefix` uses `SecretSource::refresh_batch`), `registry.secret_source(prefix)` / `resolve_secret(prefix, name)` / `resolve_secret_ref("prefix:name")` for runtime dynamic lookup (e.g. per-tenant secrets not declared in YAML), and `registry.secret_provider_statuses()` / `has_stale_secrets()` for `/health` / readiness probes.
+- **The default is everything after the first colon, verbatim** — `${VAR:-1}` is `-1`, `${VAR:http://localhost:8080}` keeps its colons, `${VAR:}` is empty. Unregistered well-known secret schemes (`infisical:`, `vault:`, `aws:`, `gcp:`, `azure:`, `kms:`, `secret:`, `secrets:`) emit a warning if they silently fall through as `:default`. Transport/auth errors from a `SecretSource` fail fast and never fall back to `:default`.
+- **One error names every missing variable/secret**: `ConfigError::NotFound("A, infisical:B")`, gathered over the whole config.
 
-Custom resolvers implement `SecretResolver`: `fn resolve(&self, reference: &str) -> Result<String, ConfigError>`.
+Synchronous custom resolvers implement `SecretResolver`: `fn resolve(&self, reference: &str) -> Result<String, ConfigError>`.
+Built-in test/dev sources: `InMemorySecretSource` (mutable thread-safe map with redacted `Debug`) and `DisabledSecretSource` (always returns `NotFound` so `:default` works while required refs fail fast).
+Reusable external provider building blocks (`SecretFetcher`, `SecretCache`, `PollingSecretEngine`, `HttpAuth`/`TokenManager`, `load_ca_cert_pem`, `HttpJsonSecretProvider`, `InfisicalSecretProvider` with `enabled: false`, `recursive`, and `ca-cert-path`) live in the `r2e-secrets` crate (`r2e` feature `secrets`).
 
 ---
 

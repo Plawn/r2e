@@ -1,0 +1,31 @@
+[package]
+name = "r2e-secrets"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["secrets", "config", "infisical", "vault", "r2e"]
+categories = ["config", "authentication"]
+description = "External secret provider engine, generic HTTP/JSON provider, and Infisical backend for R2E"
+
+[features]
+default = ["http", "infisical"]
+# HTTP transport, token-exchange auth manager, and generic `HttpJsonSecretProvider`.
+http = ["dep:reqwest", "dep:url"]
+# First-class Infisical API v3 secret provider (`InfisicalSecretProvider`).
+infisical = ["http"]
+
+[dependencies]
+r2e-core = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+tracing = { workspace = true }
+reqwest = { workspace = true, features = ["json", "rustls"], optional = true }
+url = { workspace = true, optional = true }
+
+[dev-dependencies]
+r2e-core = { workspace = true, features = ["yaml"] }
+tokio = { workspace = true, features = ["full"] }

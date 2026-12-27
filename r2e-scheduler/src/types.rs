@@ -121,6 +121,13 @@ impl r2e_core::config::FromConfigValue for ScheduleConfig {
                         message: e.message,
                     })
             }
+            ConfigValue::Secret(s) => s
+                .expose_secret()
+                .parse()
+                .map_err(|_| ConfigError::Deserialize {
+                    key: key.to_string(),
+                    message: "invalid secret value for schedule".to_string(),
+                }),
             ConfigValue::Integer(i) if *i > 0 => Ok(ScheduleConfig::Interval(
                 crate::duration::PositiveDuration::from_secs(*i as u64)
                     .expect("a strictly positive integer is a positive duration"),

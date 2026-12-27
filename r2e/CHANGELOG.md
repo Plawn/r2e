@@ -24,6 +24,20 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 - Added `yaml` and `validation` features (both enabled by default and included in
   `full`), forwarded to `r2e-core/yaml` and `r2e-core/validation`. Crates depending on
   `r2e` with `default-features = false` drop both `garde` and `serde_yaml` (`unsafe-libyaml`).
+- Inherited from `r2e-core`: `ConfigValue` is now `#[non_exhaustive]` with a new
+  `ConfigValue::Secret(SecretString)` variant, and `ConfigProvider::load` is now
+  `async` (symmetric with `watch`).
+
+### Added
+
+- New optional `secrets` feature (with `secrets-http` and `secrets-infisical`,
+  included in `full`) re-exporting the `r2e-secrets` crate (`r2e::r2e_secrets`,
+  `r2e::secrets`, and `r2e::prelude::*`): generic `SecretFetcher` / `SecretCache` /
+  `PollingSecretEngine`, reusable HTTP `TokenManager` / `HttpJsonSecretProvider`,
+  and `InfisicalSecretProvider` (API v3 + Universal Auth / static token).
+- Re-exported `SecretString`, `SecretProvider`, `SecretSource`, `SecretRef`,
+  `SecretProviderContext`, `SecretWatchContext`, and `SecretUpdateSink` from
+  `r2e-core`.
 
 ## [0.16.0] - 2026-12-16
 

@@ -526,14 +526,16 @@ static PROVIDER_WATCHES: AtomicU32 = AtomicU32::new(0);
 struct CountingProvider;
 
 impl ConfigProvider for CountingProvider {
-    fn load(
-        &self,
-        config: &mut R2eConfig,
-        _ctx: ConfigProviderContext<'_>,
-    ) -> Result<(), ConfigError> {
-        PROVIDER_LOADS.fetch_add(1, Ordering::SeqCst);
-        config.set("provider.key", ConfigValue::String("from-load".into()));
-        Ok(())
+    fn load<'a>(
+        &'a self,
+        config: &'a mut R2eConfig,
+        _ctx: ConfigProviderContext<'a>,
+    ) -> Pin<Box<dyn Future<Output = Result<(), ConfigError>> + Send + 'a>> {
+        Box::pin(async move {
+            PROVIDER_LOADS.fetch_add(1, Ordering::SeqCst);
+            config.set("provider.key", ConfigValue::String("from-load".into()));
+            Ok(())
+        })
     }
 
     fn watch(
@@ -745,4 +747,65 @@ async fn rejected_patch_restores_live_values_pins_and_lazy_seeds() {
     assert_eq!(incoming.get().unwrap(), "during-build");
     assert_eq!(registry.get::<String>("app.unrelated").unwrap(), "original");
     assert!(registry.set("app.live", "allowed-again"));
+}
+
+#[r2e_core::test]
+async fn secret_provider_template_graph_survives_dev_reload_and_restores_on_rollback() {
+    use r2e_core::config::{SecretSource, SecretString, SecretUpdateSink};
+
+    struct StaticMapSource(String);
+    impl SecretSource for StaticMapSource {
+        fn resolve<'a>(
+            &'a self,
+            reference: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<SecretString, ConfigError>> + Send + 'a>> {
+            Box::pin(async move {
+                if reference == "PASS" {
+                    Ok(SecretString::new(self.0.clone()))
+                } else {
+                    Err(ConfigError::NotFound(reference.to_string()))
+                }
+            })
+        }
+    }
+
+    let _serial = dev_serial();
+    r2e_core::invalidate_state_cache();
+    r2e_core::runtime::dev::mark_hot_reload_loop();
+
+    let app1 = AppBuilder::new()
+        .override_config(
+            R2eConfig::from_yaml_str("db:\n  url: \"postgres://u:${vault:PASS}@db1\"\n").unwrap(),
+        )
+        .with_secret_source("vault", StaticMapSource("s1".into()))
+        .load_config::<()>()
+        .build_state()
+        .await
+        .commit_cycle();
+
+    let live = app1.state().get::<LiveConfigRegistry>();
+    let url = live.live_config::<SecretString>("db.url");
+    assert_eq!(url.get().unwrap().expose_secret(), "postgres://u:s1@db1");
+
+    // Cycle 2 changes the template host, then rolls back.
+    let rejected = AppBuilder::new()
+        .override_config(
+            R2eConfig::from_yaml_str("db:\n  url: \"postgres://u:${vault:PASS}@db2\"\n").unwrap(),
+        )
+        .with_secret_source("vault", StaticMapSource("s2".into()))
+        .load_config::<()>()
+        .build_state()
+        .await;
+    assert_eq!(url.get().unwrap().expose_secret(), "postgres://u:s2@db2");
+    drop(rejected);
+    r2e_core::rollback_dev_cycle();
+
+    // Value and template graph are restored to cycle 1 (`@db1`).
+    assert_eq!(url.get().unwrap().expose_secret(), "postgres://u:s1@db1");
+    let sink = SecretUpdateSink::new("vault", live);
+    assert_eq!(sink.set("PASS", "rotated"), 1);
+    assert_eq!(
+        url.get().unwrap().expose_secret(),
+        "postgres://u:rotated@db1"
+    );
 }
