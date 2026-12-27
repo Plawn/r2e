@@ -167,11 +167,11 @@ mod integration {
         // Sanity: the workers config parsed to Some(2).
         assert_eq!(app.workers().unwrap(), Some(2));
 
-        // `run()` installs a signal handler and serves until SIGINT/SIGTERM.
-        // Drive it on a background task; we trigger a graceful shutdown via
-        // SIGINT once the assertions are done so the worker threads exit and
-        // `run()` returns cleanly (aborting the future would leak the worker
-        // OS threads and hang the test binary at exit).
+        // Drive `run()` on a background task and shut it down via its own
+        // `StopHandle` once the assertions are done so worker threads exit
+        // cleanly without sending a process-wide `SIGINT` that would kill
+        // sibling `app.run()` tests executing concurrently in this binary.
+        let stop = app.stop_handle();
         let server = r2e_core::rt::spawn(async move { app.run().await.map_err(|e| e.to_string()) });
 
         // Wait until the server is accepting connections.
@@ -193,23 +193,14 @@ mod integration {
                 .unwrap_or_else(|e| panic!("request {i} failed: {e}"));
         }
 
-        // Trigger graceful shutdown (SIGINT → tokio Ctrl-C handler in
-        // `run()`), then confirm `run()` returns within a bounded time.
-        // The short sleep gives the spawned shutdown task time to reach
-        // `ctrl_c().await` — serving readiness alone does not strictly
-        // happen-after handler installation.
-        tokio::time::sleep(Duration::from_millis(200)).await;
-        // SAFETY: raising SIGINT on our own process; tokio has a handler.
-        unsafe {
-            libc::raise(libc::SIGINT);
-        }
+        stop.stop();
 
         let joined = tokio::time::timeout(Duration::from_secs(10), server).await;
         match joined {
             Ok(Ok(Ok(()))) => {}
             Ok(Ok(Err(e))) => panic!("server returned error: {e}"),
             Ok(Err(join_err)) => panic!("server task join error: {join_err}"),
-            Err(_) => panic!("server did not shut down within 10s after SIGINT"),
+            Err(_) => panic!("server did not shut down within 10s after stop()"),
         }
     }
 
