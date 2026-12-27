@@ -4,6 +4,8 @@ All notable changes to `r2e-secrets` are documented here.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-12-27
+
 ### Added
 
 - Initial release of `r2e-secrets`:
@@ -22,3 +24,8 @@ All notable changes to `r2e-secrets` are documented here.
     Infisical API v3 (Universal Auth or static token, `enabled: false`,
     `recursive`, `ca-cert-path`, single-call batch fetch, single-secret
     on-demand refresh, YAML-driven configuration).
+
+### Changed
+
+- Built against `r2e-core` 0.14.0 — its breaking changes surface through this crate's re-exports (see [`r2e-core/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-core-v0.14.0/r2e-core/CHANGELOG.md)).
+

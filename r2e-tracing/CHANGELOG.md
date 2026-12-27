@@ -12,6 +12,13 @@ and uses the section as the GitHub release notes.
 
 ## [Unreleased]
 
+## [0.1.3] - 2026-12-27
+
+### Added
+
+- `install_summary(options, contributed, source)`: the one-line description of the
+  effective subscriber options, and `SpanEvents::as_str()` (#242).
+
 ## [0.1.2] - 2026-12-16
 
 ### Changed

@@ -15,6 +15,13 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-27
+
+### Changed
+
+- Internal split of the crate root into `cancel`, `control_plane`, `net`, `runtime`,
+  `task` and `time` modules (#242). Every public item keeps its path at the crate root.
+
 ## [0.6.3] - 2026-12-16
 
 ### Changed

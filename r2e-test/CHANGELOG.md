@@ -15,6 +15,23 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-27
+
+### Added
+
+- `RequestBuilder<T>`: one builder behind `TestRequest` and `SessionRequest`, which are
+  now type aliases of it (#242).
+
+### Fixed
+
+- `SetCookie` keeps the original case of `Path`, `Domain` and `Expires` (#242).
+
+### Changed
+
+- Built against `r2e-core` 0.14.0 — its breaking changes surface through this crate's re-exports (see [`r2e-core/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-core-v0.14.0/r2e-core/CHANGELOG.md)).
+- Built against `r2e-security` 0.15.0 — its breaking changes surface through this crate's re-exports (see [`r2e-security/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-security-v0.15.0/r2e-security/CHANGELOG.md)).
+- Built against `r2e-grpc` 0.15.0 — its breaking changes surface through this crate's re-exports (see [`r2e-grpc/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-grpc-v0.15.0/r2e-grpc/CHANGELOG.md)).
+
 ## [0.14.0] - 2026-12-16
 
 ### Changed

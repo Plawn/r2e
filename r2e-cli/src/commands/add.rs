@@ -6,7 +6,7 @@ use std::path::Path;
 /// `scripts/bump-version.sh` when the facade moves and checked by
 /// `scripts/check-versions.sh`.
 #[doc(hidden)]
-pub const R2E_DEP_VERSION: &str = "0.16";
+pub const R2E_DEP_VERSION: &str = "0.17";
 
 /// Current `major.minor` versions of independently-versioned companion crates
 /// inserted directly when the project does not go through the `r2e` facade.
