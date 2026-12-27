@@ -219,7 +219,8 @@ impl KafkaConfig {
     }
 
     /// Build an rdkafka `ClientConfig` for the consumer.
-    pub(crate) fn to_consumer_client_config(&self) -> rdkafka::ClientConfig {
+    #[doc(hidden)]
+    pub fn to_consumer_client_config(&self) -> rdkafka::ClientConfig {
         let mut config = self.base_client_config();
         let auto_commit = if self.enable_auto_commit {
             "true"
