@@ -164,34 +164,6 @@ pub(crate) fn scan_on_start_methods(item_impl: &ItemImpl) -> syn::Result<Vec<OnS
 pub(crate) fn reject_bean_lifecycle_clashes(item_impl: &ItemImpl) -> syn::Result<()> {
     const MATRIX: &[(&str, &[&str], &str)] = &[
         (
-            "post_construct",
-            &[
-                "pre_destroy",
-                "on_start",
-                "scheduled",
-                "consumer",
-                "async_exec",
-                "intercept",
-            ],
-            "#[post_construct] cannot be combined with #[pre_destroy], #[on_start], \
-             #[scheduled], #[consumer], #[async_exec], or #[intercept] on the same method — \
-             it is a plain initialization hook that runs once at graph construction",
-        ),
-        (
-            "pre_destroy",
-            &[
-                "post_construct",
-                "on_start",
-                "scheduled",
-                "consumer",
-                "async_exec",
-                "intercept",
-            ],
-            "#[pre_destroy] cannot be combined with #[post_construct], #[on_start], \
-             #[scheduled], #[consumer], #[async_exec], or #[intercept] on the same method — \
-             it is a plain disposal hook that runs once at shutdown",
-        ),
-        (
             "on_start",
             &[
                 "post_construct",
@@ -204,6 +176,34 @@ pub(crate) fn reject_bean_lifecycle_clashes(item_impl: &ItemImpl) -> syn::Result
             "#[on_start] cannot be combined with #[post_construct], #[pre_destroy], \
              #[scheduled], #[consumer], #[async_exec], or #[intercept] on the same \
              method — it is a plain startup observer that runs once at boot",
+        ),
+        (
+            "pre_destroy",
+            &[
+                "post_construct",
+                "on_start",
+                "scheduled",
+                "consumer",
+                "async_exec",
+                "intercept",
+            ],
+            "#[pre_destroy] cannot be combined with #[post_construct], #[scheduled], \
+             #[consumer], #[async_exec], or #[intercept] on the same method — \
+             it is a plain disposal hook that runs once at shutdown",
+        ),
+        (
+            "post_construct",
+            &[
+                "pre_destroy",
+                "on_start",
+                "scheduled",
+                "consumer",
+                "async_exec",
+                "intercept",
+            ],
+            "#[post_construct] cannot be combined with #[pre_destroy], #[on_start], \
+             #[scheduled], #[consumer], #[async_exec], or #[intercept] on the same method — \
+             it is a plain initialization hook that runs once at graph construction",
         ),
     ];
 
