@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-27
+
 ### Breaking
 
 - Feature-gated `garde` behind `validation` and `serde_yaml` behind `yaml` (CT-3).
@@ -125,6 +127,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   on production boots (`reuse.is_none()`).
 - `dev-reload` cycle cache statics are consolidated under a single `DevCycleState`
   mutex for atomic commit/rollback/invalidation.
+
+### Changed
+
+- Built against `r2e-http` 0.9.0 — its breaking changes surface through this crate's re-exports (see [`r2e-http/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-http-v0.9.0/r2e-http/CHANGELOG.md)).
+- Built against `r2e-macros` 0.16.0 — its breaking changes surface through this crate's re-exports (see [`r2e-macros/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-macros-v0.16.0/r2e-macros/CHANGELOG.md)).
 
 ## [0.13.0] - 2026-12-16
 

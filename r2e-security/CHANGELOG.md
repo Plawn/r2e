@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-27
+
 ### Breaking
 
 - `SecurityConfig` is now `#[non_exhaustive]` and gains `pub token_cache: Option<TokenCacheConfig>`
@@ -28,6 +30,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   `security.jwt.token-cache-max-entries`, `JwtClaimsValidator::with_token_cache`,
   `validate_shared`, `clear_token_cache`). Keys are SHA-256 digests and expiry is
   clamped to `min(token.exp + leeway, now + ttl)`.
+
+### Changed
+
+- Built against `r2e-core` 0.14.0 — its breaking changes surface through this crate's re-exports (see [`r2e-core/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-core-v0.14.0/r2e-core/CHANGELOG.md)).
+- Built against `r2e-grpc` 0.15.0 — its breaking changes surface through this crate's re-exports (see [`r2e-grpc/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-grpc-v0.15.0/r2e-grpc/CHANGELOG.md)).
 
 ## [0.14.0] - 2026-12-16
 

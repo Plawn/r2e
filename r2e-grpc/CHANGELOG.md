@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-27
+
 ### Breaking
 
 - `GrpcServer::with_grpc_web_cors` (`web` feature) now takes
@@ -26,6 +28,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 - The `Bearer` scheme in `authorization` metadata is matched case-insensitively, and the
   status of a refused token no longer includes the validator's error text (#242).
+
+### Changed
+
+- Built against `r2e-core` 0.14.0 — its breaking changes surface through this crate's re-exports (see [`r2e-core/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-core-v0.14.0/r2e-core/CHANGELOG.md)).
+- Built against `r2e-macros` 0.16.0 — its breaking changes surface through this crate's re-exports (see [`r2e-macros/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-macros-v0.16.0/r2e-macros/CHANGELOG.md)).
 
 ## [0.14.0] - 2026-12-16
 

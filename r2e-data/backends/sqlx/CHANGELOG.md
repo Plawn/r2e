@@ -15,11 +15,16 @@ in the root [`CHANGELOG.md`](../../../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-27
+
 ### Changed
 
 - The datasource primitives shared with `r2e-data-diesel` (`DataSourceTag`,
   `DefaultDataSource`, `datasource_tag!`, `DataSourceConfig`) now live in the new
   `r2e-data` crate and are re-exported from here under the same names (#242).
+- Built against `r2e-core` 0.14.0 — its breaking changes surface through this crate's re-exports (see [`r2e-core/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-core-v0.14.0/r2e-core/CHANGELOG.md)).
+- Built against `r2e-data` 0.2.0 — its breaking changes surface through this crate's re-exports (see [`r2e-data/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-data-v0.2.0/r2e-data/CHANGELOG.md)).
+- Built against `r2e-tenant` 0.14.0 — its breaking changes surface through this crate's re-exports (see [`r2e-tenant/CHANGELOG.md`](https://github.com/Plawn/r2e/blob/r2e-tenant-v0.14.0/r2e-tenant/CHANGELOG.md)).
 
 ## [0.13.0] - 2026-12-16
 

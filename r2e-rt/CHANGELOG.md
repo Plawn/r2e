@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.6.4] - 2026-12-27
+
 ### Changed
 
 - Internal split of the crate root into `cancel`, `control_plane`, `net`, `runtime`,

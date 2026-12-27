@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.6.3] - 2026-12-27
+
 ### Added
 
 - `InMemoryStore::with_max_entries` / `shared_with_max_entries`: optional capacity bound

@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.7.3] - 2026-12-27
+
 ### Changed
 
 - Internal deduplication of the HTTP calls made by `DevOpenFga` and `DevKeycloak`, and

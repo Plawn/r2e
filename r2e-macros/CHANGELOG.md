@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.16.0] - 2026-12-27
+
 ### Breaking
 
 - Rejected the removed legacy `#[identity]` parameter attribute on `#[grpc_routes]`

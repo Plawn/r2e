@@ -15,6 +15,12 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.17.0] - 2026-12-27
+
+### Changed
+
+- Tracks `r2e` 0.17.0: `r2e new`, `r2e add` and `r2e docs --llm` target that facade version.
+
 ## [0.16.0] - 2026-12-16
 
 ### Changed

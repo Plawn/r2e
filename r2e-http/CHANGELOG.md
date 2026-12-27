@@ -15,6 +15,8 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+## [0.9.0] - 2026-12-27
+
 ### Breaking
 
 - Re-exported `tower_http` modules (`r2e_http::layers::{cors, normalize_path,
