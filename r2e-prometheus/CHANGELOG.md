@@ -15,6 +15,10 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Changed
+
+- Resolved series handles are cached per label tuple on the request hot path (#240).
+
 ## [0.13.0] - 2026-12-16
 
 ### Changed

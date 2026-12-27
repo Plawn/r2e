@@ -15,6 +15,15 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Added
+
+- `RequestBuilder<T>`: one builder behind `TestRequest` and `SessionRequest`, which are
+  now type aliases of it (#242).
+
+### Fixed
+
+- `SetCookie` keeps the original case of `Path`, `Domain` and `Expires` (#242).
+
 ## [0.14.0] - 2026-12-16
 
 ### Changed

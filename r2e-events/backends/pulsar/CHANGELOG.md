@@ -15,6 +15,12 @@ in the root [`CHANGELOG.md`](../../../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Changed
+
+- `map_pulsar_error` classifies errors by variant instead of by message text; only
+  connection, service-discovery and authentication errors map to
+  `EventBusError::Connection` (#242).
+
 ## [0.13.0] - 2026-12-16
 
 ### Changed

@@ -15,6 +15,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Changed
+
+- Fewer allocations on the hot path: existing buckets are looked up without allocating and
+  guard keys are built in a stack buffer (#239).
+
 ## [0.13.0] - 2026-12-16
 
 ### Changed

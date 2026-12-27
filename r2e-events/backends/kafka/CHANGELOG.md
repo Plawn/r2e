@@ -15,6 +15,10 @@ in the root [`CHANGELOG.md`](../../../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Changed
+
+- The final synchronous offset commit is offloaded from the async runtime (#240).
+
 ## [0.13.0] - 2026-12-16
 
 ### Changed

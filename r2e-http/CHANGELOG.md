@@ -25,6 +25,13 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   `tower-http` `0.7` type into `r2e` must align their direct `tower-http`
   dependency to `0.6`.
 
+### Added
+
+- HTTP/1 and HTTP/2 tuning on `ServeOptions`: `http1_keep_alive`,
+  `http1_header_read_timeout`, `http1_pipeline_flush`, `http2_adaptive_window`,
+  `http2_max_concurrent_streams`, `http2_keep_alive_interval`,
+  `http2_keep_alive_timeout` (#239).
+
 ## [0.8.0] - 2026-12-16
 
 ### Breaking

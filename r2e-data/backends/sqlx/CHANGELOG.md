@@ -15,6 +15,12 @@ in the root [`CHANGELOG.md`](../../../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Changed
+
+- The datasource primitives shared with `r2e-data-diesel` (`DataSourceTag`,
+  `DefaultDataSource`, `datasource_tag!`, `DataSourceConfig`) now live in the new
+  `r2e-data` crate and are re-exported from here under the same names (#242).
+
 ## [0.13.0] - 2026-12-16
 
 ### Changed

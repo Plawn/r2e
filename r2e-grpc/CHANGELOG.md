@@ -22,6 +22,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   deduplicate `tower-http` across the workspace alongside `r2e-http` and
   `reqwest 0.13`.
 
+### Fixed
+
+- The `Bearer` scheme in `authorization` metadata is matched case-insensitively, and the
+  status of a refused token no longer includes the validator's error text (#242).
+
 ## [0.14.0] - 2026-12-16
 
 ### Added

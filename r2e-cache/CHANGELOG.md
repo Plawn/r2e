@@ -15,6 +15,15 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Added
+
+- `InMemoryStore::with_max_entries` / `shared_with_max_entries`: optional capacity bound
+  (expired entries are swept first, then a bounded batch is evicted), and
+  `InMemoryStore::evict_expired` (#239).
+- Synchronous fast paths on `CacheStore` (`try_get_sync`, `try_set_sync`,
+  `try_remove_sync`, `try_remove_by_prefix_sync`), with defaults that fall back to the
+  async methods: existing backends need no change (#239).
+
 ## [0.6.2] - 2026-12-16
 
 ### Changed

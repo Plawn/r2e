@@ -15,6 +15,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Changed
+
+- `Cache` and `CacheInvalidate` use the synchronous fast paths of `CacheStore` when the
+  backend offers them (#239).
+
 ## [0.13.0] - 2026-12-16
 
 ### Changed

@@ -15,6 +15,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Added
+
+- `PoolExecutor::register_shutdown_drain`: registers the pool's post-HTTP-drain graceful
+  shutdown from a plugin's `build` (#242).
+
 ## [0.13.0] - 2026-12-16
 
 ### Changed

@@ -15,6 +15,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Fixed
+
+- An invalid `tenancy.*` value fails startup with a `PluginBuildError` from the `Tenancy`
+  and `PerTenant` plugins instead of a panic (#242).
+
 ## [0.13.0] - 2026-12-16
 
 ### Changed

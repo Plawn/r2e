@@ -15,6 +15,10 @@ in the root [`CHANGELOG.md`](../../../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Changed
+
+- `emit_nowait` batches messages before sending them to the broker (#240).
+
 ## [0.13.0] - 2026-12-16
 
 ### Changed

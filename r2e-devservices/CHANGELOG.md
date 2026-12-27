@@ -15,6 +15,11 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Changed
+
+- Internal deduplication of the HTTP calls made by `DevOpenFga` and `DevKeycloak`, and
+  inline tests moved to `tests/` (#242). No public API change.
+
 ## [0.7.2] - 2026-11-29
 
 ### Changed
