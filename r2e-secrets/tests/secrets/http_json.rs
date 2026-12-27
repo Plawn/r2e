@@ -182,3 +182,68 @@ app:
 
     server_shutdown.cancel();
 }
+
+#[r2e_core::test]
+async fn http_json_disabled_mode_and_per_key_url_encoding() {
+    // Disabled mode boots cleanly without `url` when placeholders carry defaults.
+    let disabled_yaml = r#"
+vault:
+  enabled: false
+
+app:
+  pass: "${vault:SECRET_KEY:dev-default}"
+"#;
+    let disabled_app = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str(disabled_yaml).unwrap())
+        .with_secret_provider(HttpJsonSecretProvider::new("vault"))
+        .load_config::<()>()
+        .try_build_state()
+        .await
+        .expect("disabled HTTP/JSON provider should boot with default fallback");
+    let dcfg: R2eConfig = r2e_core::BeanAccess::get(disabled_app.state());
+    assert_eq!(dcfg.get::<String>("app.pass").unwrap(), "dev-default");
+
+    // Special characters (slash, space, query delimiter) in per-key reference are percent-encoded.
+    let routes = Routes::new().route(
+        "/secrets/{key}",
+        get(|_state: (), req: Request| async move {
+            let raw_path = req.uri().path();
+            if raw_path == "/secrets/dir%2Fmy%20key%3Fx%3D1" && req.uri().query().is_none() {
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({"value": "encoded-ok"})),
+                )
+            } else {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({"got": raw_path})),
+                )
+            }
+        }),
+    );
+
+    let (base_url, server_shutdown) = spawn_mock_http_server(routes).await;
+    let yaml = format!(
+        r#"
+remote:
+  url: "{base_url}/secrets/{{key}}"
+  mode: "per-key"
+  data-path: "value"
+
+app:
+  tricky: "${{remote:dir/my key?x=1}}"
+"#
+    );
+    let app = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str(&yaml).unwrap())
+        .with_secret_provider(HttpJsonSecretProvider::new("remote"))
+        .load_config::<()>()
+        .try_build_state()
+        .await
+        .expect("percent-encoded per-key lookup should succeed");
+
+    let cfg: R2eConfig = r2e_core::BeanAccess::get(app.state());
+    assert_eq!(cfg.get::<String>("app.tricky").unwrap(), "encoded-ok");
+
+    server_shutdown.cancel();
+}

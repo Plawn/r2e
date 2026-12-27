@@ -326,6 +326,10 @@ struct BuilderConfig {
     config_providers: Vec<Arc<dyn crate::config::ConfigProvider>>,
     /// External secret providers applied during Phase 2 (`try_build_state`).
     secret_providers: Vec<Box<dyn crate::config::SecretProvider>>,
+    /// Secret provider prefixes pinned via `override_secret_source` /
+    /// `override_secret_provider` (first-wins test overrides; later
+    /// `with_secret_*` registrations for these prefixes are silently ignored).
+    pinned_secret_prefixes: std::collections::HashSet<String>,
     /// Optional minimum cooldown between on-demand refreshes of the same secret ref.
     secret_refresh_cooldown: Duration,
     /// Raw Phase-1 config load awaiting Phase-2 async finalization in `try_build_state`.

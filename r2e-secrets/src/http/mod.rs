@@ -4,5 +4,8 @@
 mod auth;
 mod json_provider;
 
-pub use auth::{build_http_client, send_authed, HttpAuth, TokenExchanger, TokenManager, TokenResponse};
+pub use auth::{
+    build_http_client, load_ca_cert_pem, send_authed, HttpAuth, TokenExchanger, TokenManager,
+    TokenResponse,
+};
 pub use json_provider::{HttpJsonSecretConfig, HttpJsonSecretProvider};

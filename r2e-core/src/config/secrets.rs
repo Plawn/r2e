@@ -198,7 +198,7 @@ pub trait SecretSource: Send + Sync + 'static {
     }
 
     /// On-demand refresh for a single secret reference (called by
-    /// `LiveConfig::refresh` / `LiveConfigRegistry::refresh_*`).
+    /// `LiveConfig::refresh` / `LiveConfigRegistry::refresh_secret`).
     ///
     /// Providers with an internal cache should override this to bypass or
     /// invalidate cached entries before fetching from the upstream vault.
@@ -207,6 +207,33 @@ pub trait SecretSource: Send + Sync + 'static {
         reference: &'a str,
     ) -> Pin<Box<dyn Future<Output = Result<SecretString, ConfigError>> + Send + 'a>> {
         self.resolve(reference)
+    }
+
+    /// On-demand batch refresh for multiple secret references (called by
+    /// `LiveConfigRegistry::refresh_prefix`).
+    ///
+    /// Network providers (Infisical, Vault KV, HTTP bulk) should override this
+    /// to invalidate cached entries and fetch all references in a single
+    /// round-trip instead of N sequential calls.
+    fn refresh_batch<'a>(
+        &'a self,
+        references: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = Result<HashMap<String, SecretString>, ConfigError>> + Send + 'a>>
+    {
+        let owned: Vec<String> = references.iter().map(|r| (*r).to_string()).collect();
+        Box::pin(async move {
+            let mut out = HashMap::with_capacity(owned.len());
+            for reference in owned {
+                match self.refresh(&reference).await {
+                    Ok(secret) => {
+                        out.insert(reference, secret);
+                    }
+                    Err(ConfigError::NotFound(_)) => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(out)
+        })
     }
 
     /// Watch for runtime secret rotations under supervision
@@ -331,6 +358,148 @@ impl<R: SecretResolver + 'static> SecretSource for SyncSecretResolverSource<R> {
     ) -> Pin<Box<dyn Future<Output = Result<SecretString, ConfigError>> + Send + 'a>> {
         let res = self.resolver.resolve(reference).map(SecretString::new);
         Box::pin(async move { res })
+    }
+}
+
+/// Inert [`SecretSource`] that reports every reference as `NotFound` and
+/// performs no network or background watch activity.
+///
+/// Returned by providers when disabled via config (`<prefix>.enabled: false`)
+/// so placeholders with `:default` fallbacks and dev/test overrides continue to
+/// work while un-defaulted secret references still fail fast at boot.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DisabledSecretSource;
+
+impl SecretSource for DisabledSecretSource {
+    fn resolve<'a>(
+        &'a self,
+        reference: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<SecretString, ConfigError>> + Send + 'a>> {
+        let name = reference.to_string();
+        Box::pin(async move { Err(ConfigError::NotFound(name)) })
+    }
+
+    fn resolve_batch<'a>(
+        &'a self,
+        _references: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = Result<HashMap<String, SecretString>, ConfigError>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(HashMap::new()) })
+    }
+
+    fn refresh_batch<'a>(
+        &'a self,
+        _references: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = Result<HashMap<String, SecretString>, ConfigError>> + Send + 'a>>
+    {
+        Box::pin(async { Ok(HashMap::new()) })
+    }
+}
+
+/// Thread-safe in-memory [`SecretSource`] designed for tests, local dev, and
+/// `AppBuilder::override_secret_source`.
+///
+/// `Clone` shares the underlying map (`Arc<RwLock<...>>`), so a test can keep a
+/// handle to mutate secrets via [`set`](Self::set) / [`remove`](Self::remove)
+/// and exercise `LiveConfig::refresh()` after boot. `Debug` never prints values.
+#[derive(Clone, Default)]
+pub struct InMemorySecretSource {
+    values: Arc<std::sync::RwLock<HashMap<String, SecretString>>>,
+}
+
+impl fmt::Debug for InMemorySecretSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let len = self.values.read().map(|m| m.len()).unwrap_or(0);
+        f.debug_struct("InMemorySecretSource")
+            .field("len", &len)
+            .finish()
+    }
+}
+
+impl InMemorySecretSource {
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Insert or update a secret in place.
+    pub fn set(&self, name: impl Into<String>, value: impl Into<SecretString>) -> &Self {
+        self.values
+            .write()
+            .unwrap()
+            .insert(name.into(), value.into());
+        self
+    }
+
+    /// Remove a secret so subsequent resolutions/refreshes return `NotFound`.
+    pub fn remove(&self, name: &str) -> Option<SecretString> {
+        self.values.write().unwrap().remove(name)
+    }
+}
+
+impl<K, V, const N: usize> From<[(K, V); N]> for InMemorySecretSource
+where
+    K: Into<String>,
+    V: Into<SecretString>,
+{
+    fn from(entries: [(K, V); N]) -> Self {
+        let map = entries
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        Self {
+            values: Arc::new(std::sync::RwLock::new(map)),
+        }
+    }
+}
+
+impl<K, V> FromIterator<(K, V)> for InMemorySecretSource
+where
+    K: Into<String>,
+    V: Into<SecretString>,
+{
+    fn from_iter<T: IntoIterator<Item = (K, V)>>(iter: T) -> Self {
+        let map = iter
+            .into_iter()
+            .map(|(k, v)| (k.into(), v.into()))
+            .collect();
+        Self {
+            values: Arc::new(std::sync::RwLock::new(map)),
+        }
+    }
+}
+
+impl SecretSource for InMemorySecretSource {
+    fn resolve<'a>(
+        &'a self,
+        reference: &'a str,
+    ) -> Pin<Box<dyn Future<Output = Result<SecretString, ConfigError>> + Send + 'a>> {
+        let found = self.values.read().unwrap().get(reference).cloned();
+        let name = reference.to_string();
+        Box::pin(async move { found.ok_or(ConfigError::NotFound(name)) })
+    }
+
+    fn resolve_batch<'a>(
+        &'a self,
+        references: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = Result<HashMap<String, SecretString>, ConfigError>> + Send + 'a>>
+    {
+        let guard = self.values.read().unwrap();
+        let mut out = HashMap::with_capacity(references.len());
+        for &name in references {
+            if let Some(val) = guard.get(name) {
+                out.insert(name.to_string(), val.clone());
+            }
+        }
+        Box::pin(async move { Ok(out) })
+    }
+
+    fn refresh_batch<'a>(
+        &'a self,
+        references: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = Result<HashMap<String, SecretString>, ConfigError>> + Send + 'a>>
+    {
+        self.resolve_batch(references)
     }
 }
 

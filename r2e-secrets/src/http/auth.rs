@@ -99,6 +99,21 @@ pub enum HttpAuth {
     Token(Arc<TokenManager>),
 }
 
+/// Read an optional custom CA certificate PEM file from disk (for self-hosted
+/// Infisical, internal Vault, or corporate PKI endpoints).
+pub fn load_ca_cert_pem(path: Option<&std::path::Path>) -> Result<Option<Vec<u8>>, ConfigError> {
+    let Some(path) = path else {
+        return Ok(None);
+    };
+    let bytes = std::fs::read(path).map_err(|e| {
+        ConfigError::Load(format!(
+            "failed to read CA certificate file '{}': {e}",
+            path.display()
+        ))
+    })?;
+    Ok(Some(bytes))
+}
+
 /// Build a `reqwest::Client` configured with `timeout` and optional custom CA PEM.
 pub fn build_http_client(
     timeout: Duration,
@@ -125,20 +140,24 @@ where
     F: FnMut() -> reqwest::RequestBuilder,
 {
     let (req, used_token) = apply_auth(auth, build_request()).await?;
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| ConfigError::Load(format!("secret backend HTTP request failed: {e}")))?;
+    let resp = req.send().await.map_err(|e| {
+        ConfigError::Load(format!(
+            "secret backend HTTP request failed: {}",
+            e.without_url()
+        ))
+    })?;
 
     if resp.status() == reqwest::StatusCode::UNAUTHORIZED
         && let (HttpAuth::Token(mgr), Some(rejected)) = (auth, used_token)
     {
         mgr.invalidate_if_matches(&rejected).await;
         let (retry_req, _) = apply_auth(auth, build_request()).await?;
-        return retry_req
-            .send()
-            .await
-            .map_err(|e| ConfigError::Load(format!("secret backend HTTP retry failed: {e}")));
+        return retry_req.send().await.map_err(|e| {
+            ConfigError::Load(format!(
+                "secret backend HTTP retry failed: {}",
+                e.without_url()
+            ))
+        });
     }
 
     Ok(resp)

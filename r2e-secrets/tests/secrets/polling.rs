@@ -41,6 +41,10 @@ impl MockFetcher {
             .insert(k.to_string(), SecretString::new(v));
     }
 
+    fn remove(&self, k: &str) {
+        self.secrets.write().unwrap().remove(k);
+    }
+
     fn set_fail(&self, err: Option<&str>) {
         *self.fail.write().unwrap() = err.map(str::to_string);
     }
@@ -200,7 +204,12 @@ db:
     fetcher.set_fail(None);
     fetcher.set("PASS", "v3-polled");
     fetcher.set("HOST", "db3");
-    r2e_core::rt::sleep(Duration::from_millis(70)).await;
+    for _ in 0..30 {
+        if !url.snapshot().is_stale() {
+            break;
+        }
+        r2e_core::rt::sleep(Duration::from_millis(20)).await;
+    }
 
     assert!(!url.snapshot().is_stale());
     assert_eq!(
@@ -212,6 +221,108 @@ db:
     r2e_core::rt::timeout(Duration::from_secs(1), task)
         .await
         .expect("watch must stop on shutdown token")
+        .unwrap()
+        .unwrap();
+}
+
+#[r2e_core::test]
+async fn polling_engine_marks_deleted_secret_stale_and_refresh_prefix_uses_batch() {
+    let fetcher = MockFetcher::new(&[("PASS", "p1"), ("HOST", "h1")]);
+    let engine = Arc::new(PollingSecretEngine::new(
+        ArcFetcher(fetcher.clone()),
+        PollingConfig::default()
+            .with_poll_interval(Some(Duration::from_millis(25)))
+            .with_jitter_ratio(0.0),
+    ));
+
+    struct SharedEngine(Arc<PollingSecretEngine<ArcFetcher>>);
+    impl SecretSource for SharedEngine {
+        fn resolve<'a>(
+            &'a self,
+            r: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<SecretString, ConfigError>> + Send + 'a>> {
+            self.0.resolve(r)
+        }
+        fn resolve_batch<'a>(
+            &'a self,
+            refs: &'a [&'a str],
+        ) -> Pin<
+            Box<dyn Future<Output = Result<HashMap<String, SecretString>, ConfigError>> + Send + 'a>,
+        > {
+            self.0.resolve_batch(refs)
+        }
+        fn refresh<'a>(
+            &'a self,
+            r: &'a str,
+        ) -> Pin<Box<dyn Future<Output = Result<SecretString, ConfigError>> + Send + 'a>> {
+            self.0.refresh(r)
+        }
+        fn refresh_batch<'a>(
+            &'a self,
+            refs: &'a [&'a str],
+        ) -> Pin<
+            Box<dyn Future<Output = Result<HashMap<String, SecretString>, ConfigError>> + Send + 'a>,
+        > {
+            self.0.refresh_batch(refs)
+        }
+    }
+
+    let yaml = r#"
+db:
+  pass: "${vault:PASS}"
+  host: "${vault:HOST}"
+"#;
+    let app = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str(yaml).unwrap())
+        .with_secret_source("vault", SharedEngine(engine.clone()))
+        .load_config::<()>()
+        .try_build_state()
+        .await
+        .unwrap();
+
+    let live: LiveConfigRegistry = r2e_core::BeanAccess::get(app.state());
+    let pass: LiveConfig<SecretString> = live.live_config("db.pass");
+    let host: LiveConfig<SecretString> = live.live_config("db.host");
+    assert_eq!(fetcher.batch_calls.load(Ordering::SeqCst), 1);
+
+    // `refresh_prefix` invokes `refresh_batch` -> 1 batch call, 0 single calls.
+    fetcher.set("PASS", "p2");
+    assert_eq!(live.refresh_prefix("vault").await.unwrap(), 1);
+    assert_eq!(fetcher.batch_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(fetcher.one_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(pass.get().unwrap().expose_secret(), "p2");
+
+    // Watch detects deleted secret and marks ONLY its key stale while keeping last value.
+    let token = CancelToken::new();
+    let watch_ctx = SecretWatchContext::new(
+        "test",
+        "vault",
+        vec!["HOST".into(), "PASS".into()],
+        token.clone(),
+    );
+    let task = r2e_core::rt::spawn(
+        engine
+            .clone()
+            .watch(watch_ctx, SecretUpdateSink::new("vault", live.clone())),
+    );
+
+    fetcher.remove("PASS");
+    for _ in 0..20 {
+        if pass.snapshot().is_stale() {
+            break;
+        }
+        r2e_core::rt::sleep(Duration::from_millis(15)).await;
+    }
+
+    assert!(pass.snapshot().is_stale());
+    assert_eq!(pass.get().unwrap().expose_secret(), "p2");
+    assert!(!host.snapshot().is_stale());
+    assert_eq!(host.get().unwrap().expose_secret(), "h1");
+
+    token.cancel();
+    r2e_core::rt::timeout(Duration::from_secs(1), task)
+        .await
+        .expect("watch must stop")
         .unwrap()
         .unwrap();
 }

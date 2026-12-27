@@ -7,9 +7,9 @@ use std::time::Duration;
 
 use r2e_core::config::{
     supervise_secret_watch_with_backoff, ConfigError, ConfigProperties, ConfigProvider,
-    ConfigProviderContext, ConfigValue, LiveConfig, LiveConfigRegistry, R2eConfig, SecretProvider,
-    SecretProviderContext, SecretResolver, SecretSource, SecretString, SecretUpdateSink,
-    SecretWatchContext, SerdeConfig,
+    ConfigProviderContext, ConfigValue, DisabledSecretSource, InMemorySecretSource, LiveConfig,
+    LiveConfigRegistry, R2eConfig, SecretProvider, SecretProviderContext, SecretResolver,
+    SecretSource, SecretString, SecretUpdateSink, SecretWatchContext, SerdeConfig,
 };
 use r2e_core::rt::CancelToken;
 use r2e_core::AppBuilder;
@@ -29,6 +29,7 @@ struct MockSecretSource {
     values: RwLock<HashMap<String, SecretString>>,
     batch_calls: AtomicUsize,
     refresh_calls: AtomicUsize,
+    refresh_batch_calls: AtomicUsize,
     refresh_delay: Duration,
     fail_with: RwLock<Option<String>>,
 }
@@ -43,6 +44,7 @@ impl MockSecretSource {
             values: RwLock::new(map),
             batch_calls: AtomicUsize::new(0),
             refresh_calls: AtomicUsize::new(0),
+            refresh_batch_calls: AtomicUsize::new(0),
             refresh_delay: Duration::ZERO,
             fail_with: RwLock::new(None),
         })
@@ -59,6 +61,10 @@ impl MockSecretSource {
             .write()
             .unwrap()
             .insert(name.to_string(), SecretString::new(value));
+    }
+
+    fn remove(&self, name: &str) {
+        self.values.write().unwrap().remove(name);
     }
 
     fn set_error(&self, msg: Option<&str>) {
@@ -128,6 +134,28 @@ impl SecretSource for ArcSource {
                 .get(reference)
                 .cloned()
                 .ok_or_else(|| ConfigError::NotFound(reference.to_string()))
+        })
+    }
+
+    fn refresh_batch<'a>(
+        &'a self,
+        references: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = Result<HashMap<String, SecretString>, ConfigError>> + Send + 'a>>
+    {
+        let owned: Vec<String> = references.iter().map(|r| (*r).to_string()).collect();
+        Box::pin(async move {
+            self.0.refresh_batch_calls.fetch_add(1, Ordering::SeqCst);
+            if let Some(err) = self.0.fail_with.read().unwrap().clone() {
+                return Err(ConfigError::Load(err));
+            }
+            let guard = self.0.values.read().unwrap();
+            let mut out = HashMap::new();
+            for name in owned {
+                if let Some(val) = guard.get(&name) {
+                    out.insert(name, val.clone());
+                }
+            }
+            Ok(out)
         })
     }
 }
@@ -725,4 +753,328 @@ async fn async_config_provider_reads_bootstrap_config_and_injects_secret_placeho
         "postgres://prod:async-pass@db"
     );
     assert!(cfg.is_secret("app.dsn"));
+}
+
+#[r2e_core::test]
+async fn override_secret_source_and_in_memory_source_replace_app_provider() {
+    struct FailingProvider {
+        build_calls: Arc<AtomicUsize>,
+    }
+    impl SecretProvider for FailingProvider {
+        fn prefix(&self) -> &str {
+            "infisical"
+        }
+        fn build<'a>(
+            self: Box<Self>,
+            _ctx: SecretProviderContext<'a>,
+        ) -> Pin<Box<dyn Future<Output = Result<Arc<dyn SecretSource>, ConfigError>> + Send + 'a>>
+        {
+            self.build_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Err(ConfigError::Load("should never be called".into())) })
+        }
+    }
+
+    let build_calls = Arc::new(AtomicUsize::new(0));
+    let mem = InMemorySecretSource::from([("DB_PASS", "mem-v1")]);
+    assert!(
+        !format!("{mem:?}").contains("mem-v1"),
+        "InMemorySecretSource Debug must redact secret values"
+    );
+
+    let yaml = r#"
+db:
+  pass: "${infisical:DB_PASS}"
+"#;
+    let app = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str(yaml).unwrap())
+        // Test pins the override BEFORE the app wires its real provider (first-wins).
+        .override_secret_source("infisical", mem.clone())
+        .with_secret_provider(FailingProvider {
+            build_calls: build_calls.clone(),
+        })
+        .load_config::<()>()
+        .try_build_state()
+        .await
+        .expect("override_secret_source must suppress real provider without duplicate error");
+
+    assert_eq!(build_calls.load(Ordering::SeqCst), 0);
+    let live: LiveConfigRegistry = bean(app.state());
+    let pass: LiveConfig<SecretString> = live.live_config("db.pass");
+    assert_eq!(pass.get().unwrap().expose_secret(), "mem-v1");
+
+    // Mutate in-memory store and refresh on demand.
+    mem.set("DB_PASS", "mem-v2");
+    assert_eq!(pass.refresh().await.unwrap().expose_secret(), "mem-v2");
+
+    // DisabledSecretSource fails with NotFound so `:default` works cleanly.
+    let disabled_app = AppBuilder::new()
+        .override_config(
+            R2eConfig::from_yaml_str("a: \"${infisical:K:dev-fallback}\"\n").unwrap(),
+        )
+        .override_secret_source("infisical", DisabledSecretSource)
+        .with_secret_provider(FailingProvider {
+            build_calls: build_calls.clone(),
+        })
+        .load_config::<()>()
+        .try_build_state()
+        .await
+        .unwrap();
+    let dcfg: R2eConfig = bean(disabled_app.state());
+    assert_eq!(dcfg.get::<String>("a").unwrap(), "dev-fallback");
+    assert_eq!(build_calls.load(Ordering::SeqCst), 0);
+}
+
+#[r2e_core::test]
+async fn dynamic_runtime_secret_lookup_and_provider_health_statuses() {
+    let _env = crate::support::env_lock();
+    crate::support::set_env("TEST_DYN_LOOKUP_ENV", "env-dyn-val");
+
+    let mem = InMemorySecretSource::from([
+        ("BOOT_KEY", "boot-val"),
+        ("TENANT_42_DB_PASS", "tenant-42-secret"),
+    ]);
+
+    let app = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str("app:\n  boot: \"${infisical:BOOT_KEY}\"\n").unwrap())
+        .with_secret_source("infisical", mem)
+        .load_config::<()>()
+        .try_build_state()
+        .await
+        .unwrap();
+
+    let live: LiveConfigRegistry = bean(app.state());
+
+    // Runtime dynamic lookup for secrets never declared in application.yaml.
+    assert!(live.secret_source("infisical").is_some());
+    assert!(live.secret_source("nonexistent").is_none());
+    let t42 = live
+        .resolve_secret("infisical", "TENANT_42_DB_PASS")
+        .await
+        .unwrap();
+    assert_eq!(t42.expose_secret(), "tenant-42-secret");
+    let via_ref = live
+        .resolve_secret_ref("infisical:TENANT_42_DB_PASS")
+        .await
+        .unwrap();
+    assert_eq!(via_ref.expose_secret(), "tenant-42-secret");
+    let via_env = live
+        .resolve_secret_ref("env:TEST_DYN_LOOKUP_ENV")
+        .await
+        .unwrap();
+    assert_eq!(via_env.expose_secret(), "env-dyn-val");
+    crate::support::remove_env("TEST_DYN_LOOKUP_ENV");
+
+    // Introspection & health status.
+    let statuses = live.secret_provider_statuses();
+    assert_eq!(statuses.len(), 1);
+    assert_eq!(statuses[0].prefix, "infisical");
+    assert_eq!(statuses[0].referenced_count, 1);
+    assert_eq!(statuses[0].stale_keys, 0);
+    assert!(statuses[0].last_sync_at.is_some());
+    assert!(statuses[0].is_healthy());
+    assert!(!live.has_stale_secrets());
+
+    let sink = SecretUpdateSink::new("infisical", live.clone());
+    sink.set_all_errors("vault unreachable");
+    let statuses_err = live.secret_provider_statuses();
+    assert!(!statuses_err[0].is_healthy());
+    assert_eq!(statuses_err[0].stale_keys, 1);
+    assert_eq!(statuses_err[0].last_error.as_deref(), Some("vault unreachable"));
+    assert!(live.has_stale_secrets());
+
+    sink.mark_healthy();
+    assert!(live.secret_provider_statuses()[0].is_healthy());
+    assert!(!live.has_stale_secrets());
+}
+
+#[r2e_core::test]
+async fn env_var_expansion_cannot_inject_external_secret_references() {
+    let _env = crate::support::env_lock();
+    crate::support::set_env("TEST_INJECTED_USER", "${infisical:ADMIN_SECRET}");
+
+    let source = MockSecretSource::new(&[
+        ("ADMIN_SECRET", "top-secret-admin-key"),
+        ("DB_PASS", "db-pass-123"),
+    ]);
+
+    let yaml = r#"
+db:
+  dsn: "postgres://${TEST_INJECTED_USER}:${infisical:DB_PASS}@db.internal/app"
+"#;
+    let app = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str(yaml).unwrap())
+        .with_secret_source("infisical", ArcSource(source))
+        .load_config::<()>()
+        .try_build_state()
+        .await
+        .unwrap();
+
+    crate::support::remove_env("TEST_INJECTED_USER");
+
+    let cfg: R2eConfig = bean(app.state());
+    let dsn = cfg.get::<String>("db.dsn").unwrap();
+    assert_eq!(
+        dsn,
+        "postgres://${infisical:ADMIN_SECRET}:db-pass-123@db.internal/app"
+    );
+    assert!(!dsn.contains("top-secret-admin-key"));
+}
+
+#[r2e_core::test]
+async fn file_taint_is_preserved_when_combined_with_external_default_fallback() {
+    let dir = tempfile::tempdir().unwrap();
+    let file_path = dir.path().join("api_token.txt");
+    std::fs::write(&file_path, "SUPER_FILE_SECRET_777\n").unwrap();
+
+    let yaml = format!(
+        r#"
+app:
+  combo: "${{file:{}}}:${{infisical:MISSING_KEY:fallback-suffix}}"
+"#,
+        file_path.display()
+    );
+    let source = MockSecretSource::new(&[]); // MISSING_KEY absent -> falls back to default
+
+    let app = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str(&yaml).unwrap())
+        .with_secret_source("infisical", ArcSource(source))
+        .load_config::<()>()
+        .try_build_state()
+        .await
+        .unwrap();
+
+    let cfg: R2eConfig = bean(app.state());
+    assert_eq!(
+        cfg.get::<String>("app.combo").unwrap(),
+        "SUPER_FILE_SECRET_777:fallback-suffix"
+    );
+    assert!(cfg.is_secret("app.combo"));
+    assert!(!format!("{cfg:?}").contains("SUPER_FILE_SECRET_777"));
+}
+
+#[r2e_core::test]
+async fn single_flight_refresh_is_cancellation_safe() {
+    let yaml = r#"
+db:
+  password: "${infisical:DB_PASS}"
+"#;
+    let source =
+        MockSecretSource::with_refresh_delay(&[("DB_PASS", "v1")], Duration::from_millis(60));
+    let app = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str(yaml).unwrap())
+        .with_secret_source("infisical", ArcSource(source.clone()))
+        .load_config::<()>()
+        .try_build_state()
+        .await
+        .unwrap();
+
+    let live: LiveConfigRegistry = bean(app.state());
+    let pass: LiveConfig<SecretString> = live.live_config("db.password");
+    source.set("DB_PASS", "v2-survives-cancel");
+
+    let p1 = pass.clone();
+    let p2 = pass.clone();
+
+    // Leader caller times out after 10ms; second coalesced caller must still get the result.
+    let leader = r2e_core::rt::spawn(async move {
+        r2e_core::rt::timeout(Duration::from_millis(10), p1.refresh()).await
+    });
+    r2e_core::rt::sleep(Duration::from_millis(3)).await;
+    let waiter = r2e_core::rt::spawn(async move { p2.refresh().await });
+
+    assert!(leader.await.unwrap().is_err(), "leader should time out");
+    let fresh = waiter
+        .await
+        .unwrap()
+        .expect("coalesced waiter must still succeed after leader cancellation");
+    assert_eq!(fresh.expose_secret(), "v2-survives-cancel");
+    assert_eq!(source.refresh_calls.load(Ordering::SeqCst), 1);
+}
+
+#[r2e_core::test]
+async fn refresh_prefix_uses_refresh_batch_once_and_marks_deleted_secrets_stale() {
+    let yaml = r#"
+app:
+  k1: "${infisical:K1}"
+  k2: "${infisical:K2}"
+"#;
+    let source = MockSecretSource::new(&[("K1", "k1-v1"), ("K2", "k2-v1")]);
+    let app = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str(yaml).unwrap())
+        .with_secret_source("infisical", ArcSource(source.clone()))
+        .load_config::<()>()
+        .try_build_state()
+        .await
+        .unwrap();
+
+    let live: LiveConfigRegistry = bean(app.state());
+    let k1: LiveConfig<SecretString> = live.live_config("app.k1");
+    let k2: LiveConfig<SecretString> = live.live_config("app.k2");
+
+    source.set("K1", "k1-v2");
+    source.remove("K2");
+
+    let changed = live.refresh_prefix("infisical").await.unwrap();
+    assert_eq!(changed, 1);
+    assert_eq!(source.refresh_batch_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(source.refresh_calls.load(Ordering::SeqCst), 0);
+
+    assert_eq!(k1.get().unwrap().expose_secret(), "k1-v2");
+    assert!(!k1.snapshot().is_stale());
+
+    // Deleted secret keeps its previous value and is marked stale.
+    assert_eq!(k2.get().unwrap().expose_secret(), "k2-v1");
+    assert!(k2.snapshot().is_stale());
+}
+
+#[r2e_core::test]
+async fn serde_deserialize_char_on_secret_does_not_leak_value() {
+    let raw_secret = "ULTRA_SECRET_CHAR_LEAK_999";
+    let source = MockSecretSource::new(&[("C", raw_secret)]);
+    let app = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str("app:\n  c: \"${infisical:C}\"\n").unwrap())
+        .with_secret_source("infisical", ArcSource(source))
+        .load_config::<()>()
+        .try_build_state()
+        .await
+        .unwrap();
+
+    let cfg: R2eConfig = bean(app.state());
+    #[derive(serde::Deserialize, Clone, Debug)]
+    #[allow(dead_code)]
+    struct CharCfg {
+        c: char,
+    }
+    let err = <SerdeConfig<CharCfg> as ConfigProperties>::from_config(&cfg, Some("app"))
+        .unwrap_err();
+    assert!(
+        !err.to_string().contains(raw_secret),
+        "secret leaked in deserialize_char error: {err}"
+    );
+}
+
+#[r2e_core::test]
+async fn unreferenced_provider_without_yaml_section_is_skipped_cleanly() {
+    let source = MockSecretSource::new(&[]);
+    let yaml = r#"
+app:
+  pass: "${vault:PASS}"
+"#;
+    // All `${vault:...}` keys are pinned by `override_config_value`, and there is
+    // no `vault:` section in YAML -> YamlConfiguredVaultProvider::build() is skipped.
+    let app = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str(yaml).unwrap())
+        .override_config_value("app.pass", "test-override-pass")
+        .with_secret_provider(YamlConfiguredVaultProvider {
+            expected_url: "https://never-used".into(),
+            expected_token: "never-used".into(),
+            source,
+        })
+        .load_config::<()>()
+        .try_build_state()
+        .await
+        .expect("unreferenced provider without YAML section should be skipped cleanly");
+
+    let cfg: R2eConfig = bean(app.state());
+    assert_eq!(cfg.get::<String>("app.pass").unwrap(), "test-override-pass");
 }

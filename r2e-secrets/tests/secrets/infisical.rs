@@ -294,7 +294,12 @@ pyle:
 
     // Infisical recovers -> `is_stale() == false`.
     state.fail_list.store(false, Ordering::SeqCst);
-    r2e_core::rt::sleep(Duration::from_millis(120)).await;
+    for _ in 0..30 {
+        if !store_url.snapshot().is_stale() {
+            break;
+        }
+        r2e_core::rt::sleep(Duration::from_millis(25)).await;
+    }
     assert!(!store_url.snapshot().is_stale());
 
     app_stop.stop();
@@ -348,4 +353,118 @@ app:
     assert_eq!(state.list_calls.load(Ordering::SeqCst), 1);
 
     server_shutdown.cancel();
+}
+
+#[r2e_core::test]
+async fn infisical_disabled_mode_boots_without_credentials_and_supports_defaults() {
+    let yaml_with_default = r#"
+infisical:
+  enabled: false
+
+app:
+  pass: "${infisical:DB_PASS:local-dev-pass}"
+"#;
+    let app = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str(yaml_with_default).unwrap())
+        .with_secret_provider(InfisicalSecretProvider::new())
+        .load_config::<()>()
+        .try_build_state()
+        .await
+        .expect("disabled Infisical should boot cleanly when placeholders have defaults");
+
+    let cfg: R2eConfig = r2e_core::BeanAccess::get(app.state());
+    assert_eq!(cfg.get::<String>("app.pass").unwrap(), "local-dev-pass");
+
+    // Un-defaulted placeholder still fails fast even when disabled.
+    let yaml_missing = r#"
+infisical:
+  enabled: false
+
+app:
+  pass: "${infisical:REQUIRED_PASS}"
+"#;
+    let err = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str(yaml_missing).unwrap())
+        .with_secret_provider(InfisicalSecretProvider::new())
+        .load_config::<()>()
+        .try_build_state()
+        .await
+        .err()
+        .expect("un-defaulted placeholder must still fail fast when disabled");
+    assert!(err.to_string().contains("infisical:REQUIRED_PASS"));
+}
+
+#[r2e_core::test]
+async fn infisical_recursive_option_sends_recursive_query_param() {
+    let saw_recursive = Arc::new(AtomicBool::new(false));
+    let flag = saw_recursive.clone();
+
+    let routes = Routes::new().route(
+        "/api/v3/secrets/raw",
+        get(move |_state: (), req: Request| {
+            let flag = flag.clone();
+            async move {
+                let q = parse_query(req.uri().query());
+                if q.get("recursive").map(String::as_str) == Some("true") {
+                    flag.store(true, Ordering::SeqCst);
+                }
+                (
+                    StatusCode::OK,
+                    Json(serde_json::json!({
+                        "secrets": [{"secretKey": "NESTED_SECRET", "secretValue": "nested-val"}],
+                        "imports": []
+                    })),
+                )
+            }
+        }),
+    );
+
+    let listener = r2e_core::rt::TcpListener::bind("127.0.0.1:0")
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let shutdown = r2e_core::rt::CancelToken::new();
+    let shut_clone = shutdown.clone();
+    r2e_core::rt::spawn(async move {
+        let _ = r2e_core::http::server::serve(
+            listener,
+            routes,
+            async move {
+                shut_clone.cancelled().await;
+            },
+            r2e_core::http::server::ServeOptions::default(),
+        )
+        .await;
+    });
+
+    let yaml = format!(
+        r#"
+infisical:
+  url: "http://{addr}"
+  project-id: "proj_123"
+  environment: "prod"
+  recursive: true
+  token: "static-tok"
+
+app:
+  val: "${{infisical:NESTED_SECRET}}"
+"#
+    );
+
+    let app = AppBuilder::new()
+        .override_config(R2eConfig::from_yaml_str(&yaml).unwrap())
+        .with_secret_provider(InfisicalSecretProvider::new())
+        .load_config::<()>()
+        .try_build_state()
+        .await
+        .unwrap();
+
+    let cfg: R2eConfig = r2e_core::BeanAccess::get(app.state());
+    assert_eq!(cfg.get::<String>("app.val").unwrap(), "nested-val");
+    assert!(
+        saw_recursive.load(Ordering::SeqCst),
+        "expected recursive=true query parameter on list secrets endpoint"
+    );
+
+    shutdown.cancel();
 }

@@ -13,9 +13,35 @@ use crate::rt::sync::{watch, Mutex as AsyncMutex};
 use crate::rt::CancelToken;
 
 use super::secret_string::SecretString;
-use super::secrets::SecretRef;
+use super::secrets::{DefaultSecretResolver, SecretRef, SecretResolver, SecretSource};
 use super::templates::{SecretEntry, SecretGraphData};
 use super::{ConfigError, ConfigValue, FromConfigValue, R2eConfig};
+
+/// Health and sync status snapshot of one registered external secret provider.
+///
+/// Returned by [`LiveConfigRegistry::secret_provider_statuses`] for health
+/// indicators (`/health/ready`), admin endpoints, or Prometheus gauges.
+#[derive(Clone, Debug)]
+pub struct SecretProviderStatus {
+    /// Placeholder prefix owned by this provider (e.g. `"infisical"`, `"vault"`).
+    pub prefix: String,
+    /// Number of distinct secret references used by YAML templates under this prefix.
+    pub referenced_count: usize,
+    /// Number of dependent live-config keys currently serving a stale cached value.
+    pub stale_keys: usize,
+    /// Most recent provider-wide or per-secret error, if any key is currently stale.
+    pub last_error: Option<String>,
+    /// Timestamp of the last successful boot load, poll sync, or refresh.
+    pub last_sync_at: Option<SystemTime>,
+}
+
+impl SecretProviderStatus {
+    /// Returns `true` when no dependent key is stale and no provider error is active.
+    #[must_use]
+    pub fn is_healthy(&self) -> bool {
+        self.stale_keys == 0 && self.last_error.is_none()
+    }
+}
 
 /// Context passed to boot-time config providers.
 #[derive(Clone, Copy, Debug)]
@@ -676,6 +702,10 @@ impl LiveConfigRegistry {
                 }
             }
         }
+        secrets
+            .last_sync_at
+            .insert(prefix.to_string(), SystemTime::now());
+        secrets.prefix_errors.remove(prefix);
 
         let mut updated_count = 0usize;
         for key in affected_keys {
@@ -717,6 +747,9 @@ impl LiveConfigRegistry {
     pub(crate) fn set_prefix_error(&self, prefix: &str, error: String) {
         let pins = self.inner.pinned.read().unwrap();
         let mut secrets = self.inner.secrets.write().unwrap();
+        secrets
+            .prefix_errors
+            .insert(prefix.to_string(), error.clone());
         for (secret_ref, entry) in secrets.secrets.iter_mut() {
             if secret_ref.prefix == prefix {
                 entry.last_error = Some(error.clone());
@@ -735,6 +768,10 @@ impl LiveConfigRegistry {
     pub(crate) fn clear_prefix_errors(&self, prefix: &str) {
         let pins = self.inner.pinned.read().unwrap();
         let mut secrets = self.inner.secrets.write().unwrap();
+        secrets.prefix_errors.remove(prefix);
+        secrets
+            .last_sync_at
+            .insert(prefix.to_string(), SystemTime::now());
         for (secret_ref, entry) in secrets.secrets.iter_mut() {
             if secret_ref.prefix == prefix {
                 entry.last_error = None;
@@ -749,15 +786,114 @@ impl LiveConfigRegistry {
         }
     }
 
-    // ── On-demand refresh (single-flight) ───────────────────────────────
+    // ── Dynamic runtime secret lookup & provider observability ──────────
+
+    /// Access the connected [`SecretSource`] registered under `prefix`, if any.
+    ///
+    /// Allows application services to reuse the exact same authenticated,
+    /// pooled, cached secret client booted by `AppBuilder`.
+    #[must_use]
+    pub fn secret_source(&self, prefix: &str) -> Option<Arc<dyn SecretSource>> {
+        self.inner.secrets.read().unwrap().sources.get(prefix).cloned()
+    }
+
+    /// Resolve a runtime-discovered secret from the connected provider `prefix`
+    /// (for references not statically written in `application.yaml`, e.g.
+    /// per-tenant or database-stored secret references).
+    pub async fn resolve_secret(
+        &self,
+        prefix: &str,
+        name: &str,
+    ) -> Result<SecretString, ConfigError> {
+        if prefix == "env" || prefix == "file" {
+            let full = format!("{prefix}:{name}");
+            return DefaultSecretResolver
+                .resolve(&full)
+                .map(SecretString::new);
+        }
+        let source = self
+            .secret_source(prefix)
+            .ok_or_else(|| ConfigError::NotFound(format!("{prefix}:{name}")))?;
+        source.resolve(name).await
+    }
+
+    /// Resolve a runtime secret reference string such as
+    /// `"infisical:TENANT_42_PASS"`, `"file:/run/secrets/key"`, or `"env:API_KEY"`.
+    pub async fn resolve_secret_ref(&self, reference: &str) -> Result<SecretString, ConfigError> {
+        let trimmed = reference.trim();
+        if let Some((prefix, name)) = trimmed.split_once(':') {
+            return self.resolve_secret(prefix.trim(), name.trim()).await;
+        }
+        DefaultSecretResolver
+            .resolve(trimmed)
+            .map(SecretString::new)
+    }
+
+    /// Snapshot health and sync status for every connected external secret
+    /// provider, sorted by prefix.
+    #[must_use]
+    pub fn secret_provider_statuses(&self) -> Vec<SecretProviderStatus> {
+        // Lock ordering: secrets -> slots.
+        let secrets = self.inner.secrets.read().unwrap();
+        let slots = self.inner.slots.read().unwrap();
+        let mut prefixes: Vec<&String> = secrets.sources.keys().collect();
+        prefixes.sort();
+        prefixes
+            .into_iter()
+            .map(|prefix| {
+                let referenced_count = secrets
+                    .references_by_prefix
+                    .get(prefix)
+                    .map_or(0, Vec::len);
+                let keys = secrets.keys_for_prefix(prefix);
+                let mut stale_keys = 0usize;
+                let mut key_error: Option<String> = None;
+                for key in &keys {
+                    if let Some(slot) = slots.get(key) {
+                        let snap = slot.sender.borrow();
+                        if snap.is_stale() {
+                            stale_keys += 1;
+                            if key_error.is_none() {
+                                key_error = snap.last_error.clone();
+                            }
+                        }
+                    }
+                }
+                let last_error = secrets
+                    .prefix_errors
+                    .get(prefix)
+                    .cloned()
+                    .or(key_error);
+                SecretProviderStatus {
+                    prefix: prefix.clone(),
+                    referenced_count,
+                    stale_keys,
+                    last_error,
+                    last_sync_at: secrets.last_sync_at.get(prefix).copied(),
+                }
+            })
+            .collect()
+    }
+
+    /// Returns `true` if any secret provider currently has stale keys or an
+    /// active provider error.
+    #[must_use]
+    pub fn has_stale_secrets(&self) -> bool {
+        self.secret_provider_statuses()
+            .iter()
+            .any(|s| !s.is_healthy())
+    }
+
+    // ── On-demand refresh (cancellation-safe single-flight) ─────────────
 
     /// Force an on-demand refresh of one `(prefix, name)` secret reference via
     /// its [`SecretSource::refresh`](super::SecretSource::refresh), re-rendering
     /// all dependent YAML keys.
     ///
     /// Concurrent callers refreshing the same `SecretRef` are coalesced
-    /// (*single-flight*): only one upstream call runs while other callers await
-    /// its outcome.
+    /// (*single-flight*): the upstream fetch runs in a spawned task so one
+    /// caller timing out or cancelling its request never aborts the shared
+    /// refresh for other concurrent waiters.
     ///
     /// Returns `Ok(true)` if at least one dependent YAML key changed value,
     /// `Ok(false)` if unchanged (or within the configured refresh cooldown).
@@ -773,108 +909,82 @@ impl LiveConfigRegistry {
             return Ok(false);
         }
 
-        // Single-flight coordination.
-        let (is_leader, cell) = {
+        // Single-flight coordination: spawn the leader task so cancelling one
+        // caller's future never aborts the refresh for coalesced waiters.
+        let cell = {
             let mut inflight = self.inner.inflight_refreshes.lock().await;
             if let Some(existing) = inflight.get(&secret_ref) {
-                (false, Arc::clone(existing))
+                Arc::clone(existing)
             } else {
                 let (tx, _) = watch::channel(None);
                 let cell = Arc::new(InFlightRefresh { done: tx });
                 inflight.insert(secret_ref.clone(), Arc::clone(&cell));
-                (true, cell)
-            }
-        };
 
-        if !is_leader {
-            let mut rx = cell.done.subscribe();
-            loop {
-                if let Some(outcome) = rx.borrow().clone() {
-                    return outcome.map_err(RefreshErr::into_config_error);
-                }
-                if rx.changed().await.is_err() {
-                    return Err(ConfigError::Load(format!(
-                        "In-flight refresh for '{secret_ref}' was cancelled"
-                    )));
-                }
-            }
-        }
-
-        // Leader executes the refresh and always cleans up the in-flight slot
-        // (even if cancelled/dropped mid-await).
-        struct LeaderGuard {
-            inner: Arc<LiveConfigRegistryInner>,
-            secret_ref: SecretRef,
-            completed: bool,
-        }
-
-        impl Drop for LeaderGuard {
-            fn drop(&mut self) {
-                if !self.completed {
-                    // Best-effort cleanup on cancellation: try_lock first, else
-                    // spawn a tiny cleanup task so future refreshes are never wedged.
-                    if let Ok(mut map) = self.inner.inflight_refreshes.try_lock() {
-                        map.remove(&self.secret_ref);
-                    } else {
-                        let inner = Arc::clone(&self.inner);
-                        let key = self.secret_ref.clone();
-                        crate::rt::spawn(async move {
-                            inner.inflight_refreshes.lock().await.remove(&key);
-                        });
-                    }
-                }
-            }
-        }
-
-        let mut guard = LeaderGuard {
-            inner: Arc::clone(&self.inner),
-            secret_ref: secret_ref.clone(),
-            completed: false,
-        };
-
-        let source = self
-            .inner
-            .secrets
-            .read()
-            .unwrap()
-            .sources
-            .get(prefix)
-            .cloned();
-        let outcome: Result<bool, ConfigError> = match source {
-            None => Err(ConfigError::NotFound(secret_ref.to_string())),
-            Some(source) => match source.refresh(name).await {
-                Ok(fresh) => {
-                    let changed_keys =
-                        self.update_secrets_for_prefix(prefix, [(name.to_string(), fresh)]);
-                    self.inner
-                        .last_refresh_at
-                        .write()
+                let registry = self.clone();
+                let ref_for_task = secret_ref.clone();
+                let cell_for_task = Arc::clone(&cell);
+                crate::rt::spawn(async move {
+                    let source = registry
+                        .inner
+                        .secrets
+                        .read()
                         .unwrap()
-                        .insert(secret_ref.clone(), Instant::now());
-                    Ok(changed_keys > 0)
-                }
-                Err(err) => {
-                    self.set_secret_error(prefix, name, err.to_string());
-                    Err(err)
-                }
-            },
+                        .sources
+                        .get(&ref_for_task.prefix)
+                        .cloned();
+                    let outcome: Result<bool, ConfigError> = match source {
+                        None => Err(ConfigError::NotFound(ref_for_task.to_string())),
+                        Some(source) => match source.refresh(&ref_for_task.name).await {
+                            Ok(fresh) => {
+                                let changed_keys = registry.update_secrets_for_prefix(
+                                    &ref_for_task.prefix,
+                                    [(ref_for_task.name.clone(), fresh)],
+                                );
+                                registry
+                                    .inner
+                                    .last_refresh_at
+                                    .write()
+                                    .unwrap()
+                                    .insert(ref_for_task.clone(), Instant::now());
+                                Ok(changed_keys > 0)
+                            }
+                            Err(err) => {
+                                registry.set_secret_error(
+                                    &ref_for_task.prefix,
+                                    &ref_for_task.name,
+                                    err.to_string(),
+                                );
+                                Err(err)
+                            }
+                        },
+                    };
+
+                    let shared_result = match outcome {
+                        Ok(changed) => Ok(changed),
+                        Err(ref err) => Err(RefreshErr::from_config_error(err)),
+                    };
+                    {
+                        let mut map = registry.inner.inflight_refreshes.lock().await;
+                        map.remove(&ref_for_task);
+                    }
+                    let _ = cell_for_task.done.send(Some(shared_result));
+                });
+
+                cell
+            }
         };
 
-        let shared_result = match &outcome {
-            Ok(changed) => Ok(*changed),
-            Err(err) => Err(RefreshErr::from_config_error(err)),
-        };
-
-        // Remove from map BEFORE publishing so late arrivals start a new flight
-        // rather than reading a stale completed cell.
-        {
-            let mut inflight = self.inner.inflight_refreshes.lock().await;
-            inflight.remove(&secret_ref);
-            guard.completed = true;
+        let mut rx = cell.done.subscribe();
+        loop {
+            if let Some(outcome) = rx.borrow().clone() {
+                return outcome.map_err(RefreshErr::into_config_error);
+            }
+            if rx.changed().await.is_err() {
+                return Err(ConfigError::Load(format!(
+                    "In-flight refresh for '{secret_ref}' terminated unexpectedly"
+                )));
+            }
         }
-        let _ = cell.done.send(Some(shared_result));
-
-        outcome
     }
 
     /// Force an on-demand refresh of all secret references feeding `key`.
@@ -901,8 +1011,8 @@ impl LiveConfigRegistry {
         Ok(any_changed)
     }
 
-    /// Refresh all referenced secrets owned by `prefix` (via `resolve_batch`
-    /// when multiple secrets exist, or `refresh` for single secrets) and
+    /// Refresh all referenced secrets owned by `prefix` in a single batch call
+    /// ([`SecretSource::refresh_batch`](super::SecretSource::refresh_batch)) and
     /// return the number of YAML keys whose value changed.
     pub async fn refresh_prefix(&self, prefix: &str) -> Result<usize, ConfigError> {
         let (source, refs) = {
@@ -922,18 +1032,34 @@ impl LiveConfigRegistry {
             return Ok(0);
         }
 
-        let mut fetched: Vec<(String, SecretString)> = Vec::with_capacity(refs.len());
+        let borrowed: Vec<&str> = refs.iter().map(String::as_str).collect();
+        let fetched = match source.refresh_batch(&borrowed).await {
+            Ok(map) => map,
+            Err(err) => {
+                self.set_prefix_error(prefix, err.to_string());
+                return Err(err);
+            }
+        };
+
+        let mut present: Vec<(String, SecretString)> = Vec::with_capacity(fetched.len());
+        let mut missing: Vec<String> = Vec::new();
         for name in &refs {
-            match source.refresh(name).await {
-                Ok(secret) => fetched.push((name.clone(), secret)),
-                Err(ConfigError::NotFound(_)) => {}
-                Err(err) => {
-                    self.set_prefix_error(prefix, err.to_string());
-                    return Err(err);
-                }
+            if let Some(secret) = fetched.get(name) {
+                present.push((name.clone(), secret.clone()));
+            } else {
+                missing.push(name.clone());
             }
         }
-        let updated = self.update_secrets_for_prefix(prefix, fetched);
+
+        let updated = self.update_secrets_for_prefix(prefix, present);
+        for name in missing {
+            self.set_secret_error(
+                prefix,
+                &name,
+                format!("secret '{prefix}:{name}' is no longer present in backend"),
+            );
+        }
+
         let now = Instant::now();
         {
             let mut last_map = self.inner.last_refresh_at.write().unwrap();

@@ -20,13 +20,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use r2e_core::config::{
-    ConfigError, SecretProvider, SecretProviderContext, SecretSource, SecretString,
+    ConfigError, DisabledSecretSource, SecretProvider, SecretProviderContext, SecretSource,
+    SecretString,
 };
 use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::http::{
-    build_http_client, send_authed, HttpAuth, TokenExchanger, TokenManager, TokenResponse,
+    build_http_client, load_ca_cert_pem, send_authed, HttpAuth, TokenExchanger, TokenManager,
+    TokenResponse,
 };
 use crate::polling::{PollingConfig, PollingSecretEngine, SecretFetcher};
 
@@ -106,17 +108,41 @@ impl SecretProvider for InfisicalSecretProvider {
         ctx: SecretProviderContext<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<Arc<dyn SecretSource>, ConfigError>> + Send + 'a>> {
         Box::pin(async move {
+            // Check `<config_prefix>.enabled == false` BEFORE parsing required
+            // fields (`url`, `project-id`, `environment`, credentials) so
+            // `infisical.enabled: false` in `application-dev.yaml` works cleanly.
+            if self.explicit_config.is_none()
+                && ctx
+                    .bootstrap_config
+                    .try_get::<bool>(&format!("{}.enabled", self.config_prefix))
+                    == Some(false)
+            {
+                tracing::info!(
+                    secret.prefix = %self.prefix,
+                    "Infisical secret provider disabled via configuration"
+                );
+                return Ok(Arc::new(DisabledSecretSource) as Arc<dyn SecretSource>);
+            }
             let cfg = match self.explicit_config {
                 Some(c) => c,
                 None => ctx.section::<InfisicalConfig>(&self.config_prefix)?,
             };
+            if !cfg.enabled {
+                tracing::info!(
+                    secret.prefix = %self.prefix,
+                    "Infisical secret provider disabled via configuration"
+                );
+                return Ok(Arc::new(DisabledSecretSource) as Arc<dyn SecretSource>);
+            }
             let base_url = Url::parse(cfg.url.trim_end_matches('/')).map_err(|e| {
                 ConfigError::Load(format!(
                     "secret provider '{}': invalid infisical.url: {e}",
                     self.prefix
                 ))
             })?;
-            let client = build_http_client(cfg.timeout.unwrap_or(DEFAULT_TIMEOUT), None)?;
+            let ca_pem = load_ca_cert_pem(cfg.ca_cert_path.as_deref())?;
+            let client =
+                build_http_client(cfg.timeout.unwrap_or(DEFAULT_TIMEOUT), ca_pem.as_deref())?;
             let auth = build_infisical_auth(&self.prefix, &client, &base_url, &cfg)?;
 
             let fetcher = InfisicalFetcher {
@@ -126,6 +152,7 @@ impl SecretProvider for InfisicalSecretProvider {
                 project_id: cfg.project_id,
                 environment: cfg.environment,
                 secret_path: cfg.secret_path,
+                recursive: cfg.recursive,
                 include_imports: cfg.include_imports,
                 auth,
             };
@@ -210,8 +237,9 @@ impl TokenExchanger for InfisicalUniversalAuth {
                 .await
                 .map_err(|e| {
                     ConfigError::Load(format!(
-                        "secret provider '{}': Universal Auth login request failed: {e}",
-                        self.prefix
+                        "secret provider '{}': Universal Auth login request failed: {}",
+                        self.prefix,
+                        e.without_url()
                     ))
                 })?;
             let status = resp.status();
@@ -224,8 +252,9 @@ impl TokenExchanger for InfisicalUniversalAuth {
             }
             let bytes = resp.bytes().await.map_err(|e| {
                 ConfigError::Load(format!(
-                    "secret provider '{}': failed to read Universal Auth response: {e}",
-                    self.prefix
+                    "secret provider '{}': failed to read Universal Auth response: {}",
+                    self.prefix,
+                    e.without_url()
                 ))
             })?;
             let parsed: UniversalAuthResponse =
@@ -250,6 +279,7 @@ struct InfisicalFetcher {
     project_id: String,
     environment: String,
     secret_path: String,
+    recursive: bool,
     include_imports: bool,
     auth: HttpAuth,
 }
@@ -285,6 +315,9 @@ impl InfisicalFetcher {
     fn list_url(&self) -> Result<Url, ConfigError> {
         let mut url = join_path(&self.base_url, "/api/v3/secrets/raw")?;
         self.append_common_query(&mut url);
+        if self.recursive {
+            url.query_pairs_mut().append_pair("recursive", "true");
+        }
         Ok(url)
     }
 
@@ -336,8 +369,9 @@ impl SecretFetcher for InfisicalFetcher {
             }
             let bytes = resp.bytes().await.map_err(|e| {
                 ConfigError::Load(format!(
-                    "secret provider '{}': failed to read response body: {e}",
-                    self.prefix
+                    "secret provider '{}': failed to read response body: {}",
+                    self.prefix,
+                    e.without_url()
                 ))
             })?;
             let parsed: SingleSecretResponse = r2e_core::json::from_slice(&bytes).map_err(|_| {
@@ -369,8 +403,9 @@ impl SecretFetcher for InfisicalFetcher {
             }
             let bytes = resp.bytes().await.map_err(|e| {
                 ConfigError::Load(format!(
-                    "secret provider '{}': failed to read list response body: {e}",
-                    self.prefix
+                    "secret provider '{}': failed to read list response body: {}",
+                    self.prefix,
+                    e.without_url()
                 ))
             })?;
             let parsed: ListSecretsResponse = r2e_core::json::from_slice(&bytes).map_err(|_| {

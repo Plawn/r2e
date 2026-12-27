@@ -118,10 +118,11 @@ pub use config::{
     validate_declared_keys, validate_declared_sections, validate_keys, validate_section,
     ConfigError, ConfigProperties, ConfigProvider, ConfigProviderContext, ConfigUpdateSink,
     ConfigValidationDetail, ConfigValidationError, ConfigValue, ConfigWatchContext,
-    DefaultSecretResolver, FromConfigValue, LiveConfig, LiveConfigReceiver, LiveConfigRegistry,
-    LiveConfigSnapshot, MissingKeyError, PluginConfig, PropertyMeta, R2eConfig, SecretProvider,
-    SecretProviderContext, SecretRef, SecretResolver, SecretSource, SecretString, SecretUpdateSink,
-    SecretWatchContext, SectionValidator,
+    DefaultSecretResolver, DisabledSecretSource, FromConfigValue, InMemorySecretSource, LiveConfig,
+    LiveConfigReceiver, LiveConfigRegistry, LiveConfigSnapshot, MissingKeyError, PluginConfig,
+    PropertyMeta, R2eConfig, SecretProvider, SecretProviderContext, SecretProviderStatus,
+    SecretRef, SecretResolver, SecretSource, SecretString, SecretUpdateSink, SecretWatchContext,
+    SectionValidator,
 };
 pub use controller::{ContextConstruct, Controller, EndpointDeps};
 pub use decorators::claims::{Audience, ClientAccess, RealmAccess, StandardClaims};

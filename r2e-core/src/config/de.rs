@@ -280,6 +280,15 @@ impl<'de> de::Deserializer<'de> for ValueDeserializer<'de> {
     }
 
     fn deserialize_char<V: Visitor<'de>>(self, visitor: V) -> Result<V::Value, DeError> {
+        if let ConfigValue::Secret(s) = self.value {
+            let mut chars = s.expose_secret().chars();
+            return match (chars.next(), chars.next()) {
+                (Some(c), None) => visitor.visit_char(c),
+                _ => Err(de::Error::custom(
+                    "invalid secret value: expected a single character",
+                )),
+            };
+        }
         self.deserialize_str(visitor)
     }
 

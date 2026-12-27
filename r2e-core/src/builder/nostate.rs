@@ -35,6 +35,7 @@ impl AppBuilder<NoState, BuiltinProvisions, TNil, TNil> {
                 preloaded_config: None,
                 config_providers: Vec::new(),
                 secret_providers: Vec::new(),
+                pinned_secret_prefixes: std::collections::HashSet::new(),
                 secret_refresh_cooldown: Duration::ZERO,
                 pending_config: None,
                 live_config: None,
@@ -695,7 +696,16 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
     /// resolved), so the provider can read its own connection settings directly
     /// from `application.yaml`. Order-independent with respect to
     /// [`load_config`](Self::load_config).
+    ///
+    /// If a test harness pinned this prefix earlier via
+    /// [`override_secret_source`](Self::override_secret_source) or
+    /// [`override_secret_provider`](Self::override_secret_provider), this call
+    /// is silently ignored (first-wins override semantics, matching
+    /// [`override_bean`](Self::override_bean)).
     pub fn with_secret_provider<Sp: crate::config::SecretProvider>(mut self, provider: Sp) -> Self {
+        if self.shared.pinned_secret_prefixes.contains(provider.prefix()) {
+            return self;
+        }
         self.shared.secret_providers.push(Box::new(provider));
         self
     }
@@ -710,8 +720,12 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
         prefix: impl Into<String>,
         source: S,
     ) -> Self {
+        let prefix = prefix.into();
+        if self.shared.pinned_secret_prefixes.contains(&prefix) {
+            return self;
+        }
         let adapter = crate::config::secrets::StaticSecretSourceProvider::new(
-            prefix.into(),
+            prefix,
             Arc::new(source),
         );
         self.shared.secret_providers.push(Box::new(adapter));
@@ -727,6 +741,51 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
     ) -> Self {
         let source = crate::config::secrets::SyncSecretResolverSource::new(resolver);
         self.with_secret_source(prefix, source)
+    }
+
+    /// Pin a [`SecretSource`](crate::config::SecretSource) for `prefix` with
+    /// **first-wins** test-override semantics (the secret-provider peer of
+    /// [`override_bean`](Self::override_bean) and
+    /// [`override_config`](Self::override_config)).
+    ///
+    /// Any subsequent `.with_secret_provider(...)` / `.with_secret_source(...)`
+    /// for the same prefix (e.g. inside `App::build`) is silently ignored,
+    /// allowing `TestApp::boot_with::<MyApp>(|b| b.override_secret_source("infisical", fake))`
+    /// to mock external vaults cleanly without network calls or duplicate-prefix errors.
+    pub fn override_secret_source<S: crate::config::SecretSource>(
+        mut self,
+        prefix: impl Into<String>,
+        source: S,
+    ) -> Self {
+        let prefix = prefix.into();
+        if self.shared.pinned_secret_prefixes.insert(prefix.clone()) {
+            self.shared
+                .secret_providers
+                .retain(|p| p.prefix() != prefix);
+            let adapter = crate::config::secrets::StaticSecretSourceProvider::new(
+                prefix,
+                Arc::new(source),
+            );
+            self.shared.secret_providers.push(Box::new(adapter));
+        }
+        self
+    }
+
+    /// Pin a [`SecretProvider`](crate::config::SecretProvider) with
+    /// **first-wins** test-override semantics. See
+    /// [`override_secret_source`](Self::override_secret_source).
+    pub fn override_secret_provider<Sp: crate::config::SecretProvider>(
+        mut self,
+        provider: Sp,
+    ) -> Self {
+        let prefix = provider.prefix().to_string();
+        if self.shared.pinned_secret_prefixes.insert(prefix.clone()) {
+            self.shared
+                .secret_providers
+                .retain(|p| p.prefix() != prefix);
+            self.shared.secret_providers.push(Box::new(provider));
+        }
+        self
     }
 
     /// Set a minimum cooldown interval between on-demand refreshes
@@ -792,17 +851,20 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
         }
 
         let paths = Arc::new(pending.raw.paths);
-        let mut unpinned_values = pending.raw.values;
+        let mut raw_unpinned = pending.raw.values;
         // Strip pinned keys before placeholder resolution so an overridden key's
         // YAML template (e.g. `${infisical:DB_PASS}`) is neither required nor
         // evaluated, and literal override strings are never expanded as templates.
         for key in &pinned_keys {
-            unpinned_values.remove(key);
+            raw_unpinned.remove(key);
         }
 
-        // Phase 2a: strict bootstrap resolution (`env:`, `file:`, plain `${VAR}`).
+        // Phase 2a: strict bootstrap resolution on a CLONE so `raw_unpinned`
+        // stays untouched for single-pass AST compilation in Phase 2c (prevents
+        // double-interpolation from env vars and preserves `${file:...}` taint).
+        let mut bootstrap_values = raw_unpinned.clone();
         crate::config::templates::resolve_bootstrap_values(
-            &mut unpinned_values,
+            &mut bootstrap_values,
             &deferred_prefixes,
             false,
         )
@@ -812,7 +874,7 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
         })?;
 
         let mut bootstrap =
-            crate::config::R2eConfig::from_raw_parts(unpinned_values.clone(), Arc::clone(&paths));
+            crate::config::R2eConfig::from_raw_parts(bootstrap_values, Arc::clone(&paths));
         bootstrap.apply_current_env_overlay();
         for (key, value) in &overrides {
             bootstrap.set(key, value.clone());
@@ -820,12 +882,71 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
         let provider_profile =
             resolve_profile(self.shared.forced_profile.as_deref(), &bootstrap);
 
+        // Run async `ConfigProvider::load` BEFORE connecting secret providers so
+        // any `${<prefix>:...}` placeholders injected by a `ConfigProvider` are
+        // visible when scanning referenced prefixes.
+        if !self.shared.config_providers.is_empty() {
+            let mut working_cfg = bootstrap.clone();
+            for provider in &self.shared.config_providers {
+                provider
+                    .load(
+                        &mut working_cfg,
+                        crate::config::ConfigProviderContext {
+                            profile: &provider_profile,
+                        },
+                    )
+                    .await
+                    .map_err(|e| crate::beans::BeanError::ConfigLoad {
+                        context: "Failed to load config provider",
+                        source: Box::new(e),
+                    })?;
+            }
+            // Merge only keys added or modified by `ConfigProvider::load` into
+            // `raw_unpinned`, keeping untouched YAML entries raw.
+            let boot_raw = bootstrap.clone().into_raw().values;
+            let after_raw = working_cfg.into_raw().values;
+            let value_fp = |v: Option<&crate::config::ConfigValue>| {
+                use std::hash::{DefaultHasher, Hash, Hasher};
+                let mut h = DefaultHasher::new();
+                v.hash(&mut h);
+                h.finish()
+            };
+            for (k, v) in after_raw {
+                if pinned_keys.contains(&k) {
+                    continue;
+                }
+                if value_fp(boot_raw.get(&k)) != value_fp(Some(&v)) {
+                    raw_unpinned.insert(k, v);
+                }
+            }
+        }
+
+        // Determine which registered secret prefixes are actually referenced.
+        let referenced_prefixes = crate::config::templates::scan_referenced_prefixes(
+            &raw_unpinned,
+            &deferred_prefixes,
+        );
+
         // Phase 2b: connect secret providers (async, with access to bootstrap config).
+        // Skip providers that are neither referenced by any unpinned key, nor
+        // configured via a YAML section `<prefix>.*`, nor pinned as test overrides
+        // (lets tests overriding all secret keys boot without vault config).
+        let pinned_secret_prefixes = std::mem::take(&mut self.shared.pinned_secret_prefixes);
         let mut connected_sources: HashMap<String, crate::config::templates::ConnectedSource> =
             HashMap::with_capacity(secret_providers.len());
         for provider in secret_providers {
             let prefix = provider.prefix().to_string();
             let supports_default = provider.supports_default();
+            if !referenced_prefixes.contains(&prefix)
+                && !bootstrap.has_prefix(&prefix)
+                && !pinned_secret_prefixes.contains(&prefix)
+            {
+                tracing::debug!(
+                    secret.prefix = %prefix,
+                    "skipping secret provider build: no unpinned config references it and no '{prefix}.*' section is present"
+                );
+                continue;
+            }
             let source = provider
                 .build(crate::config::SecretProviderContext {
                     profile: &provider_profile,
@@ -845,32 +966,9 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
             );
         }
 
-        // Run async `ConfigProvider::load` (providers also see the full bootstrap config).
-        let mut working_cfg = bootstrap;
-        if !self.shared.config_providers.is_empty() {
-            for provider in &self.shared.config_providers {
-                provider
-                    .load(
-                        &mut working_cfg,
-                        crate::config::ConfigProviderContext {
-                            profile: &provider_profile,
-                        },
-                    )
-                    .await
-                    .map_err(|e| crate::beans::BeanError::ConfigLoad {
-                        context: "Failed to load config provider",
-                        source: Box::new(e),
-                    })?;
-            }
-        }
-
-        // Phase 2c: compile templates & batch-resolve external secrets asynchronously.
-        let mut values_for_secrets = working_cfg.into_raw().values;
-        for key in &pinned_keys {
-            values_for_secrets.remove(key);
-        }
+        // Phase 2c: single-pass AST compilation & async batch secret resolution.
         let secret_graph = crate::config::templates::resolve_secrets_async(
-            &mut values_for_secrets,
+            &mut raw_unpinned,
             &connected_sources,
         )
         .await
@@ -881,7 +979,7 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
 
         // Re-apply highest-priority pins (`R2E_*` < `override_config_value`).
         let mut final_config =
-            crate::config::R2eConfig::from_raw_parts(values_for_secrets, paths);
+            crate::config::R2eConfig::from_raw_parts(raw_unpinned, paths);
         final_config.apply_current_env_overlay();
         for (key, value) in overrides {
             final_config.set(&key, value);

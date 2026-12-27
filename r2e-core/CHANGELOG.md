@@ -56,19 +56,26 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
   `FromConfigValue` and `serde::Deserialize`.
 - Two-phase async secret loading and prefix-routed secret providers on
   `AppBuilder`: `.with_secret_provider(...)`, `.with_secret_source(prefix, ...)`,
-  `.with_secret_resolver(prefix, ...)`, and `.with_secret_refresh_cooldown(...)`
-  (order-independent with `.load_config::<C>()`). New traits `SecretProvider`
-  (configured from Phase-1 bootstrap YAML via `SecretProviderContext`) and
-  `SecretSource` (`resolve`, `resolve_batch`, `refresh`, supervised `watch` via
-  `supervise_secret_watch`).
+  `.with_secret_resolver(prefix, ...)`, `.override_secret_source(prefix, ...)`,
+  `.override_secret_provider(...)` (first-wins pinned test/dev overrides), and
+  `.with_secret_refresh_cooldown(...)` (order-independent with `.load_config::<C>()`).
+  New traits `SecretProvider` (configured from Phase-1 bootstrap YAML via
+  `SecretProviderContext`, automatically skipped when unreferenced and unconfigured)
+  and `SecretSource` (`resolve`, `resolve_batch`, `refresh`, `refresh_batch`,
+  supervised `watch` via `supervise_secret_watch`), plus built-in
+  `InMemorySecretSource` and `DisabledSecretSource`.
 - Compiled secret template dependency graph inside `LiveConfigRegistry`:
   `SecretUpdateSink` (`set`, atomic `set_many`, `set_error`, `set_all_errors`,
   `mark_healthy`) automatically re-renders impacted YAML keys (including
   interpolated strings, lists, maps, and 1-to-N fan-out) while preserving pins,
-  deduplicating unchanged values, and propagating `is_stale()`.
-- Single-flight on-demand secret refresh: `LiveConfig::refresh()`,
-  `LiveConfigRegistry::refresh_key()`, `refresh_secret()`, and `refresh_prefix()`,
-  plus `R2eConfig::is_secret()`, `LiveConfigSnapshot::is_secret()`, and
+  deduplicating unchanged values, preventing env-var double-interpolation,
+  preserving `${file:...}` taint, and propagating `is_stale()`.
+- Cancellation-safe single-flight on-demand secret refresh (`LiveConfig::refresh()`,
+  `LiveConfigRegistry::refresh_key()`, `refresh_secret()`, and batch
+  `refresh_prefix()`), dynamic runtime secret lookup (`secret_source()`,
+  `resolve_secret()`, `resolve_secret_ref()`), provider health introspection
+  (`SecretProviderStatus`, `secret_provider_statuses()`, `has_stale_secrets()`),
+  `R2eConfig::is_secret()`, `LiveConfigSnapshot::is_secret()`, and
   `R2eConfig::load_with_secret_providers()`.
 
 ### Changed

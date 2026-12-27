@@ -19,13 +19,13 @@ pub use layered::Layered;
 pub use runtime::{
     supervise_config_watch, supervise_config_watch_with_backoff, ConfigProvider,
     ConfigProviderContext, ConfigUpdateSink, ConfigWatchContext, LiveConfig, LiveConfigReceiver,
-    LiveConfigRegistry, LiveConfigSnapshot, SecretUpdateSink,
+    LiveConfigRegistry, LiveConfigSnapshot, SecretProviderStatus, SecretUpdateSink,
 };
 pub use secret_string::SecretString;
 pub use secrets::{
     supervise_secret_watch, supervise_secret_watch_with_backoff, DefaultSecretResolver,
-    SecretProvider, SecretProviderContext, SecretRef, SecretResolver, SecretSource,
-    SecretWatchContext,
+    DisabledSecretSource, InMemorySecretSource, SecretProvider, SecretProviderContext, SecretRef,
+    SecretResolver, SecretSource, SecretWatchContext,
 };
 pub use serde_config::SerdeConfig;
 pub use typed::{ConfigProperties, NoChildren, PropertyMeta};
@@ -389,18 +389,26 @@ impl R2eConfig {
             }
         }
 
-        // Phase 2a: bootstrap resolution (env:, file:, plain ${VAR})
-        let mut working = raw.values;
-        templates::resolve_bootstrap_values(&mut working, &deferred_prefixes, false)?;
-        let mut bootstrap = Self::from_raw_parts(working.clone(), Arc::clone(&paths));
+        // Phase 2a: bootstrap resolution on a clone (keeps `raw.values` intact
+        // so Phase 2c compiles templates in one pass without double-interpolation
+        // or loss of `file:` taint).
+        let mut raw_values = raw.values;
+        let mut bootstrap_values = raw_values.clone();
+        templates::resolve_bootstrap_values(&mut bootstrap_values, &deferred_prefixes, false)?;
+        let mut bootstrap = Self::from_raw_parts(bootstrap_values, Arc::clone(&paths));
         bootstrap.apply_current_env_overlay();
 
-        // Phase 2b: connect providers using bootstrap config
+        // Phase 2b: connect providers using bootstrap config (skip unused
+        // providers that have no config section in YAML).
+        let referenced = templates::scan_referenced_prefixes(&raw_values, &deferred_prefixes);
         let resolved_profile = resolve_profile(profile, Some(&bootstrap));
         let mut connected = HashMap::with_capacity(providers.len());
         for provider in providers {
             let prefix = provider.prefix().to_string();
             let supports_default = provider.supports_default();
+            if !referenced.contains(&prefix) && !bootstrap.has_prefix(&prefix) {
+                continue;
+            }
             let source = provider
                 .build(SecretProviderContext {
                     profile: &resolved_profile,
@@ -416,9 +424,9 @@ impl R2eConfig {
             );
         }
 
-        // Phase 2c: resolve external secret placeholders in batch
-        let _graph = templates::resolve_secrets_async(&mut working, &connected).await?;
-        let mut final_cfg = Self::from_raw_parts(working, paths);
+        // Phase 2c: compile & resolve external secret placeholders in one pass
+        let _graph = templates::resolve_secrets_async(&mut raw_values, &connected).await?;
+        let mut final_cfg = Self::from_raw_parts(raw_values, paths);
         final_cfg.apply_current_env_overlay();
         Ok(final_cfg)
     }

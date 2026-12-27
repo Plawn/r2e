@@ -198,6 +198,24 @@ impl<F: SecretFetcher> SecretSource for PollingSecretEngine<F> {
         })
     }
 
+    fn refresh_batch<'a>(
+        &'a self,
+        references: &'a [&'a str],
+    ) -> Pin<Box<dyn Future<Output = Result<HashMap<String, SecretString>, ConfigError>> + Send + 'a>>
+    {
+        let owned: Vec<String> = references.iter().map(|r| (*r).to_string()).collect();
+        Box::pin(async move {
+            for name in &owned {
+                self.cache.invalidate(name);
+            }
+            let borrowed: Vec<&str> = owned.iter().map(String::as_str).collect();
+            let fetched = self.fetcher.fetch_batch(&borrowed).await?;
+            self.cache
+                .insert_batch(fetched.iter().map(|(k, v)| (k.clone(), v.clone())));
+            Ok(fetched)
+        })
+    }
+
     fn watch(
         self: Arc<Self>,
         ctx: SecretWatchContext,
@@ -213,11 +231,21 @@ impl<F: SecretFetcher> SecretSource for PollingSecretEngine<F> {
             }
             let shutdown = ctx.shutdown_token();
             let mut had_error = false;
+            let mut consecutive_errors: u32 = 0;
             let mut tick: u64 = 0;
+            let max_backoff = std::cmp::max(interval.saturating_mul(8), Duration::from_secs(60));
 
             loop {
                 tick = tick.wrapping_add(1);
-                let sleep_dur = jittered_duration(interval, self.config.jitter_ratio, tick);
+                let base_wait = if consecutive_errors == 0 {
+                    interval
+                } else {
+                    let shift = consecutive_errors.min(4);
+                    interval
+                        .saturating_mul(1u32 << shift)
+                        .min(max_backoff)
+                };
+                let sleep_dur = jittered_duration(base_wait, self.config.jitter_ratio, tick);
                 r2e_core::rt::select! {
                     biased;
                     () = shutdown.cancelled() => return Ok(()),
@@ -230,19 +258,12 @@ impl<F: SecretFetcher> SecretSource for PollingSecretEngine<F> {
                 let borrowed: Vec<&str> = refs.iter().map(String::as_str).collect();
                 match self.fetcher.fetch_batch(&borrowed).await {
                     Ok(fetched) => {
+                        consecutive_errors = 0;
                         self.cache.insert_batch(
                             fetched
                                 .iter()
                                 .map(|(k, v)| (k.clone(), v.clone())),
                         );
-                        // Push only referenced keys present in `fetched` atomically.
-                        let updates: Vec<(String, SecretString)> = refs
-                            .iter()
-                            .filter_map(|name| {
-                                fetched.get(name).map(|v| (name.clone(), v.clone()))
-                            })
-                            .collect();
-                        let updated_keys = sink.set_many(updates);
                         if had_error {
                             sink.mark_healthy();
                             had_error = false;
@@ -250,6 +271,35 @@ impl<F: SecretFetcher> SecretSource for PollingSecretEngine<F> {
                                 secret.prefix = %ctx.prefix(),
                                 "secret provider poll recovered"
                             );
+                        }
+                        // Push referenced keys present in `fetched` atomically.
+                        let updates: Vec<(String, SecretString)> = refs
+                            .iter()
+                            .filter_map(|name| {
+                                fetched.get(name).map(|v| (name.clone(), v.clone()))
+                            })
+                            .collect();
+                        let updated_keys = sink.set_many(updates);
+                        // Detect referenced secrets that disappeared from the backend
+                        // and mark ONLY their dependent keys stale while preserving
+                        // their last known values.
+                        for name in &refs {
+                            if !fetched.contains_key(name) {
+                                self.cache.invalidate(name);
+                                tracing::warn!(
+                                    secret.prefix = %ctx.prefix(),
+                                    secret.name = %name,
+                                    "referenced secret disappeared from backend — keeping cached value (stale)"
+                                );
+                                sink.set_error(
+                                    name,
+                                    format!(
+                                        "secret '{}:{}' is no longer present in backend",
+                                        ctx.prefix(),
+                                        name
+                                    ),
+                                );
+                            }
                         }
                         if updated_keys > 0 {
                             tracing::info!(
@@ -261,8 +311,10 @@ impl<F: SecretFetcher> SecretSource for PollingSecretEngine<F> {
                     }
                     Err(err) => {
                         had_error = true;
+                        consecutive_errors = consecutive_errors.saturating_add(1);
                         tracing::warn!(
                             secret.prefix = %ctx.prefix(),
+                            consecutive_errors,
                             error = %err,
                             "secret provider poll failed — keeping cached values (stale)"
                         );

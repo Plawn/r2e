@@ -1,15 +1,17 @@
 use std::collections::HashMap;
 use std::future::Future;
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::time::Duration;
 
 use r2e_core::config::{
-    ConfigError, SecretProvider, SecretProviderContext, SecretSource, SecretString,
+    ConfigError, DisabledSecretSource, SecretProvider, SecretProviderContext, SecretSource,
+    SecretString,
 };
 use r2e_core::prelude::ConfigProperties;
 
-use crate::http::auth::{build_http_client, send_authed, HttpAuth};
+use crate::http::auth::{build_http_client, load_ca_cert_pem, send_authed, HttpAuth};
 use crate::polling::{PollingConfig, PollingSecretEngine, SecretFetcher};
 
 const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -28,6 +30,12 @@ const DEFAULT_TIMEOUT: Duration = Duration::from_secs(10);
 /// ```
 #[derive(ConfigProperties, Clone, Debug)]
 pub struct HttpJsonSecretConfig {
+    /// Set to `false` (e.g. in `application-dev.yaml`) to disable this provider
+    /// without requiring `url` or auth credentials. Disabled providers return
+    /// [`DisabledSecretSource`]: placeholders with `:default` fall back cleanly
+    /// while un-defaulted placeholders still fail fast.
+    #[config(default = true)]
+    pub enabled: bool,
     /// Endpoint URL (`bulk` mode) or base URL / template containing `{key}` (`per-key` mode).
     pub url: String,
     /// `"bulk"` (1 request returning a JSON object of key→value pairs) or
@@ -55,6 +63,9 @@ pub struct HttpJsonSecretConfig {
     /// Optional in-memory cache TTL.
     #[config(key = "cache-ttl")]
     pub cache_ttl: Option<Duration>,
+    /// Optional path to a custom CA certificate PEM file (e.g. corporate PKI).
+    #[config(key = "ca-cert-path")]
+    pub ca_cert_path: Option<PathBuf>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -125,10 +136,32 @@ impl SecretProvider for HttpJsonSecretProvider {
         ctx: SecretProviderContext<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<Arc<dyn SecretSource>, ConfigError>> + Send + 'a>> {
         Box::pin(async move {
+            // Check `<config_prefix>.enabled == false` BEFORE parsing required
+            // fields (like `url`) so `enabled: false` in `application-dev.yaml`
+            // works without dummy credentials or endpoints.
+            if self.explicit_config.is_none()
+                && ctx
+                    .bootstrap_config
+                    .try_get::<bool>(&format!("{}.enabled", self.config_prefix))
+                    == Some(false)
+            {
+                tracing::info!(
+                    secret.prefix = %self.prefix,
+                    "HTTP/JSON secret provider disabled via configuration"
+                );
+                return Ok(Arc::new(DisabledSecretSource) as Arc<dyn SecretSource>);
+            }
             let cfg = match self.explicit_config {
                 Some(c) => c,
                 None => ctx.section::<HttpJsonSecretConfig>(&self.config_prefix)?,
             };
+            if !cfg.enabled {
+                tracing::info!(
+                    secret.prefix = %self.prefix,
+                    "HTTP/JSON secret provider disabled via configuration"
+                );
+                return Ok(Arc::new(DisabledSecretSource) as Arc<dyn SecretSource>);
+            }
             let mode = match cfg.mode.to_ascii_lowercase().as_str() {
                 "bulk" => FetchMode::Bulk,
                 "per-key" | "per_key" => FetchMode::PerKey,
@@ -143,7 +176,9 @@ impl SecretProvider for HttpJsonSecretProvider {
                 Some(a) => a,
                 None => resolve_auth(&self.prefix, &cfg)?,
             };
-            let client = build_http_client(cfg.timeout.unwrap_or(DEFAULT_TIMEOUT), None)?;
+            let ca_pem = load_ca_cert_pem(cfg.ca_cert_path.as_deref())?;
+            let client =
+                build_http_client(cfg.timeout.unwrap_or(DEFAULT_TIMEOUT), ca_pem.as_deref())?;
             let fetcher = HttpJsonFetcher {
                 prefix: self.prefix,
                 client,
@@ -198,8 +233,9 @@ impl HttpJsonFetcher {
         }
         let bytes = resp.bytes().await.map_err(|e| {
             ConfigError::Load(format!(
-                "secret provider '{}': failed to read HTTP body: {e}",
-                self.prefix
+                "secret provider '{}': failed to read HTTP body: {}",
+                self.prefix,
+                e.without_url()
             ))
         })?;
         let root: serde_json::Value = r2e_core::json::from_slice(&bytes).map_err(|_| {
@@ -230,11 +266,12 @@ impl HttpJsonFetcher {
     }
 
     async fn fetch_single_key(&self, reference: &str) -> Result<SecretString, ConfigError> {
+        let encoded = encode_path_segment(reference);
         let url = if self.url.contains("{key}") {
-            self.url.replace("{key}", reference)
+            self.url.replace("{key}", &encoded)
         } else {
             let base = self.url.trim_end_matches('/');
-            format!("{base}/{reference}")
+            format!("{base}/{encoded}")
         };
         let resp = send_authed(&self.auth, || self.client.get(&url)).await?;
         let status = resp.status();
@@ -251,8 +288,9 @@ impl HttpJsonFetcher {
         }
         let bytes = resp.bytes().await.map_err(|e| {
             ConfigError::Load(format!(
-                "secret provider '{}': failed to read HTTP body: {e}",
-                self.prefix
+                "secret provider '{}': failed to read HTTP body: {}",
+                self.prefix,
+                e.without_url()
             ))
         })?;
         let root: serde_json::Value = r2e_core::json::from_slice(&bytes).map_err(|_| {
@@ -350,4 +388,25 @@ fn json_scalar_to_secret(val: &serde_json::Value) -> Option<SecretString> {
         serde_json::Value::Bool(b) => Some(SecretString::new(b.to_string())),
         _ => None,
     }
+}
+
+/// RFC 3986 path-segment percent encoding that also neutralizes `.` / `..`
+/// traversal segments and `/` / `?` / `#` URL delimiters.
+fn encode_path_segment(segment: &str) -> String {
+    if segment == "." {
+        return "%2E".to_string();
+    }
+    if segment == ".." {
+        return "%2E%2E".to_string();
+    }
+    let mut out = String::with_capacity(segment.len());
+    for byte in segment.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            use std::fmt::Write as _;
+            let _ = write!(out, "%{byte:02X}");
+        }
+    }
+    out
 }

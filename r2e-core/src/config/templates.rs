@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::time::SystemTime;
 
 use super::secret_string::SecretString;
 use super::secrets::{
@@ -240,10 +241,14 @@ pub(crate) struct SecretGraphData {
     pub(crate) dependents: HashMap<SecretRef, Vec<String>>,
     /// Forward index: YAML config key → compiled template.
     pub(crate) templates: HashMap<String, ValueTemplate>,
-    /// Connected sources by prefix, retained for on-demand refresh.
+    /// Connected sources by prefix, retained for on-demand refresh & runtime lookup.
     pub(crate) sources: HashMap<String, Arc<dyn SecretSource>>,
     /// Sorted, deduplicated secret names per prefix (handed to `SecretWatchContext`).
     pub(crate) references_by_prefix: HashMap<String, Vec<String>>,
+    /// Last successful sync / boot timestamp per prefix (for status introspection).
+    pub(crate) last_sync_at: HashMap<String, SystemTime>,
+    /// Last provider-level error per prefix, cleared on recovery.
+    pub(crate) prefix_errors: HashMap<String, String>,
 }
 
 impl SecretGraphData {
@@ -274,6 +279,92 @@ impl SecretGraphData {
         raw.into_iter()
             .filter(|r| seen.insert(r.clone()))
             .collect()
+    }
+}
+
+/// Well-known secret provider schemes that should emit a loud warning if they
+/// silently fall back to their `:default` segment because no provider was
+/// registered for that prefix (prevents e.g. `${infisical:DB_PASS}` silently
+/// evaluating to the literal string `"DB_PASS"`).
+const KNOWN_SECRET_SCHEMES: &[&str] = &[
+    "infisical",
+    "vault",
+    "aws",
+    "gcp",
+    "azure",
+    "kms",
+    "secret",
+    "secrets",
+];
+
+fn warn_if_unregistered_secret_scheme(name: &str, default: &str) {
+    if KNOWN_SECRET_SCHEMES.contains(&name) {
+        tracing::warn!(
+            secret.prefix = name,
+            "placeholder '${{{name}:{default}}}' fell back to a literal default because env var '{name}' \
+             is unset and no SecretProvider is registered for prefix '{name}'. \
+             Did you forget `.with_secret_provider(...)`?"
+        );
+    }
+}
+
+/// Scan raw config values to find which prefixes in `known_prefixes` are
+/// actually referenced by at least one `${<prefix>:...}` placeholder (including
+/// inside nested defaults, lists, and maps).
+pub(crate) fn scan_referenced_prefixes(
+    values: &HashMap<String, ConfigValue>,
+    known_prefixes: &HashSet<String>,
+) -> HashSet<String> {
+    let mut found = HashSet::new();
+    if known_prefixes.is_empty() {
+        return found;
+    }
+    for val in values.values() {
+        scan_value_prefixes(val, known_prefixes, &mut found);
+    }
+    found
+}
+
+fn scan_value_prefixes(
+    val: &ConfigValue,
+    known_prefixes: &HashSet<String>,
+    found: &mut HashSet<String>,
+) {
+    match val {
+        ConfigValue::String(s) if s.contains("${") => {
+            scan_str_prefixes(s, known_prefixes, found);
+        }
+        ConfigValue::List(items) => {
+            for item in items {
+                scan_value_prefixes(item, known_prefixes, found);
+            }
+        }
+        ConfigValue::Map(entries) => {
+            for entry in entries.values() {
+                scan_value_prefixes(entry, known_prefixes, found);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn scan_str_prefixes(text: &str, known_prefixes: &HashSet<String>, found: &mut HashSet<String>) {
+    let mut rest = text;
+    while let Some(start) = rest.find("${") {
+        let body = &rest[start + 2..];
+        let Some(end) = closing_brace(body) else {
+            return;
+        };
+        let reference = &body[..end];
+        if let Some((head, tail)) = reference.split_once(':') {
+            if known_prefixes.contains(head) {
+                found.insert(head.to_string());
+            }
+            if tail.contains("${") {
+                scan_str_prefixes(tail, known_prefixes, found);
+            }
+        }
+        rest = &body[end + 1..];
     }
 }
 
@@ -398,7 +489,12 @@ impl BootstrapRenderer<'_> {
                 let (name, default) = (&reference[..from + colon], &reference[from + colon + 1..]);
                 return match self.lookup(name)? {
                     Some(value) => self.nested(name, &value),
-                    None => self.render(default),
+                    None => {
+                        if !self.best_effort && from == 0 {
+                            warn_if_unregistered_secret_scheme(name, default);
+                        }
+                        self.render(default)
+                    }
                 };
             }
         }
@@ -538,6 +634,12 @@ pub(crate) async fn resolve_secrets_async(
     }
     secret_missing.into_result()?;
 
+    let boot_sync = SystemTime::now();
+    let last_sync_at = sources
+        .keys()
+        .map(|k| (k.clone(), boot_sync))
+        .collect();
+
     Ok(SecretGraphData {
         secrets: secret_entries,
         dependents,
@@ -547,6 +649,8 @@ pub(crate) async fn resolve_secrets_async(
             .map(|(k, v)| (k.clone(), Arc::clone(&v.source)))
             .collect(),
         references_by_prefix,
+        last_sync_at,
+        prefix_errors: HashMap::new(),
     })
 }
 
@@ -561,6 +665,7 @@ fn compile_value(
                 sources,
                 stack: Vec::new(),
                 missing,
+                allow_external_sources: true,
             };
             let (tpl, has_secret_ref) = compiler.compile_string(s)?;
             if has_secret_ref {
@@ -625,6 +730,10 @@ struct TemplateCompiler<'a> {
     sources: &'a HashMap<String, ConnectedSource>,
     stack: Vec<String>,
     missing: &'a mut Missing,
+    /// Disabled while recursively expanding an env-var value (`compile_nested`)
+    /// so an environment variable containing `${infisical:OTHER}` can NEVER
+    /// inject a new external secret reference (prevents template injection).
+    allow_external_sources: bool,
 }
 
 impl TemplateCompiler<'_> {
@@ -667,9 +776,23 @@ impl TemplateCompiler<'_> {
 
     fn compile_reference(&mut self, reference: &str) -> Result<(StringTemplate, bool), ConfigError> {
         // 1. Registered external secret provider prefix (`<prefix>:<rest>`).
+        //    Only allowed at top-level template syntax, NEVER inside an env var's
+        //    expanded value (`allow_external_sources == false`).
         if let Some((head, rest)) = reference.split_once(':')
             && let Some(connected) = self.sources.get(head)
         {
+            if !self.allow_external_sources {
+                // Inside an expanded env-var value: never dispatch to external
+                // secret sources and never misinterpret `<prefix>:<ref>` as a
+                // `${VAR:default}` fallback — keep the text verbatim.
+                return Ok((
+                    StringTemplate {
+                        parts: vec![TemplatePart::Literal(format!("${{{reference}}}"))],
+                        tainted_literal: false,
+                    },
+                    false,
+                ));
+            }
             let (name, fallback) = if connected.supports_default {
                 if let Some((n, def)) = rest.split_once(':') {
                     let (fb_tpl, _) = self.compile_string(def)?;
@@ -713,7 +836,12 @@ impl TemplateCompiler<'_> {
                 let (name, default) = (&reference[..from + colon], &reference[from + colon + 1..]);
                 return match self.lookup_bootstrap(name)? {
                     Some(value) => self.compile_nested(name, &value),
-                    None => self.compile_string(default),
+                    None => {
+                        if from == 0 && !self.sources.contains_key(name) {
+                            warn_if_unregistered_secret_scheme(name, default);
+                        }
+                        self.compile_string(default)
+                    }
                 };
             }
         }
@@ -760,7 +888,10 @@ impl TemplateCompiler<'_> {
             )));
         }
         self.stack.push(name.to_string());
+        let prev = self.allow_external_sources;
+        self.allow_external_sources = false;
         let compiled = self.compile_string(value);
+        self.allow_external_sources = prev;
         self.stack.pop();
         compiled
     }
