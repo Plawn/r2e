@@ -17,14 +17,14 @@ sqlite = ["sqlx/sqlite"]
 postgres = ["sqlx/postgres"]
 mysql = ["sqlx/mysql"]
 # Per-tenant pools and transactions (TenantPools/TenantTx/PoolSource).
-tenant = ["dep:r2e-tenant"]
+tenant = ["dep:r2e-tenant", "r2e-data/tenant"]
 
 [dependencies]
-arc-swap = "1"
 async-stream = "0.3"
 futures-core = {workspace = true}
 futures-util = {workspace = true}
 r2e-core = {workspace = true}
+r2e-data = {workspace = true}
 r2e-tenant = {workspace = true, optional = true}
 sqlx = {workspace = true, features = ["migrate"]}
 tracing = {workspace = true}

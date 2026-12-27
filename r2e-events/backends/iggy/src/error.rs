@@ -41,31 +41,3 @@ fn is_connection_error(err: &IggyError) -> bool {
         _ => false,
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classifies_connection_and_transport_variants() {
-        for error in [
-            IggyError::ConnectionClosed,
-            IggyError::WebSocketReceiveError,
-            IggyError::TaskTimeout,
-            IggyError::IoError("socket closed".to_string()),
-        ] {
-            assert!(matches!(
-                map_iggy_error(error),
-                EventBusError::Connection(_)
-            ));
-        }
-    }
-
-    #[test]
-    fn configuration_errors_are_not_connection_errors() {
-        assert!(matches!(
-            map_iggy_error(IggyError::InvalidServerAddress),
-            EventBusError::Other(_)
-        ));
-    }
-}

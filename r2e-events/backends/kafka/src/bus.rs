@@ -1,7 +1,6 @@
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -47,14 +46,15 @@ pub(crate) type SharedTracker = Arc<std::sync::Mutex<KafkaProgress>>;
 /// Completion keys carry the epoch observed at receive time, preventing a slow
 /// handler from an old assignment from acknowledging a redelivery after a
 /// revoke/reassign cycle.
-pub(crate) struct KafkaProgress {
+#[doc(hidden)]
+pub struct KafkaProgress {
     tracker: WatermarkTracker<i32, i64>,
     epochs: HashMap<i32, u64>,
     next_epoch: u64,
 }
 
 impl KafkaProgress {
-    pub(crate) fn new() -> Self {
+    pub fn new() -> Self {
         Self {
             tracker: WatermarkTracker::new(),
             epochs: HashMap::new(),
@@ -68,17 +68,17 @@ impl KafkaProgress {
         epoch
     }
 
-    pub(crate) fn assign(&mut self, partition: i32) {
+    pub fn assign(&mut self, partition: i32) {
         let epoch = self.fresh_epoch();
         self.epochs.insert(partition, epoch);
     }
 
-    pub(crate) fn revoke(&mut self, partition: i32) {
+    pub fn revoke(&mut self, partition: i32) {
         self.epochs.remove(&partition);
         self.tracker.remove_partition(&partition);
     }
 
-    pub(crate) fn on_receive(&mut self, partition: i32, offset: i64) -> u64 {
+    pub fn on_receive(&mut self, partition: i32, offset: i64) -> u64 {
         let epoch = match self.epochs.get(&partition).copied() {
             Some(epoch) => epoch,
             None => {
@@ -91,14 +91,14 @@ impl KafkaProgress {
         epoch
     }
 
-    pub(crate) fn on_ack(&mut self, epoch: u64, partition: i32, offset: i64) -> Option<i64> {
+    pub fn on_ack(&mut self, epoch: u64, partition: i32, offset: i64) -> Option<i64> {
         if self.epochs.get(&partition).copied() != Some(epoch) {
             return None;
         }
         self.tracker.on_ack(partition, offset)
     }
 
-    pub(crate) fn on_nack(&mut self, epoch: u64, partition: i32, offset: i64) -> bool {
+    pub fn on_nack(&mut self, epoch: u64, partition: i32, offset: i64) -> bool {
         if self.epochs.get(&partition).copied() != Some(epoch) {
             return false;
         }
@@ -608,9 +608,12 @@ impl EventBus for KafkaEventBus {
             // guard drops after, evicting the correlation entry so a late reply
             // is discarded instead of leaking a map slot. CancelToken is
             // sticky, so shutdown cannot be missed in the publish→wait window.
-            let result =
-                await_reply::<Resp>(rx, options.timeout, bus.inner.request_cancel.cancelled())
-                    .await;
+            let result = await_reply::<Resp>(
+                rx,
+                options.timeout,
+                bus.inner.state.request_cancel.cancelled(),
+            )
+            .await;
             drop(guard);
             result
         }
@@ -648,54 +651,22 @@ impl EventBus for KafkaEventBus {
                 return Err(error);
             }
 
-            let cancel = CancelToken::new();
-            bus.inner
-                .responder_cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(type_id, cancel.clone());
+            let cancel = bus.inner.state.register_responder_cancel(type_id);
 
             let inner = bus.inner.clone();
-            let cancel_child = cancel.clone();
             let topic = request_topic_name.clone();
             rt::spawn(async move {
-                run_responder_consumer(inner, type_id, topic, cancel_child).await;
+                run_responder_consumer(inner, type_id, topic, cancel).await;
             });
 
-            let inner_unreg = bus.inner.clone();
-            Ok(ResponderHandle::new(type_name, move || {
-                if let Some(cancel) = inner_unreg
-                    .responder_cancels
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .remove(&type_id)
-                {
-                    cancel.cancel();
-                }
-                let inner = inner_unreg.clone();
-                // Unregister may be triggered from a handler, so route to the
-                // control plane in sharded mode.
-                rt::spawn_ctl(async move {
-                    inner.state.unregister_responder(type_id).await;
-                });
-            }))
+            Ok(bus.inner.state.build_responder_handle(type_id, type_name))
         }
     }
 
     fn clear(&self) -> impl Future<Output = ()> + Send {
         let inner = self.inner.clone();
         async move {
-            inner.state.cancel_all_pollers();
-            for (_, cancel) in inner
-                .responder_cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain()
-            {
-                cancel.cancel();
-            }
-            inner.state.responders.write().await.clear();
-            inner.state.handlers.write().await.clear();
+            inner.state.clear_all().await;
         }
     }
 
@@ -705,24 +676,12 @@ impl EventBus for KafkaEventBus {
     ) -> impl Future<Output = Result<(), EventBusError>> + Send {
         let inner = self.inner.clone();
         async move {
-            inner.state.shutdown.store(true, Ordering::Release);
+            inner.state.begin_shutdown();
 
-            inner.state.cancel_all_pollers();
-
-            // Stop the request-reply consumers and fail in-flight requesters so
-            // they return `Shutdown` instead of blocking to their timeout.
+            // Stop the reply consumer alongside the pollers/responders.
             if let Some(cancel) = inner.reply_consumer.get() {
                 cancel.cancel();
             }
-            for (_, cancel) in inner
-                .responder_cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .drain()
-            {
-                cancel.cancel();
-            }
-            inner.request_cancel.cancel();
 
             inner.state.wait_in_flight(timeout).await?;
 
@@ -927,7 +886,7 @@ pub(crate) async fn commit_final_offsets_blocking(
 /// auto-commit is disabled). On Nack, pins the partition so nothing at or above
 /// the failed offset commits — the message is redelivered on rebalance/restart.
 /// The tracker mutex is only held for the tracker call, never across the store.
-fn apply_completion(
+pub(crate) fn apply_completion(
     consumer: &StreamConsumer<R2eConsumerContext>,
     tracker: &std::sync::Mutex<KafkaProgress>,
     topic_name: &str,
@@ -994,37 +953,4 @@ pub(crate) fn kafka_header_pairs(
 /// Extract `EventMetadata` from Kafka message headers.
 fn extract_metadata_from_kafka(msg: &rdkafka::message::BorrowedMessage<'_>) -> EventMetadata {
     decode_metadata(kafka_header_pairs(msg).into_iter())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::KafkaProgress;
-
-    #[test]
-    fn stale_completion_cannot_ack_reassigned_delivery() {
-        let mut progress = KafkaProgress::new();
-        progress.assign(0);
-        let old_epoch = progress.on_receive(0, 42);
-
-        progress.revoke(0);
-        progress.assign(0);
-        let new_epoch = progress.on_receive(0, 42);
-
-        assert_ne!(old_epoch, new_epoch);
-        assert_eq!(progress.on_ack(old_epoch, 0, 42), None);
-        assert_eq!(progress.on_ack(new_epoch, 0, 42), Some(42));
-    }
-
-    #[test]
-    fn stale_nack_cannot_pin_reassigned_partition() {
-        let mut progress = KafkaProgress::new();
-        progress.assign(0);
-        let old_epoch = progress.on_receive(0, 7);
-        progress.revoke(0);
-        progress.assign(0);
-        let new_epoch = progress.on_receive(0, 7);
-
-        assert!(!progress.on_nack(old_epoch, 0, 7));
-        assert_eq!(progress.on_ack(new_epoch, 0, 7), Some(7));
-    }
 }

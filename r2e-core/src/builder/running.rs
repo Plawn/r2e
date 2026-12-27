@@ -75,7 +75,7 @@ pub struct RunningApp {
     /// test body, an early `return`, a forgotten shutdown. Never read: it
     /// exists for its `Drop`.
     pub(super) _cancel_guard: crate::rt::CancelDropGuard,
-    pub(super) plugin_shutdown: super::prepared::PluginShutdownCell,
+    pub(super) plugin_shutdown: PluginShutdownCell,
     pub(super) handles: ServiceHandles,
     /// The `AfterDrain` services, stopped one at a time at step 5.
     pub(super) post_drain: PostDrainServices,
@@ -248,41 +248,30 @@ impl RunningApp {
         // The `StopHandle` is deliberately NOT fired here — see the type
         // documentation. This is the OS-signal path.
 
-        // 1. Drain hooks — still "accepting", nothing cancelled yet.
-        for hook in std::mem::take(&mut self.drain_hooks) {
-            hook().await;
-        }
-
-        // 2. Plugin sync hooks (they cancel the per-service tokens early),
-        //    then the ordered async disposers.
-        self.plugin_shutdown.fire();
-        for hook in std::mem::take(&mut self.async_shutdown_hooks) {
-            hook().await;
-        }
+        // 1–2. Pre-drain: `on_drain` hooks, plugin sync hooks, ordered async disposers.
+        super::lifecycle::run_pre_drain_shutdown(
+            std::mem::take(&mut self.drain_hooks),
+            &self.plugin_shutdown,
+            std::mem::take(&mut self.async_shutdown_hooks),
+        )
+        .await;
 
         // 3. Cancel the root: services stop, an attached server stops
         //    accepting and starts its `drain_timeout`-bounded drain.
         self.cancel.cancel();
 
-        // 4. Join the tracked handles, each bounded by
-        //    `shutdown_grace_period` (a service that ignores its token is
-        //    abandoned with a warning naming it, not waited on forever).
-        super::prepared::drain_tracked_handles(&self.handles, self.shutdown_grace_period).await;
-
-        // 5. The after-drain services, one at a time in `stop_order`, then
-        //    the plugin after-drain hooks (the executor drain lives there).
-        super::prepared::finish_post_drain(
+        // 4–6. Post-drain: tracked handles, AfterDrain services + plugin
+        //      after-drain hooks, then user `on_stop` hooks.
+        super::lifecycle::run_post_drain_shutdown(
+            &self.handles,
+            None,
             &self.post_drain,
             &self.post_drain_cancel,
             std::mem::take(&mut self.post_drain_async_hooks),
+            std::mem::take(&mut self.stop_hooks),
             self.shutdown_grace_period,
         )
         .await;
-
-        // 6. `on_stop` hooks — MUST-RUN, outside every budget.
-        for hook in std::mem::take(&mut self.stop_hooks) {
-            hook().await;
-        }
     }
 }
 

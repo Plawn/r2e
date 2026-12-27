@@ -64,6 +64,9 @@ pub struct GrpcRoutesImplDef {
     pub controller_guards: Vec<syn::Expr>,
     /// Controller-level interceptors applied to all methods.
     pub controller_intercepts: Vec<syn::Expr>,
+    /// Inert impl-level attributes (e.g. `#[allow(...)]`, `#[cfg(...)]`)
+    /// preserved onto the emitted façade and core impl blocks.
+    pub impl_attrs: Vec<syn::Attribute>,
     /// gRPC methods with their attributes. They run on the per-call request
     /// façade (`__R2eRequest_<Name>`), like HTTP handlers and MCP members.
     pub methods: Vec<GrpcMethod>,
@@ -116,6 +119,16 @@ pub fn parse(args: GrpcRoutesArgs, item: syn::ItemImpl) -> syn::Result<GrpcRoute
     let controller_decorators = parse_decorators(&item.attrs, &rules)?;
     let controller_guards = controller_decorators.guard_fns;
     let controller_intercepts = controller_decorators.intercept_fns;
+    let impl_attrs: Vec<syn::Attribute> = item
+        .attrs
+        .into_iter()
+        .filter(|a| {
+            !a.path().is_ident("guard")
+                && !a.path().is_ident("roles")
+                && !a.path().is_ident("all_roles")
+                && !a.path().is_ident("intercept")
+        })
+        .collect();
 
     // `Self::<Assoc>` in a method resolves against the tonic trait impl; the
     // method itself is emitted on the request façade, where `Self` is the
@@ -204,6 +217,7 @@ pub fn parse(args: GrpcRoutesArgs, item: syn::ItemImpl) -> syn::Result<GrpcRoute
         descriptor,
         controller_guards,
         controller_intercepts,
+        impl_attrs,
         methods,
         facade_helpers,
         assoc_types,

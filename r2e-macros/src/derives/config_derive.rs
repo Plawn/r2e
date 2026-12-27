@@ -1,7 +1,7 @@
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
-use syn::{parse_macro_input, Data, DeriveInput, Fields, Lit, Meta};
+use syn::{parse_macro_input, Data, DeriveInput, Fields, Lit};
 
 use crate::util::crate_path::r2e_core_path;
 
@@ -48,19 +48,9 @@ use crate::util::type_utils::unwrap_option_type as option_inner_type;
 
 /// Extract doc comments from a field's attributes.
 fn extract_doc_comment(attrs: &[syn::Attribute]) -> Option<String> {
-    let docs: Vec<String> = attrs
-        .iter()
-        .filter_map(|attr| {
-            if attr.path().is_ident("doc")
-                && let Meta::NameValue(nv) = &attr.meta
-                    && let syn::Expr::Lit(syn::ExprLit {
-                        lit: Lit::Str(s), ..
-                    }) = &nv.value
-                    {
-                        return Some(s.value().trim().to_string());
-                    }
-            None
-        })
+    let docs: Vec<String> = crate::util::type_utils::extract_doc_lines(attrs)
+        .into_iter()
+        .map(|s| s.trim().to_string())
         .collect();
     if docs.is_empty() {
         None
@@ -715,139 +705,87 @@ fn generate_struct(input: &DeriveInput, data: &syn::DataStruct) -> syn::Result<T
                 }
             };
 
-            // Helper: generate env var fallback block that converts the
-            // env string to the target type via FromConfigValue.
-            let env_try = |_target_ty: &syn::Type, env_name: &str| {
-                quote! {
-                    match std::env::var(#env_name) {
-                        Ok(__env_val) => {
-                            let __cv = #krate::config::ConfigValue::String(__env_val);
-                            match #krate::config::FromConfigValue::from_config_value(&__cv, __key) {
-                                Ok(__v) => __v,
-                                Err(__e) => return Err(__e),
+            // Helper: generate env var fallback block converting the env string
+            // via `FromConfigValue`, wrapping Ok via `wrap_ok` and falling back
+            // to `on_missing` when the env var is unset.
+            let emit_env_fallback =
+                |env_name: &str, wrap_some: bool, on_missing: TokenStream2| -> TokenStream2 {
+                    let parsed = quote! {
+                        #krate::config::FromConfigValue::from_config_value(&__cv, __key)?
+                    };
+                    let ok_arm = if wrap_some {
+                        quote! { Some(#parsed) }
+                    } else {
+                        parsed
+                    };
+                    quote! {
+                        match std::env::var(#env_name) {
+                            Ok(__env_val) => {
+                                let __cv = #krate::config::ConfigValue::String(__env_val);
+                                #ok_arm
                             }
+                            Err(_) => { #on_missing }
                         }
-                        Err(_) => return Err(#krate::config::ConfigError::NotFound(__key.to_string())),
                     }
-                }
-            };
+                };
 
             if f.is_option {
                 let inner_ty = option_inner_type(&f.ty).unwrap();
-
-                // `Option<T>` fields resolve through `R2eConfig::get_opt`: an
-                // absent key AND an explicit `null` (YAML `key:` / `key: null`)
-                // both mean "no value", so a `null` falls back to the env var /
-                // default like an absent key instead of exploding as a type
-                // mismatch. A present, mistyped value is still a loud error.
-
-                // Option<T> — env + default
-                if let (Some(env_name), Some(default_expr)) = (&f.env_var, &f.default_expr) {
-                    quote! {
-                        #field_name: {
-                            let __key: &str = #key_expr;
-                            match __config.get_opt::<#inner_ty>(__key)? {
-                                Some(v) => Some(v),
-                                None => {
-                                    match std::env::var(#env_name) {
-                                        Ok(__env_val) => {
-                                            let __cv = #krate::config::ConfigValue::String(__env_val);
-                                            Some(#krate::config::FromConfigValue::from_config_value(&__cv, __key)?)
-                                        }
-                                        Err(_) => { let __d: #inner_ty = #default_expr; Some(__d) }
-                                    }
-                                }
-                            }
-                        }
+                let missing_branch = match (&f.env_var, &f.default_expr) {
+                    (Some(env_name), Some(default_expr)) => emit_env_fallback(
+                        env_name,
+                        true,
+                        quote! { let __d: #inner_ty = #default_expr; Some(__d) },
+                    ),
+                    (Some(env_name), None) => emit_env_fallback(env_name, true, quote! { None }),
+                    (None, Some(default_expr)) => {
+                        quote! { let __d: #inner_ty = #default_expr; Some(__d) }
                     }
-                }
-                // Option<T> — env only
-                else if let Some(env_name) = &f.env_var {
-                    quote! {
-                        #field_name: {
-                            let __key: &str = #key_expr;
-                            match __config.get_opt::<#inner_ty>(__key)? {
-                                Some(v) => Some(v),
-                                None => {
-                                    match std::env::var(#env_name) {
-                                        Ok(__env_val) => {
-                                            let __cv = #krate::config::ConfigValue::String(__env_val);
-                                            Some(#krate::config::FromConfigValue::from_config_value(&__cv, __key)?)
-                                        }
-                                        Err(_) => None,
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                // Option<T> — default only
-                else if let Some(default_expr) = &f.default_expr {
-                    quote! {
-                        #field_name: {
-                            let __key: &str = #key_expr;
-                            match __config.get_opt::<#inner_ty>(__key)? {
-                                Some(v) => Some(v),
-                                None => { let __d: #inner_ty = #default_expr; Some(__d) }
-                            }
-                        }
-                    }
-                }
-                // Option<T> — plain
-                else {
+                    (None, None) => quote! { None },
+                };
+                if f.env_var.is_none() && f.default_expr.is_none() {
                     quote! {
                         #field_name: {
                             let __key: &str = #key_expr;
                             __config.get_opt::<#inner_ty>(__key)?
                         }
                     }
-                }
-            } else if let Some(default_expr) = &f.default_expr {
-                // Required with default — env + default
-                let ty = &f.ty;
-                if let Some(env_name) = &f.env_var {
-                    quote! {
-                        #field_name: {
-                            let __key: &str = #key_expr;
-                            match __config.get::<#ty>(__key) {
-                                Ok(v) => v,
-                                Err(#krate::config::ConfigError::NotFound(_)) => {
-                                    match std::env::var(#env_name) {
-                                        Ok(__env_val) => {
-                                            let __cv = #krate::config::ConfigValue::String(__env_val);
-                                            #krate::config::FromConfigValue::from_config_value(&__cv, __key)?
-                                        }
-                                        Err(_) => { let __d: #ty = #default_expr; __d }
-                                    }
-                                }
-                                Err(e) => return Err(e),
-                            }
-                        }
-                    }
                 } else {
-                    // Required with default — no env
                     quote! {
                         #field_name: {
                             let __key: &str = #key_expr;
-                            match __config.get::<#ty>(__key) {
-                                Ok(v) => v,
-                                Err(#krate::config::ConfigError::NotFound(_)) => { let __d: #ty = #default_expr; __d }
-                                Err(e) => return Err(e),
+                            match __config.get_opt::<#inner_ty>(__key)? {
+                                Some(v) => Some(v),
+                                None => { #missing_branch }
                             }
                         }
                     }
                 }
             } else {
-                // Required — no default
                 let ty = &f.ty;
-                if let Some(env_name) = &f.env_var {
-                    let env_block = env_try(ty, env_name);
+                let not_found_branch = match (&f.env_var, &f.default_expr) {
+                    (Some(env_name), Some(default_expr)) => Some(emit_env_fallback(
+                        env_name,
+                        false,
+                        quote! { let __d: #ty = #default_expr; __d },
+                    )),
+                    (Some(env_name), None) => Some(emit_env_fallback(
+                        env_name,
+                        false,
+                        quote! { return Err(#krate::config::ConfigError::NotFound(__key.to_string())) },
+                    )),
+                    (None, Some(default_expr)) => {
+                        Some(quote! { let __d: #ty = #default_expr; __d })
+                    }
+                    (None, None) => None,
+                };
+                if let Some(fallback) = not_found_branch {
                     quote! {
                         #field_name: {
                             let __key: &str = #key_expr;
                             match __config.get::<#ty>(__key) {
                                 Ok(v) => v,
-                                Err(#krate::config::ConfigError::NotFound(_)) => { #env_block }
+                                Err(#krate::config::ConfigError::NotFound(_)) => { #fallback }
                                 Err(e) => return Err(e),
                             }
                         }

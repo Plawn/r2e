@@ -81,13 +81,10 @@ async fn expired_token_is_unauthenticated() {
         .await
         .unwrap_err();
     assert_eq!(status.code(), tonic::Code::Unauthenticated);
-    assert!(
-        status.message().contains("JWT validation failed"),
-        "{status}"
-    );
+    assert_eq!(status.message(), "Unauthorized", "{status}");
     assert_eq!(
         www_authenticate(&status),
-        Some(r#"Bearer error="invalid_token", error_description="The access token is invalid""#)
+        Some(r#"Bearer error="invalid_token", error_description="The access token expired""#)
     );
 }
 

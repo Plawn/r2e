@@ -106,6 +106,14 @@ pub(crate) struct TokenCache {
     max_entries: usize,
 }
 
+/// SHA-256 digest of a raw bearer token — used as a collision-resistant cache
+/// key so validated-token caches never need to retain plaintext tokens in heap
+/// memory. Shared with `r2e-mcp`'s opaque token cache.
+#[inline]
+pub fn sha256_token(token: &str) -> [u8; 32] {
+    Sha256::digest(token.as_bytes()).into()
+}
+
 impl TokenCache {
     pub(crate) fn new(config: TokenCacheConfig) -> Option<Self> {
         if !config.is_enabled() {
@@ -120,7 +128,7 @@ impl TokenCache {
 
     #[inline]
     pub(crate) fn key(token: &str) -> [u8; 32] {
-        Sha256::digest(token.as_bytes()).into()
+        sha256_token(token)
     }
 
     /// Look up a cached validated claim set, lazily evicting expired entries.

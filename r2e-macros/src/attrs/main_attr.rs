@@ -134,37 +134,13 @@ impl MainArgs {
     /// The arguments that only mean something on a boot (`app = ...`), spanned
     /// where the user wrote them. `None` when there is nothing to reject.
     fn reject_app_only_args(&self) -> Option<syn::Error> {
-        if let Some(env) = &self.env_expr {
-            return Some(syn::Error::new_spanned(
-                env,
-                "`env = ...` requires `app = <App type>` — the environment is handed to \
-                 `App::build`, so there is nothing to boot it into:\n\n\
-                 \x20 #[r2e::test(app = MyApp, env = ENV.get().await)]",
-            ));
-        }
-        if let Some(with) = &self.with_expr {
-            return Some(syn::Error::new_spanned(
-                with,
-                "`with = ...` requires `app = <App type>` — the hook pre-configures the \
-                 `AppBuilder` of the app being booted",
-            ));
-        }
-        if let Some(resources) = &self.resources {
-            return Some(syn::Error::new_spanned(
-                resources,
-                "`resources(...)` requires `app = <App type>` — a resource is started for, \
-                 and wired into, the app being booted:\n\n\
-                 \x20 #[r2e::test(app = MyApp, resources(Db))]",
-            ));
-        }
-        if let Some(jwt) = &self.jwt_key {
-            return Some(syn::Error::new_spanned(
-                jwt,
-                "`jwt = ...` requires `app = <App type>` — it turns the harness's `TestJwt` \
-                 wiring off on the booted app",
-            ));
-        }
-        None
+        super::test_support::reject_app_only_args(
+            self.env_expr.as_ref(),
+            self.with_expr.as_ref(),
+            self.resources.as_ref(),
+            self.jwt_key.as_ref(),
+            true,
+        )
     }
 }
 
@@ -425,34 +401,14 @@ fn expand_boot_test(
     let fn_name = &sig.ident;
     let ret = &sig.output;
 
-    let configure: TokenStream2 = match with_expr {
-        Some(expr) => quote! { #expr },
-        None => quote! { |__r2e_b| __r2e_b },
-    };
-    // Resources start before the boot (and before `env = ...` is evaluated),
-    // set their config ahead of the `with` hook, and move into the app, which
-    // keeps them alive until it is dropped.
-    let (start_resources, configure, adopt_resources) = match resources {
-        Some(resources) => (
-            resources.start_tokens(&test_crate),
-            quote! { __r2e_resources.configure(#configure) },
-            quote! { .with_resources(__r2e_resources) },
-        ),
-        None => (quote! {}, configure, quote! {}),
-    };
-    // `env = expr` boots on an environment the caller already owns (a
-    // `LazyLock`/`OnceCell` shared by the whole test binary), so `App::setup()`
-    // is not called again.
-    let boot_call = match (jwt, env_expr) {
-        (true, None) => quote! { #test_crate::TestApp::boot_with::<#app_ty>(#configure).await },
-        (false, None) => quote! { #test_crate::TestApp::boot_plain::<#app_ty>(#configure).await },
-        (true, Some(env)) => {
-            quote! { #test_crate::TestApp::boot_with_env::<#app_ty>(#env, #configure).await }
-        }
-        (false, Some(env)) => {
-            quote! { #test_crate::TestApp::boot_plain_env::<#app_ty>(#env, #configure).await }
-        }
-    };
+    let (start_resources, boot_stmt) = super::test_support::emit_test_app_boot(
+        &test_crate,
+        app_ty,
+        with_expr,
+        env_expr,
+        resources,
+        jwt,
+    );
 
     // Bind parameters from the booted app. The `TestApp` binding moves the
     // app, so it is emitted last.
@@ -515,7 +471,7 @@ fn expand_boot_test(
                 .block_on(async {
                     #turn
                     #start_resources
-                    let __r2e_test_app = #boot_call #adopt_resources;
+                    #boot_stmt
                     #(#bindings)*
                     #(#app_binding)*
                     #wrapped_body

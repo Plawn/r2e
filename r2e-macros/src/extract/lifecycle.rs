@@ -157,57 +157,67 @@ pub(crate) fn scan_on_start_methods(item_impl: &ItemImpl) -> syn::Result<Vec<OnS
         .collect()
 }
 
-/// Enforce the `#[pre_destroy]` side of the lifecycle conflict matrix on a
-/// `#[bean]` impl.
-pub(crate) fn reject_bean_pre_destroy_clash(item_impl: &ItemImpl) -> syn::Result<()> {
-    for item in &item_impl.items {
-        if let ImplItem::Fn(m) = item {
-            if !m.attrs.iter().any(|a| a.path().is_ident("pre_destroy")) {
-                continue;
-            }
-            let clash = m.attrs.iter().any(|a| {
-                a.path().is_ident("post_construct")
-                    || a.path().is_ident("scheduled")
-                    || a.path().is_ident("consumer")
-                    || a.path().is_ident("async_exec")
-                    || a.path().is_ident("intercept")
-            });
-            if clash {
-                return Err(syn::Error::new_spanned(
-                    &m.sig,
-                    "#[pre_destroy] cannot be combined with #[post_construct], #[scheduled], \
-                     #[consumer], #[async_exec], or #[intercept] on the same method — it is a \
-                     plain disposal hook that runs once at shutdown",
-                ));
-            }
-        }
-    }
-    Ok(())
-}
+/// Enforce the full lifecycle conflict matrix on a `#[bean]` impl: none of
+/// `#[post_construct]`, `#[pre_destroy]`, or `#[on_start]` may be combined
+/// with another lifecycle hook or transverse marker (`#[scheduled]`,
+/// `#[consumer]`, `#[async_exec]`, `#[intercept]`) on the same method.
+pub(crate) fn reject_bean_lifecycle_clashes(item_impl: &ItemImpl) -> syn::Result<()> {
+    const MATRIX: &[(&str, &[&str], &str)] = &[
+        (
+            "on_start",
+            &[
+                "post_construct",
+                "pre_destroy",
+                "scheduled",
+                "consumer",
+                "async_exec",
+                "intercept",
+            ],
+            "#[on_start] cannot be combined with #[post_construct], #[pre_destroy], \
+             #[scheduled], #[consumer], #[async_exec], or #[intercept] on the same \
+             method — it is a plain startup observer that runs once at boot",
+        ),
+        (
+            "pre_destroy",
+            &[
+                "post_construct",
+                "on_start",
+                "scheduled",
+                "consumer",
+                "async_exec",
+                "intercept",
+            ],
+            "#[pre_destroy] cannot be combined with #[post_construct], #[scheduled], \
+             #[consumer], #[async_exec], or #[intercept] on the same method — \
+             it is a plain disposal hook that runs once at shutdown",
+        ),
+        (
+            "post_construct",
+            &[
+                "pre_destroy",
+                "on_start",
+                "scheduled",
+                "consumer",
+                "async_exec",
+                "intercept",
+            ],
+            "#[post_construct] cannot be combined with #[pre_destroy], #[on_start], \
+             #[scheduled], #[consumer], #[async_exec], or #[intercept] on the same method — \
+             it is a plain initialization hook that runs once at graph construction",
+        ),
+    ];
 
-/// Enforce the `#[on_start]` side of the lifecycle conflict matrix on a
-/// `#[bean]` impl.
-pub(crate) fn reject_bean_on_start_clash(item_impl: &ItemImpl) -> syn::Result<()> {
     for item in &item_impl.items {
-        if let ImplItem::Fn(m) = item {
-            if !m.attrs.iter().any(|a| a.path().is_ident("on_start")) {
+        let ImplItem::Fn(m) = item else { continue };
+        for &(hook, forbidden, message) in MATRIX {
+            if !m.attrs.iter().any(|a| a.path().is_ident(hook)) {
                 continue;
             }
-            let clash = m.attrs.iter().any(|a| {
-                a.path().is_ident("post_construct")
-                    || a.path().is_ident("pre_destroy")
-                    || a.path().is_ident("scheduled")
-                    || a.path().is_ident("consumer")
-                    || a.path().is_ident("async_exec")
-                    || a.path().is_ident("intercept")
-            });
-            if clash {
-                return Err(syn::Error::new_spanned(
-                    &m.sig,
-                    "#[on_start] cannot be combined with #[post_construct], #[pre_destroy], \
-                     #[scheduled], #[consumer], #[async_exec], or #[intercept] on the same \
-                     method — it is a plain startup observer that runs once at boot",
-                ));
+            if m.attrs
+                .iter()
+                .any(|a| forbidden.iter().any(|f| a.path().is_ident(f)))
+            {
+                return Err(syn::Error::new_spanned(&m.sig, message));
             }
         }
     }

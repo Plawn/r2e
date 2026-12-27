@@ -88,10 +88,7 @@ where
         if !ctx.enabled() {
             return Ok(());
         }
-        let name = self.name.unwrap_or_else(|| match Tag::NAME {
-            Some(tag) => format!("db:{tag}"),
-            None => "db".to_string(),
-        });
+        let name = r2e_data::datasource_health_name::<Tag>(self.name);
         registry.register(PoolHealth {
             name,
             pool,

@@ -686,6 +686,14 @@ impl<P, R, Mods> AppBuilder<NoState, P, R, Mods> {
         }
         self.shared.active_profile =
             resolve_profile(self.shared.forced_profile.as_deref(), &config);
+        if self.shared.forced_profile.is_some()
+            || self.shared.active_profile != crate::config::DEFAULT_PROFILE
+        {
+            config.set(
+                crate::config::PROFILE_KEY,
+                crate::config::ConfigValue::String(self.shared.active_profile.clone()),
+            );
+        }
         self.shared.config = Some(config.clone());
         // Both are recomputed from the fresh config on every dev-reload cycle,
         // so the partial rebuild must not pin them from the previous one.

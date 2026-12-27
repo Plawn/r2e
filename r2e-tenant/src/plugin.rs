@@ -120,22 +120,22 @@ where
         // false, which is exactly right: a disabled router resolves nothing.
         ctx.add_layer(|routes| routes.middleware_fn(install_tenant_memo));
 
-        let mut config = config.unwrap_or_default();
-        if let Some(policy) = self.policy_override {
-            config.on_missing = Some(policy.as_str().to_string());
-        }
-        if let Some(statuses) = self.statuses_override {
-            config.missing_status = Some(u64::from(statuses.missing.as_u16()));
-            config.unknown_status = Some(u64::from(statuses.unknown.as_u16()));
-            config.unavailable_status = Some(u64::from(statuses.unavailable.as_u16()));
-        }
+        let config = config.unwrap_or_default();
+        let statuses = match self.statuses_override {
+            Some(statuses) => statuses,
+            None => config.try_statuses()?,
+        };
 
         // `tenancy.enabled = false` still provides the bean — the app keeps
         // compiling and booting; nothing resolves.
         if !ctx.enabled() {
-            return Ok((TenantRouter::disabled(config.statuses()),));
+            return Ok((TenantRouter::disabled(statuses),));
         }
-        Ok((TenantRouter::from_config(Arc::new(resolver), &config),))
+        let policy = match self.policy_override {
+            Some(policy) => policy,
+            None => config.try_policy()?,
+        };
+        Ok((TenantRouter::ready(Arc::new(resolver), policy, statuses),))
     }
 }
 
@@ -321,10 +321,11 @@ impl<T, Src, F> PerTenant<T, Src, F> {
         self.carry_over()
     }
 
-    fn settings(&self, config: Option<&TenancyConfig>) -> TenantedSettings {
-        let mut settings = config.map_or_else(TenantedSettings::default, |c| {
-            TenantedSettings::from_config(c)
-        });
+    fn settings(&self, config: Option<&TenancyConfig>) -> Result<TenantedSettings, PluginBuildError> {
+        let mut settings = match config {
+            Some(c) => TenantedSettings::try_from_config(c)?,
+            None => TenantedSettings::default(),
+        };
         if let Some(max) = self.max_active {
             settings.max_active = max;
         }
@@ -337,7 +338,7 @@ impl<T, Src, F> PerTenant<T, Src, F> {
         if let Some(ttl) = self.negative_ttl {
             settings.negative_ttl = ttl;
         }
-        settings
+        Ok(settings)
     }
 }
 
@@ -363,8 +364,8 @@ where
         fallback: Option<T>,
         config: Option<TenancyConfig>,
         ctx: &mut PluginBuildContext,
-    ) -> Tenanted<T> {
-        let settings = self.settings(config.as_ref());
+    ) -> Result<Tenanted<T>, PluginBuildError> {
+        let settings = self.settings(config.as_ref())?;
         let map = Tenanted::new(source, ctx.graph(), settings, fallback);
 
         // ── Resolve, don't capture ──────────────────────────────────────────
@@ -440,7 +441,7 @@ where
                 .await;
         });
 
-        map
+        Ok(map)
     }
 }
 
@@ -462,7 +463,7 @@ where
         config: Option<Self::Config>,
         ctx: &mut PluginBuildContext,
     ) -> Result<Self::Provided, PluginBuildError> {
-        Ok((self.build_map(Arc::new(source), None, config, ctx),))
+        Ok((self.build_map(Arc::new(source), None, config, ctx)?,))
     }
 }
 
@@ -485,6 +486,6 @@ where
         config: Option<Self::Config>,
         ctx: &mut PluginBuildContext,
     ) -> Result<Self::Provided, PluginBuildError> {
-        Ok((self.build_map(Arc::new(source), Some(default), config, ctx),))
+        Ok((self.build_map(Arc::new(source), Some(default), config, ctx)?,))
     }
 }

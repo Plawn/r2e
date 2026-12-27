@@ -42,11 +42,8 @@ mod batcher;
 mod builder;
 mod bus;
 mod config;
-mod dispatch;
 mod error;
 mod inner;
-mod poller;
-mod topic;
 
 pub use builder::IggyEventBusBuilder;
 pub use bus::IggyEventBus;

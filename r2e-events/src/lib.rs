@@ -531,7 +531,11 @@ pub trait EventBus: Clone + Send + Sync + 'static {
     /// Metadata is auto-generated.
     fn emit<E>(&self, event: E) -> impl Future<Output = Result<(), EventBusError>> + Send
     where
-        E: Serialize + Send + Sync + 'static;
+        E: Serialize + Send + Sync + 'static,
+    {
+        let this = self.clone();
+        async move { this.emit_with(event, EventMetadata::new()).await }
+    }
 
     /// Emit an event with explicit metadata.
     fn emit_with<E>(
@@ -564,10 +568,7 @@ pub trait EventBus: Clone + Send + Sync + 'static {
         E: Serialize + Send + Sync + 'static,
     {
         let this = self.clone();
-        async move {
-            this.emit(event).await?;
-            Ok(EmitReceipt::ready())
-        }
+        async move { this.emit_nowait_with(event, EventMetadata::new()).await }
     }
 
     /// Emit an event with explicit metadata without waiting for the broker

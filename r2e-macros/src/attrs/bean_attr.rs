@@ -178,6 +178,9 @@ fn expand_impl(item_impl: ItemImpl, bean_args: &BeanArgs) -> TokenStream2 {
 struct GeneratedBean {
     /// The hidden trait impls (Bean/Registrable/subscriber/scheduled/...).
     bean_impl: TokenStream2,
+    /// Ident of the matched constructor method (covers both `-> Self` and
+    /// fallible `-> Result<Self, E>` constructors).
+    ctor_ident: syn::Ident,
     /// Intercepted `#[scheduled]`/`#[consumer]` methods (split into inner +
     /// dispatch wrapper by the cleaned-impl emission).
     intercepted: Vec<BeanInterceptedMethod>,
@@ -338,11 +341,9 @@ fn generate(item_impl: &ItemImpl, bean_args: &BeanArgs) -> syn::Result<Generated
             "#[bean(lazy)] does not yet support #[on_start] — remove one or the other",
         ));
     }
-    // A single method must not be BOTH a lifecycle hook and a transverse marker;
-    // enforce the pre_destroy and on_start sides of the matrix (mirrors
-    // post_construct). Each forbidden-marker list lives once, next to its scan.
-    transverse::reject_bean_pre_destroy_clash(item_impl)?;
-    transverse::reject_bean_on_start_clash(item_impl)?;
+    // A single method must not be BOTH a lifecycle hook (`post_construct`,
+    // `pre_destroy`, `on_start`) and another lifecycle or transverse marker.
+    transverse::reject_bean_lifecycle_clashes(item_impl)?;
 
     // An impl-level `#[intercept]` applies only to scheduled/consumer methods;
     // with none present it is a silent no-op (and would force the constructor
@@ -696,6 +697,7 @@ fn generate(item_impl: &ItemImpl, bean_args: &BeanArgs) -> syn::Result<Generated
 
     Ok(GeneratedBean {
         bean_impl: out,
+        ctor_ident: fn_name.clone(),
         intercepted,
         async_exec: async_exec_methods,
         impl_intercepts_present: !impl_intercepts.is_empty(),
@@ -1065,12 +1067,13 @@ fn emit_cleaned_impl(item_impl: &ItemImpl, generated: &GeneratedBean) -> TokenSt
 
     for item in &item_impl.items {
         if let ImplItem::Fn(method) = item {
-            let is_constructor = !method
-                .sig
-                .inputs
-                .iter()
-                .any(|arg| matches!(arg, FnArg::Receiver(_)))
-                && returns_self(&method.sig.output, self_ty);
+            let is_constructor = method.sig.ident == generated.ctor_ident
+                || (!method
+                    .sig
+                    .inputs
+                    .iter()
+                    .any(|arg| matches!(arg, FnArg::Receiver(_)))
+                    && returns_self(&method.sig.output, self_ty));
 
             if is_constructor {
                 let vis = &method.vis;
@@ -1102,16 +1105,8 @@ fn emit_cleaned_impl(item_impl: &ItemImpl, generated: &GeneratedBean) -> TokenSt
                     .map(|arg| match arg {
                         FnArg::Receiver(r) => quote! { #r },
                         FnArg::Typed(pt) => {
-                            let non_config_attrs: Vec<_> = pt
-                                .attrs
-                                .iter()
-                                .filter(|a| {
-                                    !a.path().is_ident("config")
-                                        && !a.path().is_ident("config_section")
-                                        && !a.path().is_ident("live_config")
-                                        && !a.path().is_ident("inject")
-                                })
-                                .collect();
+                            let non_config_attrs =
+                                crate::model::field_resolver::strip_injection_param_attrs(&pt.attrs);
                             let pat = &pt.pat;
                             let ty = &pt.ty;
                             quote! { #(#non_config_attrs)* #pat: #ty }

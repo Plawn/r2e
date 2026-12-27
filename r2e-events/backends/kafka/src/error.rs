@@ -32,30 +32,3 @@ pub fn map_kafka_error(err: KafkaError) -> EventBusError {
         EventBusError::Other(msg)
     }
 }
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn classifies_codes_across_kafka_error_variants() {
-        assert!(matches!(
-            map_kafka_error(KafkaError::AdminOp(RDKafkaErrorCode::OperationTimedOut)),
-            EventBusError::Connection(_)
-        ));
-        assert!(matches!(
-            map_kafka_error(KafkaError::StoreOffset(
-                RDKafkaErrorCode::BrokerTransportFailure
-            )),
-            EventBusError::Connection(_)
-        ));
-    }
-
-    #[test]
-    fn subscription_text_is_not_assumed_to_be_a_connection_error() {
-        assert!(matches!(
-            map_kafka_error(KafkaError::Subscription("invalid topic".to_string())),
-            EventBusError::Other(_)
-        ));
-    }
-}

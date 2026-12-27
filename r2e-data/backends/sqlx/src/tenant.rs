@@ -71,6 +71,7 @@ use std::sync::Arc;
 
 use r2e_core::type_list::{TCons, TNil};
 use r2e_core::{BeanLookup, HttpError, ManagedContext, ManagedErr};
+use r2e_data::tenant::DsnLookup;
 use r2e_tenant::{BoxError, BoxFuture, TenantContext, TenantId, TenantRouter, TenantSource};
 use sqlx::pool::PoolOptions;
 use sqlx::{Database, Pool, Transaction};
@@ -188,25 +189,6 @@ impl<'a, DB: Database> ManagedTx<'a, DB, TenantPool<DB>> {
 pub struct PoolSource<DB: Database> {
     lookup: Arc<dyn DsnLookup>,
     options: PoolOptions<DB>,
-}
-
-/// The boxed DSN lookup behind a [`PoolSource`].
-///
-/// Boxed rather than a type parameter on purpose: `PerTenant::<T>::from::<Src>()`
-/// names the source **type**, and a closure type cannot be named — a generic
-/// `PoolSource<DB, F>` would be unusable with the plugin.
-trait DsnLookup: Send + Sync + 'static {
-    fn dsn(&self, tenant: TenantId) -> BoxFuture<'static, Result<Option<String>, BoxError>>;
-}
-
-impl<F, Fut> DsnLookup for F
-where
-    F: Fn(TenantId) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Result<Option<String>, BoxError>> + Send + 'static,
-{
-    fn dsn(&self, tenant: TenantId) -> BoxFuture<'static, Result<Option<String>, BoxError>> {
-        Box::pin(self(tenant))
-    }
 }
 
 impl<DB: Database> PoolSource<DB> {

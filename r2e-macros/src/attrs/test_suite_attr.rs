@@ -101,35 +101,13 @@ impl SuiteArgs {
     /// The arguments that only mean something on a boot (`app = ...`), spanned
     /// where the user wrote them. `None` when there is nothing to reject.
     fn reject_app_only_args(&self) -> Option<syn::Error> {
-        if let Some(env) = &self.env_expr {
-            return Some(syn::Error::new_spanned(
-                env,
-                "`env = ...` requires `app = <App type>` — the environment is handed to \
-                 `App::build`, so there is nothing to boot it into",
-            ));
-        }
-        if let Some(with) = &self.with_expr {
-            return Some(syn::Error::new_spanned(
-                with,
-                "`with = ...` requires `app = <App type>` — the hook pre-configures the \
-                 `AppBuilder` of the app being booted",
-            ));
-        }
-        if let Some(resources) = &self.resources {
-            return Some(syn::Error::new_spanned(
-                resources,
-                "`resources(...)` requires `app = <App type>` — a resource is started for, \
-                 and wired into, the app being booted",
-            ));
-        }
-        if let Some(jwt) = &self.jwt_key {
-            return Some(syn::Error::new_spanned(
-                jwt,
-                "`jwt = ...` requires `app = <App type>` — it turns the harness's `TestJwt` \
-                 wiring off on the booted app",
-            ));
-        }
-        None
+        super::test_support::reject_app_only_args(
+            self.env_expr.as_ref(),
+            self.with_expr.as_ref(),
+            self.resources.as_ref(),
+            self.jwt_key.as_ref(),
+            false,
+        )
     }
 
     /// Reject boot arguments the suite would never reach.
@@ -756,50 +734,21 @@ fn before_all_bindings(
     }
 
     if let Some(app_ty) = &args.app_ty
-        && needs_app {
-            let configure: TokenStream2 = match &args.with_expr {
-                Some(with) => {
-                    let expr = &with.expr;
-                    quote! { #expr }
-                }
-                None => quote! { |__r2e_b| __r2e_b },
-            };
-            // Started once per suite; they move into the `TestApp`, so they
-            // live exactly as long as the suite keeps it.
-            let (configure, adopt_resources) = match &args.resources {
-                Some(resources) => {
-                    bindings.push(resources.start_tokens(&test_crate));
-                    (
-                        quote! { __r2e_resources.configure(#configure) },
-                        quote! { .with_resources(__r2e_resources) },
-                    )
-                }
-                None => (configure, quote! {}),
-            };
-            // `env = expr` boots on an environment the caller already owns, so
-            // `App::setup()` is not called again (shared across suites too).
-            // The expression runs on the SUITE runtime, which is shut down
-            // after the last case — so it must hand back an environment that
-            // does not belong to it (`r2e_test::SharedEnv` owns its own
-            // process-lifetime runtime; a `OnceCell` initialised here would
-            // strand every later suite on a dead reactor).
-            let env = args.env_expr.as_ref().map(|keyed| &keyed.expr);
-            let boot_call = match (args.jwt, env) {
-                (true, None) => {
-                    quote! { #test_crate::TestApp::boot_with::<#app_ty>(#configure).await }
-                }
-                (false, None) => {
-                    quote! { #test_crate::TestApp::boot_plain::<#app_ty>(#configure).await }
-                }
-                (true, Some(env)) => {
-                    quote! { #test_crate::TestApp::boot_with_env::<#app_ty>(#env, #configure).await }
-                }
-                (false, Some(env)) => {
-                    quote! { #test_crate::TestApp::boot_plain_env::<#app_ty>(#env, #configure).await }
-                }
-            };
-            bindings.push(quote! { let __r2e_test_app = #boot_call #adopt_resources; });
+        && needs_app
+    {
+        let (start_resources, boot_stmt) = super::test_support::emit_test_app_boot(
+            &test_crate,
+            app_ty,
+            args.with_expr.as_ref().map(|k| &k.expr),
+            args.env_expr.as_ref().map(|k| &k.expr),
+            args.resources.as_ref(),
+            args.jwt,
+        );
+        if !start_resources.is_empty() {
+            bindings.push(start_resources);
         }
+        bindings.push(boot_stmt);
+    }
 
     for input in &method.sig.inputs {
         let FnArg::Typed(param) = input else {

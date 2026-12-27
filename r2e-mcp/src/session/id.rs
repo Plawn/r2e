@@ -5,13 +5,14 @@ use std::pin::Pin;
 use std::sync::{Arc, Mutex, Weak};
 use std::task::{Context, Poll};
 
-use r2e_core::http::{Request, Response, StatusCode};
+use r2e_core::http::{Method, Request, Response, StatusCode};
 use tower::{Layer, Service};
 
 use super::persist::SessionPersistence;
 use super::state::SessionState;
+use crate::auth::McpPrincipal;
 use crate::identity::caller_in_extensions;
-use crate::request_log::AuthOutcome;
+use crate::request_log::{AuthClient, AuthOutcome};
 
 /// The transport-assigned identifier of an MCP session — the value of the
 /// `Mcp-Session-Id` header under streamable HTTP.
@@ -198,23 +199,47 @@ where
     }
 
     fn call(&mut self, mut req: Request) -> Self::Future {
+        // CORS preflight carries no credentials or session binding.
+        if req.method() == Method::OPTIONS {
+            return Box::pin(self.inner.call(req));
+        }
+
         let caller = caller_in_extensions(req.extensions()).map(|c| c.sub.to_owned());
         let presented = req
             .headers()
             .get(SESSION_ID_HEADER)
             .and_then(|v| v.to_str().ok())
             .map(str::to_owned);
+
+        // Pre-call session ↔ caller check (single owner for auth, identity,
+        // and anonymous callers alike).
+        if let Some(id) = &presented
+            && !self.bindings.admits(id, caller.as_deref())
+        {
+            tracing::warn!(
+                caller = ?caller,
+                "MCP session id presented by a different caller; request refused"
+            );
+            let mut response = session_not_found();
+            response
+                .extensions_mut()
+                .insert(AuthOutcome("session_mismatch"));
+            if let Some(client) = req
+                .extensions()
+                .get::<McpPrincipal>()
+                .and_then(AuthClient::of)
+            {
+                response.extensions_mut().insert(client);
+            }
+            return Box::pin(async move { Ok(response) });
+        }
+
         let link = if presented.is_some() {
             None
         } else {
-            Some(match req.extensions().get::<SessionLink>() {
-                Some(link) => link.clone(),
-                None => {
-                    let link = SessionLink::default();
-                    req.extensions_mut().insert(link.clone());
-                    link
-                }
-            })
+            let link = SessionLink::default();
+            req.extensions_mut().insert(link.clone());
+            Some(link)
         };
         let scope = ReqScope {
             caller: caller.clone(),
@@ -249,14 +274,16 @@ where
             {
                 return Ok(session_not_found());
             }
-            if let Some(link) = link
+            if let Some(opened) = link.and_then(|link| link.take())
                 && let Some(id) = response
                     .headers()
                     .get(SESSION_ID_HEADER)
                     .and_then(|v| v.to_str().ok())
-                && let Some(state) = link.peek()
             {
-                state.set_id(id);
+                if let Some(state) = opened.upgrade() {
+                    state.set_id(id);
+                }
+                bindings.insert(id, opened);
             }
             Ok(response)
         })

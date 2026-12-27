@@ -1,9 +1,8 @@
-use std::time::Duration;
-
 use testcontainers::core::wait::HttpWaitStrategy;
 use testcontainers::core::{IntoContainerPort, WaitFor};
 use testcontainers::{GenericImage, ImageExt};
 
+use crate::common;
 use crate::service::{DevService, DevServiceSpec};
 
 /// Default image tag. Pinned so the shared-container fingerprint stays stable
@@ -194,19 +193,9 @@ impl DevOpenFga {
 
     async fn post(&self, path: &str, body: &serde_json::Value) -> serde_json::Value {
         let url = format!("{}{path}", self.http_url);
-        let response = self
-            .client
-            .post(&url)
-            .timeout(Duration::from_secs(10))
-            .json(body)
-            .send()
-            .await
-            .unwrap_or_else(|e| panic!("OpenFGA request to {url} failed: {e}"));
-        let status = response.status();
-        let text = response.text().await.unwrap_or_default();
-        if !status.is_success() {
-            panic!("OpenFGA request to {url} returned {status}: {text}");
-        }
-        serde_json::from_str(&text).unwrap_or(serde_json::Value::Null)
+        let text =
+            common::send_checked_post("OpenFGA request", &url, self.client.post(&url).json(body))
+                .await;
+        text.parse().unwrap_or(serde_json::Value::Null)
     }
 }

@@ -22,6 +22,17 @@ pub enum SpanEvents {
 }
 
 impl SpanEvents {
+    /// Canonical lowercase label for this span-event mode.
+    pub const fn as_str(&self) -> &'static str {
+        match self {
+            SpanEvents::None => "none",
+            SpanEvents::New => "new",
+            SpanEvents::Close => "close",
+            SpanEvents::Active => "active",
+            SpanEvents::Full => "full",
+        }
+    }
+
     /// Convert to the `tracing_subscriber` `FmtSpan` bitflag.
     pub fn to_fmt_span(&self) -> FmtSpan {
         match self {

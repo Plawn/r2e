@@ -20,7 +20,8 @@ pub fn map_lapin_error(err: lapin::Error) -> EventBusError {
 /// `PublisherConfirm::await` only reports protocol/connection failures through
 /// its outer `Result`; broker nacks and channels without confirm mode are
 /// successful `Result`s carrying a non-ack [`Confirmation`].
-pub(crate) fn require_publisher_ack(confirmation: Confirmation) -> Result<(), EventBusError> {
+#[doc(hidden)]
+pub fn require_publisher_ack(confirmation: Confirmation) -> Result<(), EventBusError> {
     match confirmation {
         Confirmation::Ack(None) => Ok(()),
         Confirmation::Ack(Some(_)) => Err(EventBusError::Other(
@@ -32,17 +33,5 @@ pub(crate) fn require_publisher_ack(confirmation: Confirmation) -> Result<(), Ev
         Confirmation::NotRequested => Err(EventBusError::Other(
             "RabbitMQ publisher confirms are not enabled on this channel".to_string(),
         )),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn only_a_clean_ack_is_successful() {
-        assert!(require_publisher_ack(Confirmation::Ack(None)).is_ok());
-        assert!(require_publisher_ack(Confirmation::Nack(None)).is_err());
-        assert!(require_publisher_ack(Confirmation::NotRequested).is_err());
     }
 }

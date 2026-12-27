@@ -19,7 +19,6 @@ pub struct ProjectOptions {
     pub db: Option<DbKind>,
     pub auth: bool,
     pub openapi: bool,
-    #[allow(dead_code)]
     pub metrics: bool,
     pub scheduler: bool,
     pub events: bool,
@@ -59,7 +58,7 @@ pub fn run(name: &str, cli_opts: CliNewOpts) -> Result<(), Box<dyn std::error::E
             db: Some(DbKind::Sqlite),
             auth: true,
             openapi: true,
-            metrics: false,
+            metrics: true,
             scheduler: true,
             events: true,
             grpc: true,
@@ -114,6 +113,7 @@ fn prompt_options(name: &str) -> Result<ProjectOptions, Box<dyn std::error::Erro
     let feature_choices = &[
         "JWT/OIDC Authentication",
         "OpenAPI Documentation",
+        "Prometheus Metrics",
         "Task Scheduling",
         "Event Bus",
         "gRPC Server",
@@ -128,10 +128,10 @@ fn prompt_options(name: &str) -> Result<ProjectOptions, Box<dyn std::error::Erro
         db,
         auth: selected.contains(&0),
         openapi: selected.contains(&1),
-        metrics: false,
-        scheduler: selected.contains(&2),
-        events: selected.contains(&3),
-        grpc: selected.contains(&4),
+        metrics: selected.contains(&2),
+        scheduler: selected.contains(&3),
+        events: selected.contains(&4),
+        grpc: selected.contains(&5),
     })
 }
 

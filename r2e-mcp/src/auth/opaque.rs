@@ -36,13 +36,16 @@ fn unix_now() -> u64 {
         .unwrap_or(0)
 }
 
+/// Maximum introspection/userinfo response body size (1 MiB), matching
+/// `r2e-security`'s JWKS body cap so an upstream endpoint cannot trigger
+/// unbounded allocation.
+const MAX_OPAQUE_BODY_BYTES: u64 = 1024 * 1024;
+
 // ── Token cache ─────────────────────────────────────────────────────────
 
+type CacheKey = [u8; 32];
+
 struct CacheEntry {
-    /// The full token, compared on every hit — the hash alone must never
-    /// authenticate (a forged token colliding on the 64-bit key would
-    /// otherwise inherit the cached principal).
-    token: String,
     /// Behind an `Arc` so a cache hit clones a refcount while the state lock is
     /// held and materializes the principal only after releasing it. Since task
     /// #993 the materialization is itself allocation-free (`McpPrincipal` is
@@ -50,6 +53,9 @@ struct CacheEntry {
     /// `AuthenticatedUser` built on the miss), but keeping it outside the lock
     /// is the invariant that matters: a critical section shared by every
     /// concurrent request must not grow with what a principal happens to hold.
+    ///
+    /// Keyed by SHA-256 (`r2e_security::token_cache::sha256_token`) so raw
+    /// plaintext bearer tokens are never retained in heap memory.
     result: Result<Arc<McpPrincipal>, &'static str>,
     expires_at: Instant,
     /// Monotonic access sequence used for bounded LRU eviction.
@@ -57,25 +63,22 @@ struct CacheEntry {
 }
 
 struct CacheState {
-    entries: HashMap<u64, CacheEntry>,
+    entries: HashMap<CacheKey, CacheEntry>,
     access_seq: u64,
 }
 
 /// Result shared by concurrent validation attempts for the same raw token.
 struct InFlight {
-    /// Full-token comparison keeps the 64-bit hash a lookup accelerator,
-    /// never an authentication identity.
-    token: String,
     result: OnceCell<Result<McpPrincipal, McpAuthError>>,
 }
 
-/// A bounded token-keyed validation cache. All operations are sync (the
+/// A bounded SHA-256-keyed validation cache. All operations are sync (the
 /// lock is never held across an await).
 struct TokenCache {
     ttl: Duration,
     max_entries: usize,
     state: Mutex<CacheState>,
-    in_flight: Mutex<HashMap<u64, Weak<InFlight>>>,
+    in_flight: Mutex<HashMap<CacheKey, Weak<InFlight>>>,
 }
 
 impl TokenCache {
@@ -91,20 +94,17 @@ impl TokenCache {
         }
     }
 
-    fn get(&self, hash: u64, bearer: &str) -> Option<Result<McpPrincipal, McpAuthError>> {
+    fn get(&self, key: &CacheKey) -> Option<Result<McpPrincipal, McpAuthError>> {
         let mut state = self.state.lock().expect("token cache poisoned");
-        let entry = state.entries.get(&hash)?;
-        if entry.token != bearer {
-            return None;
-        }
+        let entry = state.entries.get(key)?;
         if entry.expires_at <= Instant::now() {
-            state.entries.remove(&hash);
+            state.entries.remove(key);
             return None;
         }
 
         state.access_seq = state.access_seq.wrapping_add(1);
         let last_used = state.access_seq;
-        let entry = state.entries.get_mut(&hash).expect("entry checked above");
+        let entry = state.entries.get_mut(key).expect("entry checked above");
         entry.last_used = last_used;
         let result = entry.result.clone();
         drop(state);
@@ -117,14 +117,13 @@ impl TokenCache {
 
     fn insert(
         &self,
-        hash: u64,
-        bearer: &str,
+        key: CacheKey,
         result: Result<McpPrincipal, &'static str>,
         ttl: Duration,
     ) {
         let result = result.map(Arc::new);
         let mut state = self.state.lock().expect("token cache poisoned");
-        if state.entries.len() >= self.max_entries && !state.entries.contains_key(&hash) {
+        if state.entries.len() >= self.max_entries && !state.entries.contains_key(&key) {
             let now = Instant::now();
             state.entries.retain(|_, entry| entry.expires_at > now);
             if state.entries.len() >= self.max_entries {
@@ -135,7 +134,7 @@ impl TokenCache {
                     .entries
                     .iter()
                     .min_by_key(|(_, entry)| entry.last_used)
-                    .map(|(key, _)| *key)
+                    .map(|(k, _)| *k)
                 {
                     state.entries.remove(&oldest);
                 }
@@ -144,9 +143,8 @@ impl TokenCache {
         state.access_seq = state.access_seq.wrapping_add(1);
         let last_used = state.access_seq;
         state.entries.insert(
-            hash,
+            key,
             CacheEntry {
-                token: bearer.to_string(),
                 result,
                 expires_at: Instant::now() + ttl,
                 last_used,
@@ -160,15 +158,14 @@ impl TokenCache {
     /// retained for the next request.
     async fn singleflight<F, Fut>(
         &self,
-        hash: u64,
-        bearer: &str,
+        key: CacheKey,
         validate: F,
     ) -> Result<McpPrincipal, McpAuthError>
     where
         F: FnOnce() -> Fut,
         Fut: Future<Output = Result<McpPrincipal, McpAuthError>>,
     {
-        if let Some(cached) = self.get(hash, bearer) {
+        if let Some(cached) = self.get(&key) {
             return cached;
         }
 
@@ -182,11 +179,7 @@ impl TokenCache {
             if flights.len() >= self.max_entries {
                 flights.retain(|_, flight| flight.strong_count() > 0);
             }
-            match flights
-                .get(&hash)
-                .and_then(Weak::upgrade)
-                .filter(|flight| flight.token == bearer)
-            {
+            match flights.get(&key).and_then(Weak::upgrade) {
                 Some(flight) => Some(flight),
                 // Hard bound: with `max_entries` distinct tokens genuinely in
                 // flight, a new one validates on its own instead of growing
@@ -194,16 +187,15 @@ impl TokenCache {
                 None if flights.len() >= self.max_entries => None,
                 None => {
                     let flight = Arc::new(InFlight {
-                        token: bearer.to_owned(),
                         result: OnceCell::new(),
                     });
-                    flights.insert(hash, Arc::downgrade(&flight));
+                    flights.insert(key, Arc::downgrade(&flight));
                     Some(flight)
                 }
             }
         };
         let Some(flight) = flight else {
-            return match self.get(hash, bearer) {
+            return match self.get(&key) {
                 Some(cached) => cached,
                 None => validate().await,
             };
@@ -214,7 +206,7 @@ impl TokenCache {
             .get_or_init(|| async {
                 // Close the race between the first cache lookup and flight
                 // registration: a previous flight may have populated it.
-                match self.get(hash, bearer) {
+                match self.get(&key) {
                     Some(cached) => cached,
                     None => validate().await,
                 }
@@ -227,11 +219,11 @@ impl TokenCache {
             .lock()
             .expect("opaque validation flights poisoned");
         if flights
-            .get(&hash)
+            .get(&key)
             .and_then(Weak::upgrade)
             .is_some_and(|current| Arc::ptr_eq(&current, &flight))
         {
-            flights.remove(&hash);
+            flights.remove(&key);
         }
         result
     }
@@ -250,11 +242,10 @@ impl TokenCache {
 /// Cache a rejection briefly and return it.
 fn deny(
     cache: &TokenCache,
-    hash: u64,
-    bearer: &str,
+    key: CacheKey,
     reason: &'static str,
 ) -> Result<McpPrincipal, McpAuthError> {
-    cache.insert(hash, bearer, Err(reason), NEGATIVE_CACHE_TTL);
+    cache.insert(key, Err(reason), NEGATIVE_CACHE_TTL);
     Err(McpAuthError::InvalidToken(reason))
 }
 
@@ -340,6 +331,7 @@ impl IntrospectionBackend {
 
     async fn validate_uncached(
         &self,
+        key: CacheKey,
         hash: u64,
         bearer: &str,
     ) -> Result<McpPrincipal, McpAuthError> {
@@ -377,7 +369,10 @@ impl IntrospectionBackend {
                 response.status()
             )));
         }
-        let body: serde_json::Value = response.json().await.map_err(|e| {
+        let raw = r2e_security::jwks::read_body_limited_bytes(response, MAX_OPAQUE_BODY_BYTES)
+            .await
+            .map_err(|e| McpAuthError::Upstream(format!("introspection {e}")))?;
+        let body: serde_json::Value = r2e_core::json::from_slice(&raw).map_err(|e| {
             McpAuthError::Upstream(format!("introspection response is not JSON: {e}"))
         })?;
 
@@ -386,24 +381,29 @@ impl IntrospectionBackend {
             .and_then(|v| v.as_bool())
             .unwrap_or(false)
         {
-            return deny(&self.cache, hash, bearer, "token is not active");
+            return deny(&self.cache, key, "token is not active");
         }
         let claims: StandardClaims = serde_json::from_value(body).map_err(|e| {
             McpAuthError::Upstream(format!(
                 "introspection response is not a claims object: {e}"
             ))
         })?;
+        if claims.sub.is_empty() {
+            return deny(&self.cache, key, "introspection response has no subject");
+        }
         let exp = claims.exp;
         if let Some(exp) = exp
-            && exp.saturating_add(self.leeway_secs) < unix_now() {
-                return deny(&self.cache, hash, bearer, "token expired");
-            }
+            && exp.saturating_add(self.leeway_secs) < unix_now()
+        {
+            return deny(&self.cache, key, "token expired");
+        }
         // `iss` is optional in an introspection response; when present it
         // must be the configured issuer.
         if let Some(iss) = &claims.iss
-            && iss != self.discovery.issuer() {
-                return deny(&self.cache, hash, bearer, "token issuer mismatch");
-            }
+            && iss != self.discovery.issuer()
+        {
+            return deny(&self.cache, key, "token issuer mismatch");
+        }
         if let Some(accepted) = &self.audiences {
             let ok = claims
                 .aud
@@ -412,8 +412,7 @@ impl IntrospectionBackend {
             if !ok {
                 return deny(
                     &self.cache,
-                    hash,
-                    bearer,
+                    key,
                     "token audience does not include this resource",
                 );
             }
@@ -427,8 +426,7 @@ impl IntrospectionBackend {
             token_hash: hash,
         };
         self.cache.insert(
-            hash,
-            bearer,
+            key,
             Ok(principal.clone()),
             self.cache.positive_ttl(exp),
         );
@@ -438,9 +436,10 @@ impl IntrospectionBackend {
 
 impl TokenValidatorBackend for IntrospectionBackend {
     async fn validate(&self, bearer: &str) -> Result<McpPrincipal, McpAuthError> {
+        let key = r2e_security::token_cache::sha256_token(bearer);
         let hash = hash_token(bearer);
         self.cache
-            .singleflight(hash, bearer, || self.validate_uncached(hash, bearer))
+            .singleflight(key, || self.validate_uncached(key, hash, bearer))
             .await
     }
 }
@@ -498,6 +497,7 @@ impl UserinfoBackend {
 
     async fn validate_uncached(
         &self,
+        key: CacheKey,
         hash: u64,
         bearer: &str,
     ) -> Result<McpPrincipal, McpAuthError> {
@@ -529,8 +529,7 @@ impl UserinfoBackend {
         if status.as_u16() == 401 || status.as_u16() == 403 {
             return deny(
                 &self.cache,
-                hash,
-                bearer,
+                key,
                 "token rejected by the userinfo endpoint",
             );
         }
@@ -539,16 +538,14 @@ impl UserinfoBackend {
                 "userinfo endpoint returned HTTP {status}"
             )));
         }
-        let claims: StandardClaims = response.json().await.map_err(|e| {
+        let raw = r2e_security::jwks::read_body_limited_bytes(response, MAX_OPAQUE_BODY_BYTES)
+            .await
+            .map_err(|e| McpAuthError::Upstream(format!("userinfo {e}")))?;
+        let claims: StandardClaims = r2e_core::json::from_slice(&raw).map_err(|e| {
             McpAuthError::Upstream(format!("userinfo response is not a claims object: {e}"))
         })?;
         if claims.sub.is_empty() {
-            return deny(
-                &self.cache,
-                hash,
-                bearer,
-                "userinfo response has no subject",
-            );
+            return deny(&self.cache, key, "userinfo response has no subject");
         }
 
         let scope_values: Arc<[String]> = self.scopes.scopes(&claims).into();
@@ -559,8 +556,7 @@ impl UserinfoBackend {
             token_hash: hash,
         };
         self.cache.insert(
-            hash,
-            bearer,
+            key,
             Ok(principal.clone()),
             self.cache.positive_ttl(None),
         );
@@ -570,9 +566,10 @@ impl UserinfoBackend {
 
 impl TokenValidatorBackend for UserinfoBackend {
     async fn validate(&self, bearer: &str) -> Result<McpPrincipal, McpAuthError> {
+        let key = r2e_security::token_cache::sha256_token(bearer);
         let hash = hash_token(bearer);
         self.cache
-            .singleflight(hash, bearer, || self.validate_uncached(hash, bearer))
+            .singleflight(key, || self.validate_uncached(key, hash, bearer))
             .await
     }
 }

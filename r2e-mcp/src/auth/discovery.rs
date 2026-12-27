@@ -285,7 +285,12 @@ impl DiscoveryClient {
                 last_err = Some(format!("{candidate}: HTTP {}", response.status()));
                 continue;
             }
-            let body = read_limited(response).await.map_err(|e| {
+            let body = r2e_security::jwks::read_body_limited_bytes(
+                response,
+                MAX_BODY_BYTES as u64,
+            )
+            .await
+            .map_err(|e| {
                 McpAuthError::Upstream(format!("discovery response from {candidate}: {e}"))
             })?;
             let raw: Value = r2e_core::json::from_slice(&body).map_err(|e| {
@@ -309,20 +314,4 @@ impl DiscoveryClient {
             last_err.unwrap_or_else(|| "no candidate URLs".into())
         )))
     }
-}
-
-/// Read a response body, bounded by [`MAX_BODY_BYTES`].
-async fn read_limited(mut response: reqwest::Response) -> Result<Vec<u8>, String> {
-    if let Some(len) = response.content_length()
-        && len > MAX_BODY_BYTES as u64 {
-            return Err(format!("body too large: {len} bytes"));
-        }
-    let mut body = Vec::new();
-    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
-        if body.len() + chunk.len() > MAX_BODY_BYTES {
-            return Err(format!("body exceeded {MAX_BODY_BYTES} bytes"));
-        }
-        body.extend_from_slice(&chunk);
-    }
-    Ok(body)
 }

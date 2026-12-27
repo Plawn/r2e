@@ -36,7 +36,7 @@ fn add_security() {
     add::run("security").unwrap();
 
     let cargo = fs::read_to_string("Cargo.toml").unwrap();
-    assert!(cargo.contains("r2e-security"));
+    assert!(cargo.contains(r#"features = ["security"]"#));
 }
 
 #[test]
@@ -49,7 +49,7 @@ fn add_events() {
     add::run("events").unwrap();
 
     let cargo = fs::read_to_string("Cargo.toml").unwrap();
-    assert!(cargo.contains("r2e-events"));
+    assert!(cargo.contains(r#"features = ["events"]"#));
 }
 
 #[test]
@@ -110,9 +110,26 @@ fn add_multiple_extensions() {
     add::run("cache").unwrap();
 
     let cargo = fs::read_to_string("Cargo.toml").unwrap();
-    assert!(cargo.contains("r2e-security"));
-    assert!(cargo.contains("r2e-events"));
-    assert!(cargo.contains("r2e-cache"));
+    assert!(cargo.contains(r#""security""#));
+    assert!(cargo.contains(r#""events""#));
+    assert!(cargo.contains(r#""cache""#));
+}
+
+#[test]
+#[serial]
+fn add_direct_subcrate_without_facade_uses_subcrate_version() {
+    let tmp = TempDir::new().unwrap();
+    let _cwd = CwdGuard::new(tmp.path());
+    fs::write(
+        "Cargo.toml",
+        "[package]\nname = \"test-app\"\nversion = \"0.1.0\"\n\n[dependencies]\n",
+    )
+    .unwrap();
+
+    add::run("cache").unwrap();
+
+    let cargo = fs::read_to_string("Cargo.toml").unwrap();
+    assert!(cargo.contains(r#"r2e-cache = "0.6""#));
 }
 
 #[test]
@@ -125,7 +142,7 @@ fn add_openapi_includes_schemars() {
     add::run("openapi").unwrap();
 
     let cargo = fs::read_to_string("Cargo.toml").unwrap();
-    assert!(cargo.contains("r2e-openapi"));
+    assert!(cargo.contains(r#""openapi""#));
     assert!(
         cargo.contains("schemars"),
         "Expected schemars companion dependency"
@@ -289,7 +306,7 @@ fn add_mcp_adds_direct_dependency_without_facade() {
     let cargo = fs::read_to_string("Cargo.toml").unwrap();
     let v = add::R2E_DEP_VERSION;
     assert!(cargo.contains(&format!("r2e-mcp = \"{v}\"")));
-    assert!(cargo.contains(&format!("r2e-core = \"{v}\"")));
+    assert!(cargo.contains("r2e-core = \"0.13\""));
     assert!(cargo.contains("schemars = \"1\""));
 }
 
@@ -320,35 +337,33 @@ fn add_mcp_direct_scaffold_uses_direct_crates() {
 #[serial]
 fn add_all_known_extensions() {
     let known = [
-        "security",
-        "data-sqlx",
-        "data-diesel",
-        "openapi",
-        "events",
-        "scheduler",
-        "cache",
-        "rate-limit",
-        "utils",
-        "prometheus",
-        "grpc",
-        "test",
+        ("security", r#""security""#),
+        ("data-sqlx", r#""sqlx-sqlite""#),
+        ("data-diesel", r#""diesel-sqlite""#),
+        ("openapi", r#""openapi""#),
+        ("events", r#""events""#),
+        ("scheduler", r#""scheduler""#),
+        ("cache", r#""cache""#),
+        ("rate-limit", r#""rate-limit""#),
+        ("utils", r#""utils""#),
+        ("prometheus", r#""prometheus""#),
+        ("grpc", r#""grpc""#),
+        ("test", "r2e-test"),
     ];
 
     let tmp = TempDir::new().unwrap();
     let _cwd = CwdGuard::new(tmp.path());
     fs::write("Cargo.toml", minimal_cargo_toml()).unwrap();
 
-    for ext in &known {
+    for (ext, _) in &known {
         add::run(ext).unwrap();
     }
 
     let cargo = fs::read_to_string("Cargo.toml").unwrap();
-    for ext in &known {
-        let crate_name = format!("r2e-{}", ext);
+    for (ext, expected) in &known {
         assert!(
-            cargo.contains(&crate_name),
-            "Expected {} in Cargo.toml",
-            crate_name
+            cargo.contains(expected),
+            "Expected {expected} for extension {ext} in Cargo.toml:\n{cargo}"
         );
     }
     // openapi should also add schemars as a companion dependency

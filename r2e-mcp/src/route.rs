@@ -98,19 +98,51 @@ pub struct ToolCall {
     pub channel: ClientChannel,
 }
 
+/// Shared accessors for MCP call contexts (`ToolCall`, `ResourceCall`,
+/// `PromptCall`, `MethodCall`).
+macro_rules! impl_call_context {
+    ($ty:ty) => {
+        impl $ty {
+            /// The transport session id (`Mcp-Session-Id`) of the session serving
+            /// this call; `None` for a sessionless request or a hand-built call.
+            pub fn session_id(&self) -> Option<&SessionId> {
+                self.session.as_ref().and_then(McpSession::id)
+            }
+
+            /// Read a request-scoped value of type `T` from the HTTP request
+            /// extensions (where auth layers deposit the caller's identity).
+            ///
+            /// `None` when there are no parts or no `T` was inserted.
+            pub fn extension<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
+                self.parts.as_ref()?.extensions.get::<T>().cloned()
+            }
+
+            /// Resolve a request-scoped **identity** of type `T` from the HTTP
+            /// request extensions.
+            ///
+            /// Looks for an `Arc<T>` first (shared with `McpPrincipal`), falling
+            /// back to a plain `T` extension.
+            pub fn identity<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
+                identity_in(self.parts.as_deref())
+            }
+        }
+    };
+    ($ty:ty, with_client) => {
+        impl_call_context!($ty);
+
+        impl $ty {
+            /// Requests to the client (elicitation) for the duration of this call —
+            /// what an `McpClient` member parameter resolves to.
+            pub fn client(&self) -> McpClient<'_> {
+                McpClient::new(&self.channel)
+            }
+        }
+    };
+}
+
+impl_call_context!(ToolCall, with_client);
+
 impl ToolCall {
-    /// The transport session id (`Mcp-Session-Id`) of the session serving
-    /// this call; `None` for a sessionless request or a hand-built call.
-    pub fn session_id(&self) -> Option<&SessionId> {
-        self.session.as_ref().and_then(McpSession::id)
-    }
-
-    /// Requests to the client (elicitation) for the duration of this call —
-    /// what an `McpClient` member parameter resolves to.
-    pub fn client(&self) -> McpClient<'_> {
-        McpClient::new(&self.channel)
-    }
-
     /// A hand-built call (tests, adapters) with the given raw `arguments`.
     ///
     /// The transport-provided fields start empty: no parts, an empty
@@ -127,33 +159,6 @@ impl ToolCall {
             progress: Progress::disabled(),
             channel: ClientChannel::disabled(),
         }
-    }
-
-    /// Read a request-scoped value of type `T` from the HTTP request
-    /// extensions (where auth layers deposit the caller's identity).
-    ///
-    /// `None` when there are no parts or no `T` was inserted.
-    pub fn extension<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
-        self.parts.as_ref()?.extensions.get::<T>().cloned()
-    }
-
-    /// Resolve a request-scoped **identity** of type `T` from the HTTP
-    /// request extensions.
-    ///
-    /// A manual lookup for members that take the raw call. (An
-    /// `#[inject(identity)]` parameter does NOT go through here: it runs the
-    /// type's `FromRequestPartsVia` extractor, like an HTTP route — e.g.
-    /// `McpPrincipal` under `mcp.auth`.) Unlike [`extension`](Self::extension)
-    /// it looks for an `Arc<T>` first: the MCP auth layer deposits the caller
-    /// as `Arc<AuthenticatedUser>` so that `McpPrincipal` and the identity
-    /// extension share ONE allocation, and the owned `T` is materialized here
-    /// only when asked for. A plain `T` extension (any other layer that
-    /// inserts an identity by value) is the fallback.
-    ///
-    /// Asking for `Arc<AuthenticatedUser>` skips the copy entirely: that
-    /// lookup hits the fallback and finds the shared `Arc`.
-    pub fn identity<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
-        identity_in(self.parts.as_deref())
     }
 }
 
@@ -324,19 +329,9 @@ pub struct ResourceCall {
     pub channel: ClientChannel,
 }
 
+impl_call_context!(ResourceCall, with_client);
+
 impl ResourceCall {
-    /// The transport session id (`Mcp-Session-Id`) of the session serving
-    /// this call; `None` for a sessionless request or a hand-built call.
-    pub fn session_id(&self) -> Option<&SessionId> {
-        self.session.as_ref().and_then(McpSession::id)
-    }
-
-    /// Requests to the client (elicitation) for the duration of this call —
-    /// what an `McpClient` member parameter resolves to.
-    pub fn client(&self) -> McpClient<'_> {
-        McpClient::new(&self.channel)
-    }
-
     /// A hand-built read (tests, adapters) of `uri`, with no template variables.
     ///
     /// The transport-provided fields start empty: no parts, an empty
@@ -354,18 +349,6 @@ impl ResourceCall {
             progress: Progress::disabled(),
             channel: ClientChannel::disabled(),
         }
-    }
-
-    /// Read a request-scoped value of type `T` from the HTTP request
-    /// extensions — same semantics as [`ToolCall::extension`].
-    pub fn extension<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
-        self.parts.as_ref()?.extensions.get::<T>().cloned()
-    }
-
-    /// Resolve a request-scoped identity — same semantics as
-    /// [`ToolCall::identity`].
-    pub fn identity<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
-        identity_in(self.parts.as_deref())
     }
 }
 
@@ -481,19 +464,9 @@ pub struct PromptCall {
     pub channel: ClientChannel,
 }
 
+impl_call_context!(PromptCall, with_client);
+
 impl PromptCall {
-    /// The transport session id (`Mcp-Session-Id`) of the session serving
-    /// this call; `None` for a sessionless request or a hand-built call.
-    pub fn session_id(&self) -> Option<&SessionId> {
-        self.session.as_ref().and_then(McpSession::id)
-    }
-
-    /// Requests to the client (elicitation) for the duration of this call —
-    /// what an `McpClient` member parameter resolves to.
-    pub fn client(&self) -> McpClient<'_> {
-        McpClient::new(&self.channel)
-    }
-
     /// A hand-built expansion (tests, adapters) with the given raw `arguments`.
     ///
     /// The transport-provided fields start empty: no parts, an empty
@@ -510,18 +483,6 @@ impl PromptCall {
             progress: Progress::disabled(),
             channel: ClientChannel::disabled(),
         }
-    }
-
-    /// Read a request-scoped value of type `T` from the HTTP request
-    /// extensions — same semantics as [`ToolCall::extension`].
-    pub fn extension<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
-        self.parts.as_ref()?.extensions.get::<T>().cloned()
-    }
-
-    /// Resolve a request-scoped identity — same semantics as
-    /// [`ToolCall::identity`].
-    pub fn identity<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
-        identity_in(self.parts.as_deref())
     }
 }
 
@@ -643,6 +604,8 @@ pub struct MethodCall {
     pub progress: Progress,
 }
 
+impl_call_context!(MethodCall);
+
 impl MethodCall {
     /// A hand-built call (tests, adapters) of `method` with the given raw
     /// `params`. The transport-provided fields start empty, as in
@@ -657,24 +620,6 @@ impl MethodCall {
             session: None,
             progress: Progress::disabled(),
         }
-    }
-
-    /// The transport session id of the session serving this call; `None`
-    /// for a sessionless request or a hand-built call.
-    pub fn session_id(&self) -> Option<&SessionId> {
-        self.session.as_ref().and_then(McpSession::id)
-    }
-
-    /// Read a request-scoped value of type `T` from the request extensions —
-    /// see [`ToolCall::extension`].
-    pub fn extension<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
-        self.parts.as_ref()?.extensions.get::<T>().cloned()
-    }
-
-    /// Resolve a request-scoped identity of type `T` — see
-    /// [`ToolCall::identity`].
-    pub fn identity<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
-        identity_in(self.parts.as_deref())
     }
 }
 

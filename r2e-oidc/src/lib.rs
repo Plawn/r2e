@@ -64,6 +64,7 @@ pub mod token;
 
 mod authorization;
 mod handlers;
+mod secret;
 mod state;
 
 use std::sync::Arc;

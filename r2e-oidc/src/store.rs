@@ -4,11 +4,10 @@ use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 
-use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::SaltString;
-use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use dashmap::DashMap;
 use serde::{Deserialize, Serialize};
+
+use crate::secret::{hash_secret, verify_secret_async};
 
 /// Result type returned by user stores.
 pub type StoreResult<T> = Result<T, UserStoreError>;
@@ -197,12 +196,7 @@ impl UserStore for InMemoryUserStore {
             .unwrap_or_else(|| ((*self.dummy_hash).clone(), false));
         let password = password.to_string();
         async move {
-            // Run argon2 verification in a blocking task to avoid blocking the async runtime.
-            let matches = r2e_core::rt::spawn_blocking(move || verify_secret(&hash_str, &password))
-                .await
-                .map_err(|e| {
-                    UserStoreError::new(format!("password verification task failed: {e}"))
-                })??;
+            let matches = verify_secret_async(hash_str, password, "password").await?;
             Ok(user_exists && matches)
         }
     }
@@ -233,11 +227,7 @@ impl UserStore for InMemoryUserStore {
                 None => (None, dummy_hash),
             };
 
-            let matches = r2e_core::rt::spawn_blocking(move || verify_secret(&hash_str, &password))
-                .await
-                .map_err(|e| {
-                    UserStoreError::new(format!("password verification task failed: {e}"))
-                })??;
+            let matches = verify_secret_async(hash_str, password, "password").await?;
 
             Ok(user.filter(|_| matches))
         }
@@ -255,21 +245,4 @@ fn validate_user_input(username: &str, password: &str, user: &OidcUser) -> Store
         return Err(UserStoreError::new("user subject must not be empty"));
     }
     Ok(())
-}
-
-fn hash_secret(secret: &str) -> StoreResult<String> {
-    let salt = SaltString::generate(&mut OsRng);
-    let argon2 = Argon2::default();
-    argon2
-        .hash_password(secret.as_bytes(), &salt)
-        .map(|hash| hash.to_string())
-        .map_err(|e| UserStoreError::new(format!("failed to hash secret: {e}")))
-}
-
-fn verify_secret(hash_str: &str, secret: &str) -> StoreResult<bool> {
-    let parsed = PasswordHash::new(hash_str)
-        .map_err(|e| UserStoreError::new(format!("invalid stored password hash: {e}")))?;
-    Ok(Argon2::default()
-        .verify_password(secret.as_bytes(), &parsed)
-        .is_ok())
 }

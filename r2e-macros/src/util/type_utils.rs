@@ -397,6 +397,25 @@ pub fn reject_single_arg_result_alias(ty: &Type, host: &str) -> syn::Result<()> 
     ))
 }
 
+/// Extract raw `///` (`#[doc = "..."]`) lines from `attrs`, preserving order.
+pub fn extract_doc_lines(attrs: &[syn::Attribute]) -> Vec<String> {
+    attrs
+        .iter()
+        .filter_map(|attr| {
+            if attr.path().is_ident("doc")
+                && let syn::Meta::NameValue(nv) = &attr.meta
+                && let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Str(lit_str),
+                    ..
+                }) = &nv.value
+            {
+                return Some(lit_str.value());
+            }
+            None
+        })
+        .collect()
+}
+
 /// Reject an `unsafe fn` that R2E's generated code is the *only* caller of.
 ///
 /// `#[producer]` and the `#[bean]` constructor are invoked from a generated

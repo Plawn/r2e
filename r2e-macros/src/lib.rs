@@ -90,55 +90,8 @@ use derives::{
     api_error_derive, bean_derive, bg_service_derive, cacheable_derive, config_derive,
     decorator_bean_derive, from_config_value_derive, params_derive, provide_bundle_derive,
 };
-#[cfg(feature = "grpc")]
-use parsing::grpc_routes_parsing;
 
-/// Safety net for the controller-level decorator family (`#[guard]`,
-/// `#[pre_guard]`, `#[roles]`, `#[all_roles]`, `#[intercept]`): these
-/// attributes are consumed by the transforming macro (`#[routes]` / `#[bean]` /
-/// `#[grpc_routes]`) and are no-ops on their own.
-///
-/// Attribute macros expand outside-in, so one placed ABOVE the transforming
-/// macro expands first, receives the still-unexpanded `impl` block as input,
-/// and the transformer below never sees it — a silent no-op. That is the only
-/// shape where one of these no-op macros actually expands with an `impl` block
-/// as input (below the transformer they are stripped before expansion), so
-/// detect it and reject it instead of dropping the decorator.
-///
-/// The original tokens are re-emitted alongside the error so the impl's items
-/// still exist — the transformer below still runs and the real diagnostic is
-/// not buried under "method not found" cascades.
-fn deny_decorator_above_impl(name: &str, input: TokenStream) -> TokenStream {
-    let Ok(item) = syn::parse::<syn::ItemImpl>(input.clone()) else {
-        return input;
-    };
-    let has_transformer = item.attrs.iter().any(|a| {
-        a.path().segments.last().is_some_and(|s| {
-            s.ident == "routes"
-                || s.ident == "bean"
-                || s.ident == "grpc_routes"
-        })
-    });
-    let msg = if has_transformer {
-        format!(
-            "#[{name}] is placed above the transforming macro — attribute macros expand \
-             top-down, so the macro below never sees it and the decorator would be silently \
-             dropped. Move #[{name}] BELOW #[routes]/#[bean]/#[grpc_routes]."
-        )
-    } else {
-        format!(
-            "#[{name}] on an impl block does nothing on its own — it is consumed by \
-             #[routes] (or #[bean]). Add the consuming macro above the impl block, with \
-             #[{name}] below it."
-        )
-    };
-    let err: TokenStream = syn::Error::new(proc_macro2::Span::call_site(), msg)
-        .to_compile_error()
-        .into();
-    let mut out = err;
-    out.extend(input);
-    out
-}
+use attrs::deny_decorator_above_impl;
 
 /// Attribute macro for declaring a R2E controller struct.
 ///
@@ -1722,25 +1675,7 @@ pub fn derive_from_config_value(input: TokenStream) -> TokenStream {
 /// ```
 #[proc_macro_attribute]
 pub fn grpc_routes(args: TokenStream, input: TokenStream) -> TokenStream {
-    #[cfg(feature = "grpc")]
-    {
-        let args = syn::parse_macro_input!(args as grpc_routes_parsing::GrpcRoutesArgs);
-        let item = syn::parse_macro_input!(input as syn::ItemImpl);
-        match grpc_routes_parsing::parse(args, item) {
-            Ok(def) => grpc_codegen::generate(&def).into(),
-            Err(err) => err.to_compile_error().into(),
-        }
-    }
-    #[cfg(not(feature = "grpc"))]
-    {
-        let _ = (args, input);
-        syn::Error::new(
-            proc_macro2::Span::call_site(),
-            "#[grpc_routes] requires the `grpc` feature on `r2e` (or `r2e-macros`)",
-        )
-        .to_compile_error()
-        .into()
-    }
+    attrs::grpc_routes_attr::expand(args, input)
 }
 
 /// Marker attribute declaring an MCP tool method inside `#[routes]`.

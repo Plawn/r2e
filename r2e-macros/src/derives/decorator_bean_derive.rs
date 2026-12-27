@@ -44,8 +44,7 @@ use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
 use syn::{parse_macro_input, Data, DeriveInput, Fields};
 
-use crate::model::field_resolver::{classify_fields, ClassifyOpts, FieldKind};
-use crate::model::type_list_gen::build_tcons_type;
+use crate::model::field_resolver::{classify_fields, ClassifyOpts};
 use crate::util::crate_path::r2e_core_path;
 
 pub fn expand(input: TokenStream) -> TokenStream {
@@ -109,115 +108,20 @@ fn generate(input: &DeriveInput) -> syn::Result<TokenStream2> {
         },
     )?;
 
-    let mut dep_types: Vec<TokenStream2> = Vec::new();
-    let mut resolved_inits: Vec<TokenStream2> = Vec::new();
-    // Declared config keys — the `Bean::config_keys()` counterpart for a host
-    // that is not a bean registration. Aggregated by the site host (controller
-    // `validate_config` / the intercepting bean's own `config_keys`), so a
-    // missing key is a startup report instead of a panic inside `build`.
-    let mut config_key_entries: Vec<TokenStream2> = Vec::new();
-    // Type-aware `#[config_section]` declarations. `build` runs at controller
-    // registration, so a `Section` key entry (which the shared bridge skips)
-    // would only fail inside `build` — these give the host the real walk.
-    let mut config_section_entries: Vec<TokenStream2> = Vec::new();
-    let mut has_config = false;
-    let mut has_live_config = false;
-
-    for cf in &classified {
-        let field_name = cf.name;
-        let field_type = cf.ty;
-
-        match &cf.kind {
-            FieldKind::Inject => {
-                dep_types.push(quote! { #field_type });
-                resolved_inits.push(quote! { #field_name: __ctx.get::<#field_type>() });
-            }
-            FieldKind::ConfigSection { prefix } => {
-                config_key_entries.push(crate::model::field_resolver::section_config_key_entry(
-                    &krate, prefix, field_type,
-                ));
-                config_section_entries.push(crate::model::field_resolver::section_validator_entry(
-                    &krate, prefix, field_type,
-                ));
-                let owner = format!("decorator bean `{name_str}`");
-                let expr = crate::model::field_resolver::config_section_resolve_expr(
-                    &quote! { __cfg },
-                    prefix,
-                    field_type,
-                    &krate,
-                    &owner,
-                );
-                resolved_inits.push(quote! { #field_name: #expr });
-                has_config = true;
-            }
-            FieldKind::Config { key, ty_name } => {
-                let is_option = crate::util::type_utils::is_option_type(field_type);
-                config_key_entries.push(crate::model::field_resolver::copied_config_key_entry(
-                    &krate, key, ty_name, is_option,
-                ));
-                let owner = format!("decorator bean `{name_str}`");
-                let expr = crate::model::field_resolver::config_resolve_expr(
-                    &quote! { __cfg },
-                    key,
-                    Some(field_type),
-                    &owner,
-                    is_option,
-                    &krate,
-                );
-                resolved_inits.push(quote! { #field_name: #expr });
-                has_config = true;
-            }
-            FieldKind::LiveConfig { key, ty_name } => {
-                config_key_entries.push(crate::model::field_resolver::live_config_key_entry(
-                    &krate, key, ty_name,
-                ));
-                let expr = crate::model::field_resolver::live_config_resolve_expr(
-                    &quote! { __r2e_live },
-                    key,
-                    Some(field_type),
-                );
-                resolved_inits.push(quote! { #field_name: #expr });
-                has_live_config = true;
-            }
-            FieldKind::Default => unreachable!("allow_default is false"),
-        }
-    }
-
-    if has_config {
-        dep_types.push(quote! { #krate::config::R2eConfig });
-    }
-    if has_live_config {
-        dep_types.push(crate::model::field_resolver::live_config_registry_ty(
-            &krate,
-        ));
-    }
-    let deps_type = build_tcons_type(&dep_types, &krate);
-
-    let config_prelude = if has_config {
-        quote! { let __cfg: #krate::config::R2eConfig = __ctx.get::<#krate::config::R2eConfig>(); }
-    } else {
-        quote! {}
-    };
-    let live_config_prelude = crate::model::field_resolver::live_config_prelude(
+    let owner = format!("decorator bean `{name_str}`");
+    let resolved = crate::model::field_resolver::resolve_struct_fields(
+        &classified,
         &quote! { __ctx },
+        &owner,
         &krate,
-        has_live_config,
+        true,
     );
-
-    // Emitted on BOTH `DecoratorSpec` impls: sites name either the companion
-    // spec (`Name::spec(...)`) or the type itself (`#[guard(Name = value)]`),
-    // and the host folds `<Spec as DecoratorSpec>::config_keys()` from whichever
-    // path it sees.
-    let config_keys_ret_ty = crate::model::field_resolver::config_keys_ret_ty(&krate);
-    let config_keys_fn = if config_key_entries.is_empty() {
-        quote! {}
-    } else {
-        quote! {
-            fn config_keys() -> #config_keys_ret_ty {
-                vec![#(#config_key_entries),*]
-            }
-        }
-    };
+    let resolved_inits = &resolved.field_inits;
+    let deps_type = resolved.deps_type(&krate);
+    let config_prelude = resolved.config_prelude(&quote! { __ctx }, &krate);
+    let live_config_prelude = resolved.live_config_prelude(&quote! { __ctx }, &krate);
+    let config_keys_fn = resolved.config_keys_fn(&krate);
+    let config_section_entries = &resolved.config_section_entries;
 
     let config_sections_ret_ty = crate::model::field_resolver::config_sections_ret_ty(&krate);
     let config_sections_fn = if config_section_entries.is_empty() {

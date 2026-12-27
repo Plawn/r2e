@@ -116,6 +116,43 @@ impl<'a> McpMember<'a> {
     }
 }
 
+/// Shared request-head inspector backing [`McpView`] and [`SessionInit`].
+pub(crate) struct RequestView<'a>(pub(crate) Option<&'a Parts>);
+
+impl<'a> RequestView<'a> {
+    pub(crate) fn principal(&self) -> Option<&'a McpPrincipal> {
+        self.0?.extensions.get::<McpPrincipal>()
+    }
+
+    pub(crate) fn subject(&self) -> Option<&'a str> {
+        caller_in(self.0).map(|caller| caller.sub)
+    }
+
+    pub(crate) fn has_role(&self, role: &str) -> bool {
+        caller_in(self.0).is_some_and(|caller| caller.has_role(role))
+    }
+
+    pub(crate) fn has_scope(&self, scope: &str) -> bool {
+        self.principal().is_some_and(|p| p.has_scope(scope))
+    }
+
+    pub(crate) fn identity<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
+        identity_in(self.0)
+    }
+
+    pub(crate) fn extension<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
+        self.0?.extensions.get::<T>()
+    }
+
+    pub(crate) fn header(&self, name: &str) -> Option<&'a str> {
+        self.0?.headers.get(name)?.to_str().ok()
+    }
+
+    pub(crate) fn parts(&self) -> Option<&'a Parts> {
+        self.0
+    }
+}
+
 /// What a [`McpViewFilter`] knows about the request it filters for: the
 /// caller, the request extensions and the session.
 pub struct McpView<'a> {
@@ -126,6 +163,10 @@ pub struct McpView<'a> {
 }
 
 impl<'a> McpView<'a> {
+    fn req(&self) -> RequestView<'a> {
+        RequestView(self.parts)
+    }
+
     /// The transport session id — `None` for a sessionless request
     /// (`mcp.stateless`, a 2026-07-28 client) and while the `initialize`
     /// handshake runs.
@@ -146,45 +187,45 @@ impl<'a> McpView<'a> {
 
     /// The authenticated MCP caller, when `mcp.auth` is on.
     pub fn principal(&self) -> Option<&'a McpPrincipal> {
-        self.parts?.extensions.get::<McpPrincipal>()
+        self.req().principal()
     }
 
     /// The caller's subject (`sub` claim), when authenticated — by the
     /// `mcp.auth` principal or a service's struct-level identity.
     pub fn subject(&self) -> Option<&'a str> {
-        caller_in(self.parts).map(|caller| caller.sub)
+        self.req().subject()
     }
 
     /// Whether the authenticated caller holds `role`.
     pub fn has_role(&self, role: &str) -> bool {
-        caller_in(self.parts).is_some_and(|caller| caller.has_role(role))
+        self.req().has_role(role)
     }
 
     /// Whether the caller's token carries `scope`.
     pub fn has_scope(&self, scope: &str) -> bool {
-        self.principal().is_some_and(|p| p.has_scope(scope))
+        self.req().has_scope(scope)
     }
 
     /// Resolve a request-scoped identity — same semantics as
     /// [`ToolCall::identity`](crate::ToolCall::identity).
     pub fn identity<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
-        identity_in(self.parts)
+        self.req().identity()
     }
 
     /// A request extension, by reference: inserted by an HTTP layer, or
     /// attached to a loopback session at connect.
     pub fn extension<T: Send + Sync + 'static>(&self) -> Option<&'a T> {
-        self.parts?.extensions.get::<T>()
+        self.req().extension()
     }
 
     /// A request header value (UTF-8 only).
     pub fn header(&self, name: &str) -> Option<&'a str> {
-        self.parts?.headers.get(name)?.to_str().ok()
+        self.req().header(name)
     }
 
     /// The HTTP request head the message arrived with.
     pub fn parts(&self) -> Option<&'a Parts> {
-        self.parts
+        self.req().parts()
     }
 }
 
@@ -495,19 +536,22 @@ impl<'a> Access<'a> {
     // by reference) and the filter decides over the whole list in one
     // `listed_all` call; only what it keeps is cloned.
 
-    pub(crate) fn tool_list(&self) -> Vec<Tool> {
+    fn list_family<R, W, F>(&self, view: &F, registry: &F, private: bool) -> Vec<W>
+    where
+        R: Gated,
+        W: Clone,
+        F: crate::catalog::MemberFamily<R, W>,
+    {
         let caller = caller_in(self.parts);
         let caller = caller.as_ref();
-        let (view, registry) = (&self.view.tools, &self.registry.tools);
-        let private = !self.view.private.tools.is_empty();
         let shadowed =
-            |key: &str| private && view.route(key).is_some_and(|route| self.own(&**route));
+            |key: &str| private && view.exact_route(key).is_some_and(|route| self.own(&**route));
         if let Some(filter) = self.filter {
             let mut candidates = Vec::with_capacity(view.len() + registry.len());
-            let own = |route: &ToolRoute| self.own(route);
+            let own = |route: &R| self.own(route);
             view.candidates(caller, &own, &mut candidates, |_| false);
             if !registry.is_empty() {
-                let global = |route: &ToolRoute| self.global(route);
+                let global = |route: &R| self.global(route);
                 registry.candidates(caller, &global, &mut candidates, shadowed);
             }
             return self.curated(filter, &candidates);
@@ -515,95 +559,43 @@ impl<'a> Access<'a> {
         if registry.is_empty() {
             return view.visible_list(caller, None);
         }
-        let global = |route: &ToolRoute| self.group_on(route);
-        let global: Admit<'_, ToolRoute> = self.registry.grouped.then_some(&global);
+        let global = |route: &R| self.group_on(route);
+        let global: Admit<'_, R> = self.registry.grouped.then_some(&global);
         let mut out = Vec::with_capacity(view.len() + registry.len());
         view.extend_visible(caller, None, &mut out, |_| false);
         registry.extend_visible(caller, global, &mut out, shadowed);
         out
+    }
+
+    pub(crate) fn tool_list(&self) -> Vec<Tool> {
+        self.list_family(
+            &self.view.tools,
+            &self.registry.tools,
+            !self.view.private.tools.is_empty(),
+        )
     }
 
     pub(crate) fn resource_list(&self) -> Vec<Resource> {
-        let caller = caller_in(self.parts);
-        let caller = caller.as_ref();
-        let (view, registry) = (&self.view.resources, &self.registry.resources);
-        let private = !self.view.private.resources.is_empty();
-        let shadowed =
-            |key: &str| private && view.route(key).is_some_and(|route| self.own(&**route));
-        if let Some(filter) = self.filter {
-            let mut candidates = Vec::with_capacity(view.len() + registry.len());
-            let own = |route: &ResourceRoute| self.own(route);
-            view.candidates(caller, &own, &mut candidates, |_| false);
-            if !registry.is_empty() {
-                let global = |route: &ResourceRoute| self.global(route);
-                registry.candidates(caller, &global, &mut candidates, shadowed);
-            }
-            return self.curated(filter, &candidates);
-        }
-        if registry.is_empty() {
-            return view.visible_list(caller, None);
-        }
-        let global = |route: &ResourceRoute| self.group_on(route);
-        let global: Admit<'_, ResourceRoute> = self.registry.grouped.then_some(&global);
-        let mut out = Vec::with_capacity(view.len() + registry.len());
-        view.extend_visible(caller, None, &mut out, |_| false);
-        registry.extend_visible(caller, global, &mut out, shadowed);
-        out
+        self.list_family(
+            &self.view.resources,
+            &self.registry.resources,
+            !self.view.private.resources.is_empty(),
+        )
     }
 
     pub(crate) fn resource_template_list(&self) -> Vec<ResourceTemplate> {
-        let caller = caller_in(self.parts);
-        let caller = caller.as_ref();
-        let (view, registry) = (&self.view.resource_templates, &self.registry.resource_templates);
-        let private = !self.view.private.resources.is_empty();
-        let shadowed =
-            |key: &str| private && view.raw_route(key).is_some_and(|route| self.own(&**route));
-        if let Some(filter) = self.filter {
-            let mut candidates = Vec::with_capacity(view.len() + registry.len());
-            let own = |route: &ResourceRoute| self.own(route);
-            view.candidates(caller, &own, &mut candidates, |_| false);
-            if !registry.is_empty() {
-                let global = |route: &ResourceRoute| self.global(route);
-                registry.candidates(caller, &global, &mut candidates, shadowed);
-            }
-            return self.curated(filter, &candidates);
-        }
-        if registry.is_empty() {
-            return view.visible_list(caller, None);
-        }
-        let global = |route: &ResourceRoute| self.group_on(route);
-        let global: Admit<'_, ResourceRoute> = self.registry.grouped.then_some(&global);
-        let mut out = Vec::with_capacity(view.len() + registry.len());
-        view.extend_visible(caller, None, &mut out, |_| false);
-        registry.extend_visible(caller, global, &mut out, shadowed);
-        out
+        self.list_family(
+            &self.view.resource_templates,
+            &self.registry.resource_templates,
+            !self.view.private.resources.is_empty(),
+        )
     }
 
     pub(crate) fn prompt_list(&self) -> Vec<Prompt> {
-        let caller = caller_in(self.parts);
-        let caller = caller.as_ref();
-        let (view, registry) = (&self.view.prompts, &self.registry.prompts);
-        let private = !self.view.private.prompts.is_empty();
-        let shadowed =
-            |key: &str| private && view.route(key).is_some_and(|route| self.own(&**route));
-        if let Some(filter) = self.filter {
-            let mut candidates = Vec::with_capacity(view.len() + registry.len());
-            let own = |route: &PromptRoute| self.own(route);
-            view.candidates(caller, &own, &mut candidates, |_| false);
-            if !registry.is_empty() {
-                let global = |route: &PromptRoute| self.global(route);
-                registry.candidates(caller, &global, &mut candidates, shadowed);
-            }
-            return self.curated(filter, &candidates);
-        }
-        if registry.is_empty() {
-            return view.visible_list(caller, None);
-        }
-        let global = |route: &PromptRoute| self.group_on(route);
-        let global: Admit<'_, PromptRoute> = self.registry.grouped.then_some(&global);
-        let mut out = Vec::with_capacity(view.len() + registry.len());
-        view.extend_visible(caller, None, &mut out, |_| false);
-        registry.extend_visible(caller, global, &mut out, shadowed);
-        out
+        self.list_family(
+            &self.view.prompts,
+            &self.registry.prompts,
+            !self.view.private.prompts.is_empty(),
+        )
     }
 }

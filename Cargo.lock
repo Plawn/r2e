@@ -6032,14 +6032,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "r2e-data"
+version = "0.1.0"
+dependencies = [
+ "arc-swap",
+ "r2e-core",
+ "r2e-tenant",
+]
+
+[[package]]
 name = "r2e-data-diesel"
 version = "0.13.0"
 dependencies = [
- "arc-swap",
  "diesel",
  "diesel_migrations",
  "http-body-util",
  "r2e-core",
+ "r2e-data",
  "r2e-tenant",
  "tokio",
  "tokio-util",
@@ -6051,12 +6060,12 @@ dependencies = [
 name = "r2e-data-sqlx"
 version = "0.13.0"
 dependencies = [
- "arc-swap",
  "async-stream",
  "futures-core",
  "futures-util",
  "http-body-util",
  "r2e-core",
+ "r2e-data",
  "r2e-tenant",
  "sqlx",
  "tokio",

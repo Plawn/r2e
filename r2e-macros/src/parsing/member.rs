@@ -238,23 +238,9 @@ fn extract_identity_param(
 /// line structure (each line stripped of the single leading space rustdoc
 /// inserts), leading/trailing blank lines trimmed.
 fn full_doc_text(attrs: &[syn::Attribute]) -> Option<String> {
-    let lines: Vec<String> = attrs
-        .iter()
-        .filter_map(|attr| {
-            if !attr.path().is_ident("doc") {
-                return None;
-            }
-            if let syn::Meta::NameValue(nv) = &attr.meta
-                && let syn::Expr::Lit(syn::ExprLit {
-                    lit: syn::Lit::Str(lit_str),
-                    ..
-                }) = &nv.value
-            {
-                let raw = lit_str.value();
-                return Some(raw.strip_prefix(' ').unwrap_or(&raw).to_string());
-            }
-            None
-        })
+    let lines: Vec<String> = crate::util::type_utils::extract_doc_lines(attrs)
+        .into_iter()
+        .map(|raw| raw.strip_prefix(' ').unwrap_or(&raw).to_string())
         .collect();
     let text = lines.join("\n");
     let text = text.trim();

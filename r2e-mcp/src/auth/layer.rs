@@ -29,10 +29,6 @@ use tower::{Layer, Service};
 use super::authorizer::McpAuthorizer;
 use super::validator::McpPrincipal;
 use crate::request_log::{AuthClient, AuthOutcome};
-use crate::session::{session_not_found, SessionBindings, SessionLink};
-
-/// The streamable-HTTP session header (rmcp's `HEADER_SESSION_ID`).
-const SESSION_ID: &str = crate::session::SESSION_ID_HEADER;
 
 /// Everything the auth service needs per request, prebuilt once at plugin
 /// build time.
@@ -41,9 +37,6 @@ pub(crate) struct AuthState {
     /// [`McpAuthorizer`] bean, so `/mcp` and an app route protected through
     /// the bean cannot drift.
     pub authorizer: McpAuthorizer,
-    /// Session id → session, shared by every worker (the layer is built
-    /// once, before the router is cloned per worker).
-    pub bindings: SessionBindings,
 }
 
 /// Tower layer enforcing `mcp.auth.*` on the MCP endpoint.
@@ -126,49 +119,16 @@ where
             // the boxed future.
             match state.authorizer.check(req.headers()).await {
                 Ok(principal) => {
-                    let link = match req.headers().get(SESSION_ID) {
-                        Some(id) => {
-                            let id = id.to_str().unwrap_or_default();
-                            if !state.bindings.admits(id, Some(&principal.user.sub)) {
-                                tracing::warn!(
-                                    caller = %principal.user.sub,
-                                    "MCP session id presented by a different principal; \
-                                     request refused"
-                                );
-                                let mut response = session_not_found();
-                                response
-                                    .extensions_mut()
-                                    .insert(AuthOutcome("session_mismatch"));
-                                if let Some(client) = AuthClient::of(&principal) {
-                                    response.extensions_mut().insert(client);
-                                }
-                                return Ok(response);
-                            }
-                            None
-                        }
-                        None => {
-                            let link = SessionLink::default();
-                            req.extensions_mut().insert(link.clone());
-                            Some(link)
-                        }
-                    };
-
                     let client = AuthClient::of(&principal);
                     deposit_principal(req.extensions_mut(), principal);
                     let mut response = inner.call(req).await?.into_response();
-                    response
-                        .extensions_mut()
-                        .insert(AuthOutcome("authenticated"));
+                    if response.extensions().get::<AuthOutcome>().is_none() {
+                        response
+                            .extensions_mut()
+                            .insert(AuthOutcome("authenticated"));
+                    }
                     if let Some(client) = client {
                         response.extensions_mut().insert(client);
-                    }
-                    if let Some(opened) = link.and_then(|link| link.take())
-                        && let Some(id) = response
-                            .headers()
-                            .get(SESSION_ID)
-                            .and_then(|v| v.to_str().ok())
-                    {
-                        state.bindings.insert(id, opened);
                     }
                     Ok(response)
                 }

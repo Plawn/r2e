@@ -1,16 +1,18 @@
 use std::future::Future;
+use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
 use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
 use std::time::Duration;
 
 use crate::http::ws::{CloseFrame, Message, WebSocket};
 use crate::rt::CancelToken;
-use futures_util::SinkExt;
+use futures_util::{Sink, SinkExt};
 use serde::{de::DeserializeOwned, Serialize};
 
 use super::split::{
-    bounded_answer, bounded_close_handshake, drain, going_away_frame, SplitShared, WsReader,
-    WsWriter, READ_FINISHED, READ_LIVE,
+    bounded_answer, bounded_close_handshake, drain, fired, going_away_frame, SplitShared,
+    WsReader, WsWriter, READ_FINISHED, READ_LIVE,
 };
 
 // ── WsError ──────────────────────────────────────────────────────────────
@@ -282,12 +284,7 @@ impl WsStream {
         &self,
     ) -> impl std::future::Future<Output = ()> + Send + 'static + use<> {
         let token = self.shutdown.clone();
-        async move {
-            match token {
-                Some(token) => token.cancelled_owned().await,
-                None => std::future::pending::<()>().await,
-            }
-        }
+        async move { fired(&token).await }
     }
 
     // ── Send (queue + flush) ──
@@ -704,5 +701,36 @@ pub async fn run_ws_handler(mut ws: WsStream, mut handler: impl WsHandler) {
         handler.on_message(&mut ws, msg).await;
     }
     handler.on_close().await;
+}
+
+/// `Sink<Message>` bridge: `poll_ready`/`start_send` queue, `poll_flush`
+/// writes, `poll_close` flushes then closes — the same semantics as the
+/// inherent `feed`/`flush`/`close`, exposed for `SinkExt` combinators.
+impl Sink<Message> for WsStream {
+    type Error = WsError;
+
+    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+        Pin::new(&mut self.inner)
+            .poll_ready(cx)
+            .map_err(WsError::Send)
+    }
+
+    fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), WsError> {
+        Pin::new(&mut self.inner)
+            .start_send(item)
+            .map_err(WsError::Send)
+    }
+
+    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+        Pin::new(&mut self.inner)
+            .poll_flush(cx)
+            .map_err(WsError::Send)
+    }
+
+    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
+        Pin::new(&mut self.inner)
+            .poll_close(cx)
+            .map_err(WsError::Send)
+    }
 }
 

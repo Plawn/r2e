@@ -21,7 +21,7 @@ use r2e_core::rt;
 use r2e_core::web::request_head::RequestHead;
 use r2e_core::HttpError;
 
-use crate::config::{MissingTenantPolicy, TenancyConfig};
+use crate::config::MissingTenantPolicy;
 use crate::error::{TenantError, TenantStatuses};
 use crate::resolver::TenantResolver;
 use crate::TenantId;
@@ -114,11 +114,6 @@ impl TenantRouter {
                 statuses,
             }),
         }
-    }
-
-    /// A wired router with policy and statuses read from `config`.
-    pub(crate) fn from_config(resolver: Arc<dyn TenantResolver>, config: &TenancyConfig) -> Self {
-        Self::ready(resolver, config.policy(), config.statuses())
     }
 
     /// The configured statuses.

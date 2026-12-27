@@ -1,7 +1,6 @@
 use std::any::TypeId;
 use std::collections::HashMap;
 use std::future::Future;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use pulsar::consumer::{Consumer, ConsumerOptions, InitialPosition};
@@ -139,41 +138,10 @@ impl PulsarEventBus {
         metadata: &EventMetadata,
     ) -> Result<(), EventBusError> {
         let full_topic = self.full_topic(topic_name);
-
-        // Resolve the per-topic producer handle (builds outside any map lock).
-        let producer = self.get_or_create_producer(&full_topic).await?;
-
         let properties = Self::build_properties(metadata);
-
         let partition_key = metadata.partition_key.clone();
-
-        let msg = ProducerMessage {
-            payload,
-            properties,
-            partition_key,
-            ordering_key: None,
-            replicate_to: Vec::new(),
-            event_time: None,
-            schema_version: None,
-            deliver_at_time: None,
-        };
-
-        // Lock only this topic's producer for the send; other topics proceed in
-        // parallel. Release before awaiting the broker receipt.
-        let receipt = {
-            let mut guard = producer.lock().await;
-            guard
-                .send_non_blocking(msg)
-                .await
-                .map_err(|e: PulsarError| map_pulsar_error(e))?
-        };
-
-        // Await the broker acknowledgement without holding the Mutex.
-        receipt
+        self.publish_to_full(&full_topic, payload, properties, partition_key)
             .await
-            .map_err(|e| EventBusError::Other(format!("send receipt error: {e}")))?;
-
-        Ok(())
     }
 
     /// Like [`publish`] but returns an [`EmitReceipt`] without awaiting the
@@ -185,31 +153,11 @@ impl PulsarEventBus {
         metadata: &EventMetadata,
     ) -> Result<EmitReceipt, EventBusError> {
         let full_topic = self.full_topic(topic_name);
-
-        let producer = self.get_or_create_producer(&full_topic).await?;
-
         let properties = Self::build_properties(metadata);
-
         let partition_key = metadata.partition_key.clone();
-
-        let msg = ProducerMessage {
-            payload,
-            properties,
-            partition_key,
-            ordering_key: None,
-            replicate_to: Vec::new(),
-            event_time: None,
-            schema_version: None,
-            deliver_at_time: None,
-        };
-
-        let receipt = {
-            let mut guard = producer.lock().await;
-            guard
-                .send_non_blocking(msg)
-                .await
-                .map_err(|e: PulsarError| map_pulsar_error(e))?
-        };
+        let receipt = self
+            .send_to_full(&full_topic, payload, properties, partition_key)
+            .await?;
 
         Ok(EmitReceipt::new(async move {
             receipt
@@ -229,8 +177,26 @@ impl PulsarEventBus {
         properties: HashMap<String, String>,
         partition_key: Option<String>,
     ) -> Result<(), EventBusError> {
-        let producer = self.get_or_create_producer(full_topic).await?;
+        let receipt = self
+            .send_to_full(full_topic, payload, properties, partition_key)
+            .await?;
+        receipt
+            .await
+            .map_err(|e| EventBusError::Other(format!("send receipt error: {e}")))?;
+        Ok(())
+    }
 
+    /// Core non-blocking Pulsar publish shared by [`publish`], [`publish_nowait`],
+    /// and [`publish_to_full`]. Locks only the target topic's producer while
+    /// enqueuing and releases it before returning the broker receipt future.
+    async fn send_to_full(
+        &self,
+        full_topic: &str,
+        payload: Vec<u8>,
+        properties: HashMap<String, String>,
+        partition_key: Option<String>,
+    ) -> Result<pulsar::producer::SendFuture, EventBusError> {
+        let producer = self.get_or_create_producer(full_topic).await?;
         let msg = ProducerMessage {
             payload,
             properties,
@@ -241,20 +207,11 @@ impl PulsarEventBus {
             schema_version: None,
             deliver_at_time: None,
         };
-
-        let receipt = {
-            let mut guard = producer.lock().await;
-            guard
-                .send_non_blocking(msg)
-                .await
-                .map_err(|e: PulsarError| map_pulsar_error(e))?
-        };
-
-        receipt
+        let mut guard = producer.lock().await;
+        guard
+            .send_non_blocking(msg)
             .await
-            .map_err(|e| EventBusError::Other(format!("send receipt error: {e}")))?;
-
-        Ok(())
+            .map_err(|e: PulsarError| map_pulsar_error(e))
     }
 
     /// The fully-qualified, instance-private reply topic this bus consumes.
@@ -542,13 +499,11 @@ impl EventBus for PulsarEventBus {
             // consumer's cancellation token (cancelled on `shutdown`) is the
             // shutdown future; the pending guard drops on every exit path so a
             // late reply is discarded instead of leaking a correlation-map slot.
-            let cancel = bus.inner.reply_consumer.get().cloned();
-            let result = await_reply::<Resp>(rx, options.timeout, async move {
-                match cancel {
-                    Some(token) => token.cancelled().await,
-                    None => std::future::pending::<()>().await,
-                }
-            })
+            let result = await_reply::<Resp>(
+                rx,
+                options.timeout,
+                bus.inner.state.request_cancel.cancelled(),
+            )
             .await;
             drop(guard);
             result
@@ -587,51 +542,28 @@ impl EventBus for PulsarEventBus {
             let responder_subscription = responder_group(&request_topic);
             let full_request_topic = bus.full_topic(&request_topic);
 
-            let cancel = CancelToken::new();
-            bus.inner
-                .responder_cancels
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(type_id, cancel.clone());
+            let cancel = bus.inner.state.register_responder_cancel(type_id);
 
             let inner = bus.inner.clone();
-            let cancel_task = cancel.clone();
             rt::spawn(async move {
                 run_responder(
                     inner,
                     type_id,
                     full_request_topic,
                     responder_subscription,
-                    cancel_task,
+                    cancel,
                 )
                 .await;
             });
 
-            let inner_unreg = bus.inner.clone();
-            Ok(ResponderHandle::new(type_name, move || {
-                let inner = inner_unreg.clone();
-                // Unregister may be triggered from a responder, so route to the
-                // control plane in sharded mode.
-                rt::spawn_ctl(async move {
-                    inner.state.unregister_responder(type_id).await;
-                    if let Some(cancel) = inner
-                        .responder_cancels
-                        .lock()
-                        .unwrap_or_else(|e| e.into_inner())
-                        .remove(&type_id)
-                    {
-                        cancel.cancel();
-                    }
-                });
-            }))
+            Ok(bus.inner.state.build_responder_handle(type_id, type_name))
         }
     }
 
     fn clear(&self) -> impl Future<Output = ()> + Send {
         let inner = self.inner.clone();
         async move {
-            inner.state.cancel_all_pollers();
-            inner.state.handlers.write().await.clear();
+            inner.state.clear_all().await;
         }
     }
 
@@ -641,27 +573,11 @@ impl EventBus for PulsarEventBus {
     ) -> impl Future<Output = Result<(), EventBusError>> + Send {
         let inner = self.inner.clone();
         async move {
-            // Set shutdown flag
-            inner.state.shutdown.store(true, Ordering::Release);
+            inner.state.begin_shutdown();
 
-            // Cancel all subscribe pollers.
-            inner.state.cancel_all_pollers();
-
-            // Stop the reply consumer and every responder (request-topic)
-            // consumer. In-flight requests still awaiting a reply then resolve
-            // via their per-request timeout — no new replies can arrive once the
-            // reply consumer is cancelled.
+            // Stop the per-instance reply consumer alongside pollers/responders.
             if let Some(cancel) = inner.reply_consumer.get() {
                 cancel.cancel();
-            }
-            {
-                let mut responders = inner
-                    .responder_cancels
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                for (_type_id, cancel) in responders.drain() {
-                    cancel.cancel();
-                }
             }
 
             // Wait for in-flight handlers to complete
@@ -917,12 +833,15 @@ async fn run_responder_inner(
                 match msg {
                     Some(Ok(received)) => {
                         let msg_topic = received.topic.clone();
+                        let (permit, in_flight) = inner.state.acquire_responder_slot().await;
                         let msg_id = received.message_id.id.clone();
                         let inner = inner.clone();
                         let tx = ack_tx.clone();
                         let topic = full_topic.to_string();
                         rt::spawn(async move {
+                            let _in_flight = in_flight;
                             let ok = handle_request(&inner, type_id, &topic, &received).await;
+                            drop(permit);
                             let _ = tx.send(((msg_topic, msg_id), ok)).await;
                         });
                     }

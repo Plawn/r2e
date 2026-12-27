@@ -31,8 +31,9 @@
 //! }
 //! ```
 
-use r2e_core::StandardClaims;
+use r2e_core::{Rejection, StandardClaims};
 use r2e_grpc::identity::JwtClaimsValidatorLike;
+use r2e_grpc::rejection_to_status;
 
 use crate::jwt::JwtClaimsValidator;
 
@@ -41,8 +42,10 @@ impl JwtClaimsValidatorLike for JwtClaimsValidator {
         &self,
         token: &str,
     ) -> Result<StandardClaims, Box<dyn std::error::Error + Send + Sync>> {
-        JwtClaimsValidator::validate(self, token)
-            .await
-            .map_err(|e| Box::new(e) as Box<dyn std::error::Error + Send + Sync>)
+        JwtClaimsValidator::validate(self, token).await.map_err(|e| {
+            tracing::warn!(error = %e, "gRPC JWT validation failed");
+            Box::new(rejection_to_status(Rejection::from(e)))
+                as Box<dyn std::error::Error + Send + Sync>
+        })
     }
 }

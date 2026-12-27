@@ -468,3 +468,90 @@ async fn live_broker_request_reply_roundtrip() {
         .await
         .unwrap();
 }
+
+
+// ── Unit invariants (config, topic definition, errors, epoch progress) ──
+
+#[test]
+fn offset_semantics_cannot_be_overridden() {
+    let config = KafkaConfig::builder()
+        .enable_auto_commit(false)
+        .override_config("enable.auto.commit", "true")
+        .override_config("enable.auto.offset.store", "true")
+        .build()
+        .to_consumer_client_config();
+
+    assert_eq!(config.get("enable.auto.commit"), Some("false"));
+    assert_eq!(config.get("enable.auto.offset.store"), Some("false"));
+}
+
+#[test]
+fn reply_topic_retention_is_short() {
+    let config = KafkaConfig::default();
+    let topic = r2e_events_kafka::topic_definition(
+        &config,
+        "r2e.replies.instance",
+        Some(r2e_events_kafka::REPLY_TOPIC_RETENTION_MS),
+    );
+
+    assert_eq!(topic.config, vec![("retention.ms", "300000")]);
+}
+
+#[test]
+fn classifies_codes_across_kafka_error_variants() {
+    use r2e_events::EventBusError;
+    use r2e_events_kafka::map_kafka_error;
+    use rdkafka::error::KafkaError;
+    use rdkafka::types::RDKafkaErrorCode;
+
+    assert!(matches!(
+        map_kafka_error(KafkaError::AdminOp(RDKafkaErrorCode::OperationTimedOut)),
+        EventBusError::Connection(_)
+    ));
+    assert!(matches!(
+        map_kafka_error(KafkaError::StoreOffset(
+            RDKafkaErrorCode::BrokerTransportFailure
+        )),
+        EventBusError::Connection(_)
+    ));
+}
+
+#[test]
+fn subscription_text_is_not_assumed_to_be_a_connection_error() {
+    use r2e_events::EventBusError;
+    use r2e_events_kafka::map_kafka_error;
+    use rdkafka::error::KafkaError;
+
+    assert!(matches!(
+        map_kafka_error(KafkaError::Subscription("invalid topic".to_string())),
+        EventBusError::Other(_)
+    ));
+}
+
+#[test]
+fn stale_completion_cannot_ack_reassigned_delivery() {
+    let mut progress = r2e_events_kafka::KafkaProgress::new();
+    progress.assign(0);
+    let old_epoch = progress.on_receive(0, 42);
+
+    progress.revoke(0);
+    progress.assign(0);
+    let new_epoch = progress.on_receive(0, 42);
+
+    assert_ne!(old_epoch, new_epoch);
+    assert_eq!(progress.on_ack(old_epoch, 0, 42), None);
+    assert_eq!(progress.on_ack(new_epoch, 0, 42), Some(42));
+}
+
+#[test]
+fn stale_nack_cannot_pin_reassigned_partition() {
+    let mut progress = r2e_events_kafka::KafkaProgress::new();
+    progress.assign(0);
+    let old_epoch = progress.on_receive(0, 7);
+    progress.revoke(0);
+    progress.assign(0);
+    let new_epoch = progress.on_receive(0, 7);
+
+    assert!(!progress.on_nack(old_epoch, 0, 7));
+    assert_eq!(progress.on_ack(new_epoch, 0, 7), Some(7));
+}

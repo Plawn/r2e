@@ -162,7 +162,8 @@ impl CachedJwk {
 /// Construction failures are retained as validation errors so a malformed key
 /// keeps the same request-time behavior as before instead of silently becoming
 /// an unknown `kid` or invalidating every other key in the JWKS response.
-struct CachedKey {
+#[doc(hidden)]
+pub struct CachedKey {
     kty: String,
     alg: Option<String>,
     key_use: Option<String>,
@@ -171,7 +172,8 @@ struct CachedKey {
 }
 
 impl CachedKey {
-    fn new(jwk: CachedJwk) -> Self {
+    #[doc(hidden)]
+    pub fn new(jwk: CachedJwk) -> Self {
         let decoding_key = jwk
             .to_decoding_key()
             .map(Arc::new)
@@ -186,7 +188,8 @@ impl CachedKey {
         }
     }
 
-    fn decoding_key_checked(
+    #[doc(hidden)]
+    pub fn decoding_key_checked(
         &self,
         algorithm: Algorithm,
     ) -> Result<Arc<DecodingKey>, SecurityError> {
@@ -519,35 +522,39 @@ pub fn build_jwks_client(config: &SecurityConfig) -> Result<reqwest::Client, Sec
 ///
 /// Checks the advertised `Content-Length` up front, then streams chunks so a
 /// missing or lying `Content-Length` still cannot exhaust memory.
-async fn read_body_limited(
-    response: reqwest::Response,
+/// Read an HTTP response body, rejecting payloads larger than `max_bytes`.
+///
+/// Shared across JWKS fetches and OAuth discovery/introspection/userinfo
+/// probes (`r2e-mcp`) so no upstream response can cause unbounded allocation.
+pub async fn read_body_limited_bytes(
+    mut response: reqwest::Response,
     max_bytes: u64,
-) -> Result<Vec<u8>, SecurityError> {
+) -> Result<Vec<u8>, String> {
     if let Some(len) = response.content_length()
         && len > max_bytes
     {
-        return Err(SecurityError::JwksFetchError(format!(
-            "JWKS response too large: {len} bytes (max {max_bytes})"
-        )));
+        return Err(format!("body too large: {len} bytes (max {max_bytes})"));
     }
 
     let max = max_bytes as usize;
     let mut body = Vec::new();
-    let mut response = response;
-    while let Some(chunk) = response
-        .chunk()
-        .await
-        .map_err(|e| SecurityError::JwksFetchError(e.to_string()))?
-    {
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
         if body.len() + chunk.len() > max {
-            return Err(SecurityError::JwksFetchError(format!(
-                "JWKS response exceeded max size of {max_bytes} bytes"
-            )));
+            return Err(format!("body exceeded {max_bytes} bytes (exceeded max size)"));
         }
         body.extend_from_slice(&chunk);
     }
 
     Ok(body)
+}
+
+async fn read_body_limited(
+    response: reqwest::Response,
+    max_bytes: u64,
+) -> Result<Vec<u8>, SecurityError> {
+    read_body_limited_bytes(response, max_bytes)
+        .await
+        .map_err(|e| SecurityError::JwksFetchError(format!("JWKS {e}")))
 }
 
 /// Whether a cache entry needs a refresh (never fetched, or TTL elapsed).
@@ -575,29 +582,5 @@ pub fn can_use_stale(last_refresh: Option<Instant>, ttl: Duration, max_stale: Du
     match last_refresh {
         None => false,
         Some(ts) => ts.elapsed() <= ttl.saturating_add(max_stale),
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn cached_key_reuses_prebuilt_decoding_key() {
-        let cached = CachedKey::new(CachedJwk {
-            kty: "RSA".into(),
-            alg: Some("RS256".into()),
-            key_use: Some("sig".into()),
-            key_ops: Some(vec!["verify".into()]),
-            n: Some("AQ".into()),
-            e: Some("AQAB".into()),
-            x: None,
-            y: None,
-        });
-
-        let first = cached.decoding_key_checked(Algorithm::RS256).unwrap();
-        let second = cached.decoding_key_checked(Algorithm::RS256).unwrap();
-
-        assert!(Arc::ptr_eq(&first, &second));
     }
 }

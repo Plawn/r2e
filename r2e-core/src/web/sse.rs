@@ -306,14 +306,6 @@ impl<E> Clone for SseTopic<E> {
     }
 }
 
-/// Short (unqualified, generics-stripped) type name of `E`, used as the
-/// default SSE event name of an [`SseTopic<E>`].
-fn short_type_name<E>() -> &'static str {
-    let full = std::any::type_name::<E>();
-    let no_generics = full.split('<').next().unwrap_or(full);
-    no_generics.rsplit("::").next().unwrap_or(no_generics)
-}
-
 impl<E: serde::Serialize> SseTopic<E> {
     /// Create a new topic with the given broadcast channel capacity.
     ///
@@ -327,7 +319,7 @@ impl<E: serde::Serialize> SseTopic<E> {
     pub fn new(capacity: usize) -> Self {
         Self {
             broadcaster: SseBroadcaster::new(capacity),
-            event_name: Arc::from(short_type_name::<E>()),
+            event_name: Arc::from(crate::types::short_type_name::<E>()),
             serializer: Arc::new(|event| {
                 crate::json::to_string(event).map_err(SseSerializeError::from)
             }),

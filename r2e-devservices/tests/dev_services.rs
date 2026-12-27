@@ -672,3 +672,41 @@ fn identity_follows_the_effective_value_of_an_overridden_env_var() {
         overridden("b", "same").configuration()
     );
 }
+
+
+#[test]
+fn identity_is_stable_and_configuration_sensitive() {
+    let (first_name, first_fp) =
+        r2e_devservices::__testing::shared_identity_parts("postgres", "postgres:16-alpine;port=5432");
+    let (again_name, again_fp) =
+        r2e_devservices::__testing::shared_identity_parts("postgres", "postgres:16-alpine;port=5432");
+    let (changed_name, _) =
+        r2e_devservices::__testing::shared_identity_parts("postgres", "postgres:17-alpine;port=5432");
+
+    assert_eq!(first_name, again_name);
+    assert_eq!(first_fp, again_fp);
+    assert_ne!(first_name, changed_name);
+    assert!(first_name.contains("-postgres-"));
+}
+
+#[test]
+fn fingerprints_are_stable() {
+    assert_eq!(
+        r2e_devservices::__testing::fingerprint("r2e"),
+        r2e_devservices::__testing::fingerprint("r2e")
+    );
+    assert_ne!(
+        r2e_devservices::__testing::fingerprint("r2e"),
+        r2e_devservices::__testing::fingerprint("other")
+    );
+}
+
+#[test]
+fn protocol_filter_has_the_expected_shape() {
+    let filter = format!(
+        "label={}={}\n",
+        r2e_devservices::__testing::SCOPE_LABEL,
+        "abc123"
+    );
+    assert_eq!(filter, "label=dev.r2e.devservices.scope=abc123\n");
+}

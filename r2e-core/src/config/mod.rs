@@ -29,6 +29,25 @@ pub use validation::{
 };
 pub use value::{deserialize_value, ConfigValue, FromConfigValue};
 
+/// Config key storing the active application profile.
+pub(crate) const PROFILE_KEY: &str = "r2e.profile";
+
+/// Environment variable selecting the active application profile.
+pub(crate) const PROFILE_ENV: &str = "R2E_PROFILE";
+
+/// Fallback profile name when no profile is forced, set via env, or in config.
+pub(crate) const DEFAULT_PROFILE: &str = "default";
+
+/// Resolve the active profile: forced (`with_profile`) > `R2E_PROFILE` env >
+/// `r2e.profile` config > `"default"`.
+pub(crate) fn resolve_profile(forced: Option<&str>, config: Option<&R2eConfig>) -> String {
+    forced
+        .map(str::to_string)
+        .or_else(|| std::env::var(PROFILE_ENV).ok())
+        .or_else(|| config.and_then(|c| c.try_get::<String>(PROFILE_KEY)))
+        .unwrap_or_else(|| DEFAULT_PROFILE.to_string())
+}
+
 /// How a bean/producer/controller consumes one of its declared config keys.
 ///
 /// R2E has exactly **two freshness modes** for configuration, and this enum is
@@ -297,17 +316,17 @@ impl R2eConfig {
         // 3. Overlay the profile-specific file.
         let resolved_profile = profile
             .map(str::to_string)
-            .or_else(|| std::env::var("R2E_PROFILE").ok())
-            .or_else(|| match flat.values.get("r2e.profile") {
+            .or_else(|| std::env::var(PROFILE_ENV).ok())
+            .or_else(|| match flat.values.get(PROFILE_KEY) {
                 Some(ConfigValue::String(s)) => Some(s.clone()),
                 _ => None,
             });
         if let Some(p) = resolved_profile {
-            if p != "default" {
+            if p != DEFAULT_PROFILE {
                 loader::load_yaml_file(&profile_file_for(file, &p), &mut flat)?;
             }
             flat.values
-                .insert("r2e.profile".to_string(), ConfigValue::String(p));
+                .insert(PROFILE_KEY.to_string(), ConfigValue::String(p));
         }
         let loader::Flat { mut values, paths } = flat;
 

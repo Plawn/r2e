@@ -468,3 +468,37 @@ async fn live_broker_request_reply_roundtrip() {
         .await
         .unwrap();
 }
+
+
+// ── Error classification ─────────────────────────────────────────────
+
+#[test]
+fn classifies_connection_and_transport_variants() {
+    use iggy::prelude::IggyError;
+    use r2e_events::EventBusError;
+    use r2e_events_iggy::map_iggy_error;
+
+    for error in [
+        IggyError::ConnectionClosed,
+        IggyError::WebSocketReceiveError,
+        IggyError::TaskTimeout,
+        IggyError::IoError("socket closed".to_string()),
+    ] {
+        assert!(matches!(
+            map_iggy_error(error),
+            EventBusError::Connection(_)
+        ));
+    }
+}
+
+#[test]
+fn configuration_errors_are_not_connection_errors() {
+    use iggy::prelude::IggyError;
+    use r2e_events::EventBusError;
+    use r2e_events_iggy::map_iggy_error;
+
+    assert!(matches!(
+        map_iggy_error(IggyError::InvalidServerAddress),
+        EventBusError::Other(_)
+    ));
+}

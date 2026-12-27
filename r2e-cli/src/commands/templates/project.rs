@@ -1,9 +1,5 @@
+use super::super::add::{GRPC_BUILD_DEP_VERSION, R2E_DEP_VERSION, TEST_DEP_VERSION};
 use super::super::new_project::{DbKind, ProjectOptions};
-
-/// Source for the `r2e` / `r2e-test` crates. R2E is not published to crates.io
-/// yet, so scaffolded projects depend on the GitHub repository directly.
-/// Switch these to `version = "x.y"` once the crates are published.
-const R2E_GIT: &str = "https://github.com/Plawn/r2e";
 
 /// Rust identifier for the crate (Cargo maps `-` to `_` in target names).
 fn crate_ident(name: &str) -> String {
@@ -28,11 +24,17 @@ pub fn cargo_toml(opts: &ProjectOptions) -> String {
     if opts.events {
         r2e_features.push("events");
     }
+    if opts.metrics {
+        r2e_features.push("prometheus");
+    }
     if opts.scheduler {
         r2e_features.push("scheduler");
     }
-    if opts.db.is_some() {
-        r2e_features.push("data");
+    match &opts.db {
+        Some(DbKind::Sqlite) => r2e_features.push("sqlx-sqlite"),
+        Some(DbKind::Postgres) => r2e_features.push("sqlx-postgres"),
+        Some(DbKind::Mysql) => r2e_features.push("sqlx-mysql"),
+        None => {}
     }
     if opts.grpc {
         r2e_features.push("grpc");
@@ -87,7 +89,7 @@ prost = "~0.14""#
         format!(
             r#"
 [build-dependencies]
-r2e-grpc-build = {{ git = "{R2E_GIT}" }}
+r2e-grpc-build = "{GRPC_BUILD_DEP_VERSION}"
 "#
         )
     } else {
@@ -106,14 +108,14 @@ edition = "2024"
 dev-reload = ["r2e/dev-reload"]
 
 [dependencies]
-r2e = {{ git = "{R2E_GIT}"{features_str} }}
+r2e = {{ version = "{R2E_DEP_VERSION}"{features_str} }}
 serde = {{ version = "1", features = ["derive"] }}
 serde_json = "1"
 tracing = "0.1"
 tracing-subscriber = {{ version = "0.3", features = ["env-filter"] }}{db_dep}{openapi_dep}{grpc_deps}
 
 [dev-dependencies]
-r2e-test = {{ git = "{R2E_GIT}" }}
+r2e-test = "{TEST_DEP_VERSION}"
 {grpc_build_deps}"#
     )
 }
@@ -159,6 +161,9 @@ pub fn app_rs(opts: &ProjectOptions) -> String {
 
     if opts.openapi {
         imports.push_str("use r2e::r2e_openapi::OpenApiPlugin;\n");
+    }
+    if opts.metrics {
+        imports.push_str("use r2e::r2e_prometheus::Prometheus;\n");
     }
     if opts.scheduler {
         imports.push_str("use r2e::r2e_scheduler::Scheduler;\n");
@@ -264,6 +269,9 @@ async fn jwt_validator(
     if opts.openapi {
         // Reads the `openapi:` section of application.yaml.
         lines.push("            .plugin(OpenApiPlugin::default())".to_string());
+    }
+    if opts.metrics {
+        lines.push("            .plugin(Prometheus::new())".to_string());
     }
 
     lines.push("            .try_build_state()".to_string());

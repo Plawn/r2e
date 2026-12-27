@@ -1,0 +1,22 @@
+[package]
+name = "r2e-data"
+version = "0.1.0"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+authors.workspace = true
+keywords = ["database", "datasource", "transaction"]
+categories = ["database"]
+description = "Shared datasource configuration, tag markers, and rotating pool primitives for R2E data backends"
+
+[features]
+default = []
+# Shared per-tenant DSN lookup contract for `r2e-data-sqlx` and `r2e-data-diesel`.
+tenant = ["dep:r2e-tenant"]
+
+[dependencies]
+arc-swap = "1"
+r2e-core = { workspace = true }
+r2e-tenant = { workspace = true, optional = true }

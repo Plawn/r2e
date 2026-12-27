@@ -9,15 +9,11 @@
 //! (Quarkus: `@TestTransaction`).
 
 use std::collections::HashSet;
-use std::marker::PhantomData;
-use std::sync::{Arc, Mutex};
 
-use arc_swap::ArcSwap;
 use r2e_core::{LiveConfigRegistry, R2eConfig};
 use sqlx::pool::PoolOptions;
 use sqlx::{Connection, Database, Error, Pool};
 
-use crate::pool::{Inner, PoolGeneration};
 use crate::{DataSourceTag, DbPool};
 
 /// Pool options for a rollback-only pool: a single connection, never recycled,
@@ -97,27 +93,11 @@ impl<DB: Database, Tag: DataSourceTag> DbPool<DB, Tag> {
     /// The pool never rotates: there is no live URL behind it.
     pub async fn rollback_only(url: impl Into<String>) -> Result<Self, Error> {
         let url = url.into();
-        let options = rollback_only_options::<DB>();
-        let pool = options.clone().connect(&url).await?;
-
         // The facade wants a live URL; this one never changes.
         let key = format!("{}.url", Tag::CONFIG_PREFIX);
         let mut config = R2eConfig::empty();
         config.set(&key, url.as_str().into());
         let live_url = LiveConfigRegistry::from_config(&config, HashSet::new()).live_config(&key);
-
-        Ok(Self {
-            inner: Arc::new(Inner {
-                current: ArcSwap::from_pointee(PoolGeneration {
-                    pool,
-                    generation: 0,
-                    url,
-                }),
-                options,
-                url: live_url,
-                last_error: Mutex::new(None),
-            }),
-            tag: PhantomData,
-        })
+        Self::connect_with(rollback_only_options::<DB>(), live_url).await
     }
 }

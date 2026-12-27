@@ -1,15 +1,13 @@
 use std::fmt;
 use std::marker::PhantomData;
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
-use arc_swap::ArcSwap;
 use diesel::r2d2::{ConnectionManager, Pool, R2D2Connection};
 use diesel::Connection;
 use r2e_core::config::LiveConfig;
 use r2e_core::rt::CancelToken;
 use r2e_core::{BeanContext, ServiceComponent};
-
-use crate::datasource::{DataSourceTag, DefaultDataSource};
+use r2e_data::{DataSourceTag, DefaultDataSource, RotatingPoolCore};
 
 /// Error building or rotating a Diesel [`DbPool`].
 #[derive(Debug, Clone)]
@@ -60,33 +58,12 @@ where
     }
 }
 
-/// The active pool together with the generation it was published under.
-///
-/// Pool and generation live in a single `ArcSwap` cell so that readers can
-/// never observe a torn pair: taking the generation and the pool as two
-/// separate atomic reads let a rotation slip in between and label a
-/// transaction with a generation it did not run on.
-///
-/// The URL rides along for the same reason: it is what the generation was built
-/// from, so keeping it in the cell makes "are we already on this URL?" a
-/// lock-free read of the very snapshot it describes.
-struct PoolGeneration<Conn>
-where
-    Conn: Connection + R2D2Connection + 'static,
-{
-    pool: Pool<ConnectionManager<Conn>>,
-    generation: u64,
-    url: String,
-}
-
 struct Inner<Conn>
 where
     Conn: Connection + R2D2Connection + 'static,
 {
-    current: ArcSwap<PoolGeneration<Conn>>,
+    core: RotatingPoolCore<Pool<ConnectionManager<Conn>>>,
     factory: PoolFactory<Conn>,
-    url: LiveConfig<String>,
-    last_error: Mutex<Option<String>>,
 }
 
 impl<Conn, Tag> DbPool<Conn, Tag>
@@ -108,14 +85,8 @@ where
         let current = build_pool(&factory, initial_url.clone()).await?;
         Ok(Self {
             inner: Arc::new(Inner {
-                current: ArcSwap::from_pointee(PoolGeneration {
-                    pool: current,
-                    generation: 0,
-                    url: initial_url,
-                }),
+                core: RotatingPoolCore::new(current, initial_url, url),
                 factory,
-                url,
-                last_error: Mutex::new(None),
             }),
             tag: PhantomData,
         })
@@ -125,10 +96,7 @@ where
     /// consistent pair.
     #[must_use]
     pub fn snapshot(&self) -> (Pool<ConnectionManager<Conn>>, u64) {
-        // Lock-free atomic load; the `Pool` is itself an `Arc` handle, so this
-        // is a cheap refcount bump on the per-request path.
-        let current = self.inner.current.load();
-        (current.pool.clone(), current.generation)
+        self.inner.core.snapshot()
     }
 
     /// Clone the currently active r2d2 pool.
@@ -137,19 +105,19 @@ where
     /// and the generation separately can straddle a rotation.
     #[must_use]
     pub fn current(&self) -> Pool<ConnectionManager<Conn>> {
-        self.inner.current.load().pool.clone()
+        self.inner.core.current()
     }
 
     /// Current pool generation. Incremented after each successful rotation.
     #[must_use]
     pub fn generation(&self) -> u64 {
-        self.inner.current.load().generation
+        self.inner.core.generation()
     }
 
     /// Last rotation error, if any.
     #[must_use]
     pub fn last_error(&self) -> Option<String> {
-        self.inner.last_error.lock().unwrap().clone()
+        self.inner.core.last_error()
     }
 
     /// Rotate to `url` now, bypassing the live-config watch loop.
@@ -162,33 +130,17 @@ where
     }
 
     async fn rotate_to_url(&self, url: String) -> Result<(), PoolError> {
-        if self.inner.current.load().url == url {
+        if self.inner.core.is_on_url(&url) {
             return Ok(());
         }
         let new_pool = build_pool(&self.inner.factory, url.clone()).await?;
-
         // Replacing the snapshot drops our handle to the old pool; any handle
         // handed out by `current()`/`snapshot()` and any in-flight
         // `PooledConnection` keeps the underlying r2d2 pool alive on its own,
         // so there is nothing to close and no closed-pool window to retry
         // around (unlike SQLx, whose rotation closes the old pool).
-        //
-        // `rcu` derives the next generation from the snapshot it replaces, so
-        // the counter can never drift from the pool it labels even if two
-        // rotations ever raced.
-        self.inner.current.rcu(|current| {
-            Arc::new(PoolGeneration {
-                pool: new_pool.clone(),
-                generation: current.generation + 1,
-                url: url.clone(),
-            })
-        });
-        *self.inner.last_error.lock().unwrap() = None;
+        let _old = self.inner.core.publish(new_pool, url);
         Ok(())
-    }
-
-    fn record_error(&self, error: impl ToString) {
-        *self.inner.last_error.lock().unwrap() = Some(error.to_string());
     }
 }
 
@@ -217,25 +169,14 @@ where
     }
 
     async fn start(self, shutdown: CancelToken) {
-        let this = &self;
-        this.inner
-            .url
-            .subscribe()
-            .drive(shutdown, move |url| async move {
-                match url {
-                    Ok(url) => {
-                        if let Err(error) = this.rotate_to_url(url).await {
-                            this.record_error(error);
-                        }
-                    }
-                    Err(error) => this.record_error(error),
-                }
-            })
+        self.inner
+            .core
+            .drive_rotation(shutdown, |url| self.rotate_to_url(url))
             .await;
     }
 }
 
-fn default_factory<Conn>() -> PoolFactory<Conn>
+pub(crate) fn default_factory<Conn>() -> PoolFactory<Conn>
 where
     Conn: Connection + R2D2Connection + Send + 'static,
 {

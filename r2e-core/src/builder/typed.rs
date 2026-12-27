@@ -409,7 +409,11 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
     pub(crate) fn try_spawn_service_impl<C: ServiceComponent>(
         self,
     ) -> Result<Self, crate::config::ConfigValidationError> {
-        if let Some(config) = &self.shared.config {
+        let effective_config = self
+            .bean_context
+            .try_get::<crate::config::R2eConfig>()
+            .or_else(|| self.shared.config.clone());
+        if let Some(config) = &effective_config {
             let mut errors = crate::config::validate_declared_keys(
                 std::any::type_name::<C>(),
                 &C::config_keys(),
@@ -425,26 +429,14 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
         }
         let service = C::from_context(&self.bean_context);
         let name = std::any::type_name::<C>();
-        let gate = C::enabled_gate();
-        // The global `services.enabled` switch, captured from the same config
-        // the service was validated against.
+        // The global `services.enabled` switch, read from the resolved
+        // `R2eConfig` bean (falling back to the builder snapshot for
+        // `with_state()`), matching `register_service_source`.
         let globally_enabled =
-            crate::runtime::service::services_enabled(self.shared.config.as_ref());
+            crate::beans::service::services_enabled(effective_config.as_ref());
         let stop = crate::runtime::service::StopSpec::of::<C>();
-        Ok(self.register_service(name, stop, move |token| async move {
-            // Both gates are read at spawn time, on the constructed instance:
-            // everything above (registration, `from_context`, config
-            // validation) has already happened unconditionally, exactly as it
-            // does for an enabled service.
-            if !globally_enabled {
-                crate::runtime::service::log_services_globally_disabled();
-                return;
-            }
-            if !service.enabled() {
-                crate::runtime::service::log_service_disabled(name, gate);
-                return;
-            }
-            service.start(token).await;
+        Ok(self.register_service(name, stop, move |token| {
+            crate::beans::service::run_service_gated(service, globally_enabled, token)
         }))
     }
 
@@ -858,27 +850,14 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
         self,
     ) -> Result<crate::http::Routes, crate::beans::BootError> {
         let built = self.build_inner();
-        // Controller `#[post_construct]` runs before consumers (mirroring bean
-        // post_construct at `build_state`, which runs before subscribers).
-        for pc in built.post_construct_registrations {
-            pc.await.map_err(|e| -> crate::beans::BootError {
-                format!("Controller #[post_construct] hook failed: {e}").into()
-            })?;
-        }
-        for reg in built.consumer_registrations {
-            reg(built.state.clone()).await;
-        }
-        // `#[on_start]` hooks DO run here (unlike `#[pre_destroy]`, which has no
-        // shutdown to fire on): the graph and every controller core exist, which
-        // is exactly the contract. `start_in_process` (what `TestApp::boot`
-        // boots through) runs the same hooks in the same order, so tests
-        // observe production startup behaviour either way. An `Err` aborts the
-        // boot, like the controller `#[post_construct]` above.
-        for (_, hook) in sort_on_start(built.on_start_hooks) {
-            hook().await.map_err(|e| -> crate::beans::BootError {
-                format!("#[on_start] hook failed: {e}").into()
-            })?;
-        }
+        super::lifecycle::run_core_startup(
+            &built.state,
+            built.post_construct_registrations,
+            built.consumer_registrations,
+            built.on_start_hooks,
+        )
+        .await
+        .map_err(super::lifecycle::CoreStartupError::into_boot_error)?;
         // This entry point has no builder `on_start` closures, but it DID run
         // the `#[on_start]` hooks — including `#[on_start(once)]` ones — so the
         // once-flag is consumed here too.
@@ -927,20 +906,7 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
                 // A plugin router with a fallback (the SPA shell) against one
                 // the application (or another plugin) registered: say which,
                 // instead of letting the backend panic on the merge.
-                if r.has_custom_fallback() {
-                    if app.has_custom_fallback() {
-                        let first = self
-                            .shared
-                            .fallback_origin
-                            .as_ref()
-                            .map_or("a router registered by a plugin", |o| o.label());
-                        panic!(
-                            "{}",
-                            super::two_fallbacks_message(first, "a router registered by a plugin")
-                        );
-                    }
-                    self.shared.fallback_origin = Some(super::FallbackOrigin::plugin());
-                }
+                self.shared.claim_fallback(&r, super::FallbackOrigin::plugin);
                 app = app.merge(r);
             }
         }
@@ -1113,7 +1079,7 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
             })?;
             let host = config
                 .try_get::<String>("server.host")
-                .unwrap_or_else(|| "0.0.0.0".into());
+                .unwrap_or_else(|| DEFAULT_SERVER_HOST.into());
             let addr_str = format!("{host}:{port}");
             let bind_addr: std::net::SocketAddr = addr_str.parse().ok().or_else(|| {
                 tracing::error!(addr = %addr_str, "Invalid QUIC bind address");
@@ -1251,15 +1217,20 @@ impl<T: Clone + Send + Sync + 'static> AppBuilder<T> {
             Some(config) => {
                 let host = config
                     .get::<String>("server.host")
-                    .unwrap_or_else(|_| "0.0.0.0".into());
-                let port = config.get::<u16>("server.port").unwrap_or(3000);
+                    .unwrap_or_else(|_| DEFAULT_SERVER_HOST.into());
+                let port = config
+                    .get::<u16>("server.port")
+                    .unwrap_or(DEFAULT_SERVER_PORT);
                 format!("{host}:{port}")
             }
-            None => "0.0.0.0:3000".into(),
+            None => format!("{DEFAULT_SERVER_HOST}:{DEFAULT_SERVER_PORT}"),
         };
         self.prepare(&addr).run().await
     }
 }
+
+const DEFAULT_SERVER_HOST: &str = "0.0.0.0";
+const DEFAULT_SERVER_PORT: u16 = 3000;
 
 /// Output of [`AppBuilder::build_inner`]: the assembled router plus everything
 /// the serving layer needs (hooks, state, plugin data).

@@ -50,6 +50,10 @@ impl SharedIdentity {
         &self.name
     }
 
+    pub(crate) fn fingerprint(&self) -> &str {
+        &self.fingerprint
+    }
+
     /// Add the labels used for reuse matching, Ryuk, and fallback cleanup.
     pub(crate) fn label<I: Image>(&self, request: ContainerRequest<I>) -> ContainerRequest<I> {
         managed_labels(request, &self.service, &self.fingerprint, "shared")
@@ -291,8 +295,30 @@ fn unix_now() -> i64 {
         .unwrap_or(0)
 }
 
-fn fingerprint(value: &str) -> String {
+pub(crate) fn fingerprint(value: &str) -> String {
     format!("{:016x}", fnv1a(FNV_OFFSET, value.as_bytes()))
+}
+
+/// Send an HTTP request with a 10s timeout, asserting a 2xx response and
+/// returning the body text. Shared by HTTP-managed dev services (`openfga`,
+/// `keycloak`).
+#[cfg(any(feature = "openfga", feature = "keycloak"))]
+pub(crate) async fn send_checked_post(
+    what: &str,
+    url: &str,
+    request: reqwest::RequestBuilder,
+) -> String {
+    let response = request
+        .timeout(Duration::from_secs(10))
+        .send()
+        .await
+        .unwrap_or_else(|e| panic!("{what} to {url} failed: {e}"));
+    let status = response.status();
+    let text = response.text().await.unwrap_or_default();
+    if !status.is_success() {
+        panic!("{what} to {url} returned {status}: {text}");
+    }
+    text
 }
 
 /// The FNV-1a starting state, exposed so a digest can be folded in several
@@ -305,27 +331,4 @@ pub(crate) fn fnv1a(mut hash: u64, bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x100000001b3);
     }
     hash
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn identity_is_stable_and_configuration_sensitive() {
-        let first = SharedIdentity::new("postgres", "postgres:16-alpine;port=5432");
-        let again = SharedIdentity::new("postgres", "postgres:16-alpine;port=5432");
-        let changed = SharedIdentity::new("postgres", "postgres:17-alpine;port=5432");
-
-        assert_eq!(first.name, again.name);
-        assert_eq!(first.fingerprint, again.fingerprint);
-        assert_ne!(first.name, changed.name);
-        assert!(first.name.contains("-postgres-"));
-    }
-
-    #[test]
-    fn fingerprints_are_stable() {
-        assert_eq!(fingerprint("r2e"), fingerprint("r2e"));
-        assert_ne!(fingerprint("r2e"), fingerprint("other"));
-    }
 }

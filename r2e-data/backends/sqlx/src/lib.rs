@@ -43,11 +43,12 @@ mod rollback;
 mod tenant;
 mod tx;
 
-pub use datasource::{DataSourceConfig, DataSourceTag, DefaultDataSource, SqlxDataSource};
+pub use datasource::SqlxDataSource;
 pub use health::DataSourceHealth;
 pub use pool::DbPool;
 #[doc(hidden)]
 pub use pool::retry_on_pool_closed;
+pub use r2e_data::{datasource_tag, DataSourceConfig, DataSourceTag, DefaultDataSource};
 pub use rollback::rollback_only_pool;
 #[cfg(feature = "tenant")]
 pub use tenant::{PoolSource, TenantPool, TenantPools, TenantTx};

@@ -49,7 +49,11 @@ mod inner;
 mod request;
 
 pub use builder::KafkaEventBusBuilder;
+#[doc(hidden)]
+pub use builder::{topic_definition, REPLY_TOPIC_RETENTION_MS};
 pub use bus::KafkaEventBus;
+#[doc(hidden)]
+pub use bus::KafkaProgress;
 pub use config::{Acks, Compression, KafkaConfig, KafkaConfigBuilder, SecurityProtocol};
 pub use error::map_kafka_error;
 

@@ -35,15 +35,18 @@
 //! [`docs/book/src/testing`](https://github.com/plawn/r2e/tree/master/docs/book/src/testing)
 //! and the crate README.
 
-#[macro_use]
 mod app;
 mod boot;
+mod cookies;
 #[cfg(feature = "grpc")]
 mod grpc;
+mod json_path;
 mod jwt;
 mod multipart;
-mod resource;
 pub mod ordering;
+mod request;
+mod response;
+mod resource;
 mod server;
 mod session;
 mod shared_env;
@@ -52,14 +55,17 @@ pub mod suite;
 #[cfg(feature = "ws")]
 mod ws;
 
-pub use app::{
-    json_contains, resolve_path, tokenize_path, PathToken, SameSite, SetCookie, TestApp,
-    TestRequest, TestResponse, TENANT_CLAIM, TENANT_HEADER,
-};
+pub use app::TestApp;
+pub use cookies::{SameSite, SetCookie};
 #[cfg(feature = "grpc")]
 pub use grpc::GrpcTestChannel;
+pub use json_path::{json_contains, resolve_path, tokenize_path, PathToken};
 pub use jwt::{TestJwt, TokenBuilder};
+#[doc(hidden)]
+pub use multipart::MultipartForm;
+pub use request::{RequestBuilder, TestRequest, TENANT_CLAIM, TENANT_HEADER};
 pub use resource::{TestResource, TestResources};
+pub use response::TestResponse;
 pub use server::TestServer;
 pub use session::{SessionRequest, TestSession};
 pub use shared_env::{shared_env_runtime, SharedEnv, SharedEnvError, SharedEnvFuture};

@@ -41,18 +41,23 @@ impl Default for TenantedSettings {
 }
 
 impl TenantedSettings {
-    /// The settings a `tenancy.*` section asks for, before per-resource
-    /// overrides.
-    #[must_use]
-    pub fn from_config(config: &TenancyConfig) -> Self {
-        Self {
-            max_active: config.max_active(),
+    /// Fallible version of [`Self::from_config`] for plugin build paths.
+    pub(crate) fn try_from_config(config: &TenancyConfig) -> Result<Self, String> {
+        Ok(Self {
+            max_active: config.try_max_active()?,
             idle_ttl: config.idle_ttl(),
             create_timeout: config.create_timeout(),
             negative_ttl: config.negative_ttl(),
             max_negative: config.max_negative(),
-            statuses: config.statuses(),
-        }
+            statuses: config.try_statuses()?,
+        })
+    }
+
+    /// The settings a `tenancy.*` section asks for, before per-resource
+    /// overrides.
+    #[must_use]
+    pub fn from_config(config: &TenancyConfig) -> Self {
+        Self::try_from_config(config).unwrap_or_else(|e| panic!("{e}"))
     }
 
     /// How often the background sweep runs: a quarter of `idle-ttl`, clamped to

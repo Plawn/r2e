@@ -81,9 +81,10 @@ use diesel::r2d2::{ConnectionManager, Pool, R2D2Connection};
 use diesel::Connection;
 use r2e_core::type_list::{TCons, TNil};
 use r2e_core::{BeanLookup, HttpError, ManagedContext, ManagedErr};
+use r2e_data::tenant::DsnLookup;
 use r2e_tenant::{BoxError, BoxFuture, TenantContext, TenantId, TenantRouter, TenantSource};
 
-use crate::pool::PoolError;
+use crate::pool::{build_pool, default_factory, PoolError, PoolFactory};
 use crate::tx::{ManagedTx, TxSource};
 
 /// Every tenant's r2d2 [`Pool`], keyed by tenant — the bean the
@@ -161,11 +162,6 @@ where
     }
 }
 
-/// Builds one tenant's r2d2 pool from its DSN. Cloned into a blocking task on
-/// every creation, since r2d2's pool builder is blocking.
-type PoolFactory<Conn> =
-    Arc<dyn Fn(String) -> Result<Pool<ConnectionManager<Conn>>, PoolError> + Send + Sync>;
-
 /// A [`TenantSource`] that opens one r2d2 [`Pool`] per tenant from a DSN lookup.
 ///
 /// The lookup is the app's tenant directory — usually a query against a master
@@ -212,25 +208,6 @@ where
 {
     lookup: Arc<dyn DsnLookup>,
     factory: PoolFactory<Conn>,
-}
-
-/// The boxed DSN lookup behind a [`PoolSource`].
-///
-/// Boxed rather than a type parameter on purpose: `PerTenant::<T>::from::<Src>()`
-/// names the source **type**, and a closure type cannot be named — a generic
-/// `PoolSource<Conn, F>` would be unusable with the plugin.
-trait DsnLookup: Send + Sync + 'static {
-    fn dsn(&self, tenant: TenantId) -> BoxFuture<'static, Result<Option<String>, BoxError>>;
-}
-
-impl<F, Fut> DsnLookup for F
-where
-    F: Fn(TenantId) -> Fut + Send + Sync + 'static,
-    Fut: std::future::Future<Output = Result<Option<String>, BoxError>> + Send + 'static,
-{
-    fn dsn(&self, tenant: TenantId) -> BoxFuture<'static, Result<Option<String>, BoxError>> {
-        Box::pin(self(tenant))
-    }
 }
 
 impl<Conn> PoolSource<Conn>
@@ -334,28 +311,8 @@ where
             let Some(dsn) = self.lookup.dsn(tenant.clone()).await? else {
                 return Ok(None);
             };
-            // r2d2 builds pools by opening connections, which blocks — and the
-            // whole call is bounded by `tenancy.create-timeout`, so a tenant
-            // whose database is unreachable surfaces as 503/504 here instead of
-            // stalling the first query.
-            let factory = Arc::clone(&self.factory);
-            let pool = r2e_core::rt::spawn_blocking(move || factory(dsn))
-                .await
-                .map_err(|error| {
-                    Box::new(PoolError(format!("pool build task failed: {error}"))) as BoxError
-                })??;
+            let pool = build_pool(&self.factory, dsn).await?;
             Ok(Some(pool))
         })
     }
-}
-
-fn default_factory<Conn>() -> PoolFactory<Conn>
-where
-    Conn: Connection + R2D2Connection + Send + 'static,
-{
-    Arc::new(|dsn| {
-        Pool::builder()
-            .build(ConnectionManager::<Conn>::new(dsn))
-            .map_err(|error| PoolError(error.to_string()))
-    })
 }

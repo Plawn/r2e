@@ -263,7 +263,8 @@ pub fn run() -> Result<(), Box<dyn std::error::Error>> {
 
 /// Recognize both the canonical App-trait entrypoints and the lower-level
 /// builder terminals kept for custom applications.
-fn has_application_entrypoint(content: &str) -> bool {
+#[doc(hidden)]
+pub fn has_application_entrypoint(content: &str) -> bool {
     content.contains("app_main!(")
         || content.contains("launch!(")
         || content.contains(".serve(")
@@ -315,19 +316,5 @@ where
             println!("  {} {} — {}", "x".red(), name, msg.red());
             *issues += 1;
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::has_application_entrypoint;
-
-    #[test]
-    fn recognizes_supported_entrypoints() {
-        assert!(has_application_entrypoint("r2e::app_main!(MyApp);"));
-        assert!(has_application_entrypoint("r2e::launch!(MyApp).await?;"));
-        assert!(has_application_entrypoint("builder.serve(addr).await?;"));
-        assert!(has_application_entrypoint("builder.serve_auto().await?;"));
-        assert!(!has_application_entrypoint("fn main() {}"));
     }
 }

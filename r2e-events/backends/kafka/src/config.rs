@@ -162,13 +162,13 @@ impl KafkaConfig {
     }
 
     /// Build an rdkafka `ClientConfig` for the producer.
-    pub(crate) fn to_producer_client_config(&self) -> rdkafka::ClientConfig {
+    /// Base `ClientConfig` shared by producer, consumer, and admin clients:
+    /// `bootstrap.servers`, `security.protocol`, and optional SASL settings.
+    fn base_client_config(&self) -> rdkafka::ClientConfig {
         let mut config = rdkafka::ClientConfig::new();
         config
             .set("bootstrap.servers", &self.bootstrap_servers)
-            .set("security.protocol", self.security_protocol.as_str())
-            .set("compression.type", self.compression.as_str())
-            .set("acks", self.acks.as_str());
+            .set("security.protocol", self.security_protocol.as_str());
 
         if let Some(ref mechanism) = self.sasl_mechanism {
             config.set("sasl.mechanism", mechanism);
@@ -179,6 +179,20 @@ impl KafkaConfig {
         if let Some(ref password) = self.sasl_password {
             config.set("sasl.password", password);
         }
+        config
+    }
+
+    fn apply_overrides(&self, config: &mut rdkafka::ClientConfig) {
+        for (k, v) in &self.overrides {
+            config.set(k, v);
+        }
+    }
+
+    pub(crate) fn to_producer_client_config(&self) -> rdkafka::ClientConfig {
+        let mut config = self.base_client_config();
+        config
+            .set("compression.type", self.compression.as_str())
+            .set("acks", self.acks.as_str());
 
         if let Some(linger) = self.linger_ms {
             config.set("linger.ms", linger.to_string());
@@ -200,59 +214,28 @@ impl KafkaConfig {
         }
 
         // Overrides applied last so users retain final precedence.
-        for (k, v) in &self.overrides {
-            config.set(k, v);
-        }
-
+        self.apply_overrides(&mut config);
         config
     }
 
     /// Build an rdkafka `ClientConfig` for the consumer.
-    pub(crate) fn to_consumer_client_config(&self) -> rdkafka::ClientConfig {
-        let mut config = rdkafka::ClientConfig::new();
+    #[doc(hidden)]
+    pub fn to_consumer_client_config(&self) -> rdkafka::ClientConfig {
+        let mut config = self.base_client_config();
+        let auto_commit = if self.enable_auto_commit {
+            "true"
+        } else {
+            "false"
+        };
         config
-            .set("bootstrap.servers", &self.bootstrap_servers)
             .set("group.id", &self.group_id)
-            .set("security.protocol", self.security_protocol.as_str())
-            .set("session.timeout.ms", self.session_timeout_ms.to_string())
-            .set(
-                "enable.auto.commit",
-                if self.enable_auto_commit {
-                    "true"
-                } else {
-                    "false"
-                },
-            )
-            // At-least-once delivery: librdkafka periodically (auto)commits only
-            // offsets we explicitly store via `store_offset` after local handlers
-            // ack. Disabling automatic offset storage prevents committing an
-            // offset at receive time, before its handlers have run.
-            .set("enable.auto.offset.store", "false");
+            .set("session.timeout.ms", self.session_timeout_ms.to_string());
 
-        if let Some(ref mechanism) = self.sasl_mechanism {
-            config.set("sasl.mechanism", mechanism);
-        }
-        if let Some(ref username) = self.sasl_username {
-            config.set("sasl.username", username);
-        }
-        if let Some(ref password) = self.sasl_password {
-            config.set("sasl.password", password);
-        }
-
-        // Overrides apply to tunables, but the two offset-management settings
-        // below are semantic invariants of the at-least-once implementation.
-        for (k, v) in &self.overrides {
-            config.set(k, v);
-        }
+        // Overrides apply to tunables, then the two offset-management settings
+        // below are enforced as semantic invariants of at-least-once delivery.
+        self.apply_overrides(&mut config);
         config
-            .set(
-                "enable.auto.commit",
-                if self.enable_auto_commit {
-                    "true"
-                } else {
-                    "false"
-                },
-            )
+            .set("enable.auto.commit", auto_commit)
             .set("enable.auto.offset.store", "false");
 
         config
@@ -260,25 +243,8 @@ impl KafkaConfig {
 
     /// Build an rdkafka `ClientConfig` for the admin client.
     pub(crate) fn to_admin_client_config(&self) -> rdkafka::ClientConfig {
-        let mut config = rdkafka::ClientConfig::new();
-        config
-            .set("bootstrap.servers", &self.bootstrap_servers)
-            .set("security.protocol", self.security_protocol.as_str());
-
-        if let Some(ref mechanism) = self.sasl_mechanism {
-            config.set("sasl.mechanism", mechanism);
-        }
-        if let Some(ref username) = self.sasl_username {
-            config.set("sasl.username", username);
-        }
-        if let Some(ref password) = self.sasl_password {
-            config.set("sasl.password", password);
-        }
-
-        for (k, v) in &self.overrides {
-            config.set(k, v);
-        }
-
+        let mut config = self.base_client_config();
+        self.apply_overrides(&mut config);
         config
     }
 }
@@ -402,23 +368,5 @@ impl KafkaConfigBuilder {
 
     pub fn build(self) -> KafkaConfig {
         self.config
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn offset_semantics_cannot_be_overridden() {
-        let config = KafkaConfig::builder()
-            .enable_auto_commit(false)
-            .override_config("enable.auto.commit", "true")
-            .override_config("enable.auto.offset.store", "true")
-            .build()
-            .to_consumer_client_config();
-
-        assert_eq!(config.get("enable.auto.commit"), Some("false"));
-        assert_eq!(config.get("enable.auto.offset.store"), Some("false"));
     }
 }

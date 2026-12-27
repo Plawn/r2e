@@ -58,22 +58,24 @@ mod sealed {
 /// Looks for the `authorization` metadata key with a `Bearer ` prefix,
 /// then validates the token using the provided `JwtClaimsValidator`.
 ///
-/// Returns the validated [`StandardClaims`], or a `Status::unauthenticated`
-/// error carrying the RFC 6750 challenge as `www-authenticate` metadata —
-/// bare `Bearer` when the call presented no bearer token,
-/// `Bearer error="invalid_token"` when the validator refused one.
+/// Returns the validated [`StandardClaims`], or a gRPC `Status` projected from
+/// the validator's rejection (carrying the RFC 6750 challenge as
+/// `www-authenticate` metadata — bare `Bearer` when the call presented no
+/// bearer token, `Bearer error="invalid_token"` when a token was refused, or
+/// `Status::unavailable` when an upstream JWKS fetch failed).
 pub async fn extract_jwt_claims_from_metadata<V: JwtClaimsValidatorLike>(
     metadata: &MetadataMap,
     validator: &V,
 ) -> Result<StandardClaims, Status> {
     let token = extract_bearer_token(metadata)?;
     validator.validate(token).await.map_err(|e| {
+        if let Ok(status) = e.downcast::<Status>() {
+            return *status;
+        }
+        tracing::debug!("gRPC JWT validation failed");
         rejection_to_status(
-            Rejection::new(
-                RejectionKind::Unauthenticated,
-                format!("JWT validation failed: {e}"),
-            )
-            .header(WWW_AUTHENTICATE, HeaderValue::from_static(INVALID_TOKEN_CHALLENGE)),
+            Rejection::new(RejectionKind::Unauthenticated, "JWT validation failed")
+                .header(WWW_AUTHENTICATE, HeaderValue::from_static(INVALID_TOKEN_CHALLENGE)),
         )
     })
 }
@@ -95,7 +97,8 @@ fn unauthenticated(message: &'static str) -> Rejection {
 /// [`Rejection`] (`Unauthenticated` kind, with a `WWW-Authenticate: Bearer`
 /// header) — the form a hand-written extractor over a [`MetadataMap`] uses.
 ///
-/// Returns the token without the `Bearer ` prefix.
+/// Matches the `Bearer` scheme case-insensitively (RFC 9110 §11.1) and trims
+/// surrounding whitespace, matching `r2e_security::extractor::extract_bearer_token`.
 pub fn bearer_token(metadata: &MetadataMap) -> Result<&str, Rejection> {
     let auth_header = metadata
         .get("authorization")
@@ -105,10 +108,13 @@ pub fn bearer_token(metadata: &MetadataMap) -> Result<&str, Rejection> {
         .to_str()
         .map_err(|_| unauthenticated("Invalid authorization metadata encoding"))?;
 
-    auth_str
-        .strip_prefix("Bearer ")
-        .or_else(|| auth_str.strip_prefix("bearer "))
-        .ok_or_else(|| unauthenticated("Authorization must use Bearer scheme"))
+    let (scheme, token) = auth_str
+        .split_once(' ')
+        .ok_or_else(|| unauthenticated("Authorization must use Bearer scheme"))?;
+    if !scheme.eq_ignore_ascii_case("Bearer") {
+        return Err(unauthenticated("Authorization must use Bearer scheme"));
+    }
+    Ok(token.trim())
 }
 
 /// Extract the bearer token string from gRPC metadata.

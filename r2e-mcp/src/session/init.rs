@@ -8,8 +8,7 @@ use r2e_core::http::Parts;
 use super::id::SessionId;
 use crate::auth::McpPrincipal;
 use crate::error::McpError;
-use crate::identity::caller_in;
-use crate::route::{identity_in, PromptRoute, ResourceRoute, ToolRoute};
+use crate::route::{PromptRoute, ResourceRoute, ToolRoute};
 
 /// A batch of session changes, applied atomically (all or nothing).
 ///
@@ -80,6 +79,10 @@ pub struct SessionInit {
 }
 
 impl SessionInit {
+    fn req(&self) -> super::access::RequestView<'_> {
+        super::access::RequestView(self.parts.as_deref())
+    }
+
     /// The transport session id, when already known — see [`SessionId`]
     /// for why it is `None` while the `initialize` handshake runs.
     pub fn session_id(&self) -> Option<&SessionId> {
@@ -88,51 +91,47 @@ impl SessionInit {
 
     /// The authenticated MCP caller, when `mcp.auth` is on.
     pub fn principal(&self) -> Option<&McpPrincipal> {
-        self.extension_ref::<McpPrincipal>()
+        self.req().principal()
     }
 
     /// The caller's subject (`sub` claim), when authenticated — by the
     /// `mcp.auth` principal or a service's struct-level identity.
     pub fn subject(&self) -> Option<&str> {
-        caller_in(self.parts.as_deref()).map(|c| c.sub)
+        self.req().subject()
     }
 
     /// Whether the authenticated caller holds `role` (the `mcp.auth`
     /// principal's roles, or a service's struct-level
     /// [`RoleBasedIdentity`](r2e_security::RoleBasedIdentity)).
     pub fn has_role(&self, role: &str) -> bool {
-        caller_in(self.parts.as_deref()).is_some_and(|c| c.has_role(role))
+        self.req().has_role(role)
     }
 
     /// Whether the caller's token carries `scope`.
     pub fn has_scope(&self, scope: &str) -> bool {
-        self.principal().is_some_and(|p| p.has_scope(scope))
+        self.req().has_scope(scope)
     }
 
     /// Resolve a request-scoped identity — same semantics as
     /// [`ToolCall::identity`](crate::ToolCall::identity).
     pub fn identity<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
-        identity_in(self.parts.as_deref())
+        self.req().identity()
     }
 
     /// A request extension: inserted by an HTTP layer, or attached to a
     /// loopback session at connect (`McpLoopback::session(..).extension(..)`).
     pub fn extension<T: Clone + Send + Sync + 'static>(&self) -> Option<T> {
-        self.extension_ref::<T>().cloned()
-    }
-
-    fn extension_ref<T: Send + Sync + 'static>(&self) -> Option<&T> {
-        self.parts.as_ref()?.extensions.get::<T>()
+        self.req().extension::<T>().cloned()
     }
 
     /// A request header value (UTF-8 only).
     pub fn header(&self, name: &str) -> Option<&str> {
-        self.parts.as_ref()?.headers.get(name)?.to_str().ok()
+        self.req().header(name)
     }
 
     /// The HTTP request head of the session's first request.
     pub fn parts(&self) -> Option<&Parts> {
-        self.parts.as_deref()
+        self.req().parts()
     }
 
     /// Whether this is a real MCP session. `false` for sessionless clients

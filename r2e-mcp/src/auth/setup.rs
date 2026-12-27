@@ -31,7 +31,6 @@ use super::opaque::{
 use super::shim::{shim_routes, AuthorizeShim, ShimState, AUTHORIZE_PATH};
 use super::validator::{McpTokenValidator, ScopePolicy};
 use super::wellknown::{prm_json, prm_routes};
-use crate::session::SessionBindings;
 
 /// Everything the plugin's `build` knows that the auth assembly needs.
 pub(crate) struct AuthInputs<'a> {
@@ -50,9 +49,6 @@ pub(crate) struct AuthInputs<'a> {
     pub allowed_origins: &'a [String],
     /// `McpServer::with_token_validator` override.
     pub validator_override: Option<McpTokenValidator>,
-    /// Session id → session, shared with the identity layer (whichever of
-    /// the two learns the subject binds the session).
-    pub bindings: SessionBindings,
 }
 
 /// What [`build_auth`] hands back to the plugin.
@@ -276,7 +272,6 @@ fn build_basic_only(inputs: &AuthInputs<'_>, basic: BasicCredentials) -> AuthArt
     });
     let layer = McpAuthLayer::new(AuthState {
         authorizer: authorizer.clone(),
-        bindings: inputs.bindings.clone(),
     });
     AuthArtifacts {
         challenges,
@@ -356,13 +351,8 @@ pub(crate) async fn build_auth(inputs: AuthInputs<'_>) -> Result<AuthArtifacts, 
     // NOTE: the issuer is kept EXACTLY as configured (Auth0 issuers carry a
     // trailing slash that must survive into the `iss` claim check); only
     // discovery comparisons normalise it.
-    if !issuer.starts_with("https://") && !allow_insecure {
-        return Err(format!(
-            "mcp.auth.issuer `{issuer}` is not https — a plaintext issuer lets a \
-             network MITM substitute signing keys. Set `mcp.auth.allow-insecure: true` \
-             for local development only"
-        )
-        .into());
+    if !allow_insecure {
+        validate_endpoint_url("issuer", Some(&issuer), false)?;
     }
 
     for (key, value) in [
@@ -588,7 +578,6 @@ pub(crate) async fn build_auth(inputs: AuthInputs<'_>) -> Result<AuthArtifacts, 
     });
     let layer = McpAuthLayer::new(AuthState {
         authorizer: authorizer.clone(),
-        bindings: inputs.bindings.clone(),
     });
 
     // ── Well-known routes (PRM + optional DCR shim) ─────────────────────────

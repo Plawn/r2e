@@ -145,3 +145,13 @@ fn doctor_missing_entrypoint() {
 
     assert!(doctor::run().is_ok());
 }
+
+
+#[test]
+fn recognizes_supported_entrypoints() {
+    assert!(doctor::has_application_entrypoint("r2e::app_main!(MyApp);"));
+    assert!(doctor::has_application_entrypoint("r2e::launch!(MyApp).await?;"));
+    assert!(doctor::has_application_entrypoint("builder.serve(addr).await?;"));
+    assert!(doctor::has_application_entrypoint("builder.serve_auto().await?;"));
+    assert!(!doctor::has_application_entrypoint("fn main() {}"));
+}

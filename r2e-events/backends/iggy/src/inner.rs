@@ -29,24 +29,9 @@ pub(crate) struct IggyInner {
     pub topic_ids: RwLock<HashMap<Arc<str>, Identifier>>,
     /// Correlation map for in-flight request-reply calls (`request`/`respond`).
     pub pending: Arc<PendingRequests>,
-    /// Sticky shutdown token so requesters awaiting a reply fail fast with
-    /// [`EventBusError::Shutdown`](r2e_events::EventBusError::Shutdown) instead
-    /// of waiting out their per-request timeout.
-    pub request_cancel: CancelToken,
-    /// Cancellation tokens for the request-reply poller tasks.
-    pub rr_cancels: Mutex<RequestReplyCancels>,
+    /// Cancellation token for the lazily-started per-process reply poller
+    /// (`None` until the first request).
+    pub reply_poller: Mutex<Option<CancelToken>>,
     /// Lazily-started producer batcher for `emit_nowait` / `emit_nowait_with`.
     pub batcher: Mutex<BatcherSlot>,
-}
-
-/// Cancellation handles for the request-reply pollers.
-///
-/// The reply poller is started lazily on the first `request` call (one per
-/// process); responder pollers are started per `respond` registration.
-#[derive(Default)]
-pub(crate) struct RequestReplyCancels {
-    /// The single per-process reply poller (`None` until the first request).
-    pub reply_poller: Option<CancelToken>,
-    /// One responder poller per registered request type.
-    pub responder_pollers: Vec<CancelToken>,
 }

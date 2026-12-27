@@ -481,3 +481,183 @@ pub fn resolve_fn_param(
         })
     }
 }
+
+/// Filter out R2E parameter injection attributes (`#[config]`,
+/// `#[config_section]`, `#[live_config]`, `#[inject]`), keeping every other
+/// attribute (e.g. `#[allow(...)]`, `#[cfg(...)]`).
+pub(crate) fn strip_injection_param_attrs(attrs: &[syn::Attribute]) -> Vec<&syn::Attribute> {
+    attrs
+        .iter()
+        .filter(|a| {
+            !a.path().is_ident("config")
+                && !a.path().is_ident("config_section")
+                && !a.path().is_ident("live_config")
+                && !a.path().is_ident("inject")
+        })
+        .collect()
+}
+
+/// Accumulated codegen outputs for a struct whose fields were classified by
+/// [`classify_fields`] (`#[derive(Bean)]`, `#[derive(DecoratorBean)]`,
+/// `#[derive(BackgroundService)]`).
+pub(crate) struct ResolvedStructFields {
+    pub dep_type_ids: Vec<TokenStream2>,
+    pub dep_types: Vec<TokenStream2>,
+    pub field_inits: Vec<TokenStream2>,
+    pub config_key_entries: Vec<TokenStream2>,
+    pub config_section_entries: Vec<TokenStream2>,
+    pub has_config: bool,
+    pub has_live_config: bool,
+}
+
+impl ResolvedStructFields {
+    /// Fold `dep_types` into a `TCons<..., TNil>` type list.
+    pub fn deps_type(&self, krate: &TokenStream2) -> TokenStream2 {
+        crate::model::type_list_gen::build_tcons_type(&self.dep_types, krate)
+    }
+
+    /// `let __cfg: #krate::config::R2eConfig = #ctx.get::<#krate::config::R2eConfig>();`
+    /// when any field reads config, otherwise empty.
+    pub fn config_prelude(&self, ctx: &TokenStream2, krate: &TokenStream2) -> TokenStream2 {
+        if self.has_config {
+            quote! { let __cfg: #krate::config::R2eConfig = #ctx.get::<#krate::config::R2eConfig>(); }
+        } else {
+            quote! {}
+        }
+    }
+
+    /// `LiveConfigRegistry` prelude when any field uses `#[live_config]`.
+    pub fn live_config_prelude(&self, ctx: &TokenStream2, krate: &TokenStream2) -> TokenStream2 {
+        live_config_prelude(ctx, krate, self.has_live_config)
+    }
+
+    /// Emit `fn config_keys() -> ...` when non-empty, otherwise empty.
+    pub fn config_keys_fn(&self, krate: &TokenStream2) -> TokenStream2 {
+        if self.config_key_entries.is_empty() {
+            quote! {}
+        } else {
+            let ret_ty = config_keys_ret_ty(krate);
+            let entries = &self.config_key_entries;
+            quote! {
+                fn config_keys() -> #ret_ty {
+                    vec![#(#entries),*]
+                }
+            }
+        }
+    }
+
+    /// Emit `fn config_sections() -> ...` when non-empty, otherwise empty.
+    pub fn config_sections_fn(&self, krate: &TokenStream2) -> TokenStream2 {
+        if self.config_section_entries.is_empty() {
+            quote! {}
+        } else {
+            let ret_ty = config_sections_ret_ty(krate);
+            let entries = &self.config_section_entries;
+            quote! {
+                fn config_sections() -> #ret_ty {
+                    vec![#(#entries),*]
+                }
+            }
+        }
+    }
+}
+
+/// Resolve a slice of [`ClassifiedField`]s into dependencies, initializers,
+/// and config declarations in one place (shared by `Bean`, `DecoratorBean`,
+/// and `BackgroundService` derives).
+pub(crate) fn resolve_struct_fields(
+    classified: &[ClassifiedField<'_>],
+    ctx: &TokenStream2,
+    owner: &str,
+    krate: &TokenStream2,
+    collect_section_validators: bool,
+) -> ResolvedStructFields {
+    let mut dep_type_ids = Vec::new();
+    let mut dep_types = Vec::new();
+    let mut field_inits = Vec::new();
+    let mut config_key_entries = Vec::new();
+    let mut config_section_entries = Vec::new();
+    let mut has_config = false;
+    let mut has_live_config = false;
+
+    for cf in classified {
+        let field_name = cf.name;
+        let field_type = cf.ty;
+
+        match &cf.kind {
+            FieldKind::Inject => {
+                dep_type_ids.push(
+                    quote! { (std::any::TypeId::of::<#field_type>(), std::any::type_name::<#field_type>()) },
+                );
+                dep_types.push(quote! { #field_type });
+                field_inits.push(quote! { #field_name: #ctx.get::<#field_type>() });
+            }
+            FieldKind::ConfigSection { prefix } => {
+                config_key_entries.push(section_config_key_entry(krate, prefix, field_type));
+                if collect_section_validators {
+                    config_section_entries
+                        .push(section_validator_entry(krate, prefix, field_type));
+                }
+                let expr = config_section_resolve_expr(
+                    &quote! { __cfg },
+                    prefix,
+                    field_type,
+                    krate,
+                    owner,
+                );
+                field_inits.push(quote! { #field_name: #expr });
+                has_config = true;
+            }
+            FieldKind::Config { key, ty_name } => {
+                let is_option = crate::util::type_utils::is_option_type(field_type);
+                config_key_entries
+                    .push(copied_config_key_entry(krate, key, ty_name, is_option));
+                let expr = config_resolve_expr(
+                    &quote! { __cfg },
+                    key,
+                    Some(field_type),
+                    owner,
+                    is_option,
+                    krate,
+                );
+                field_inits.push(quote! { #field_name: #expr });
+                has_config = true;
+            }
+            FieldKind::LiveConfig { key, ty_name } => {
+                config_key_entries.push(live_config_key_entry(krate, key, ty_name));
+                let expr =
+                    live_config_resolve_expr(&quote! { __r2e_live }, key, Some(field_type));
+                field_inits.push(quote! { #field_name: #expr });
+                has_live_config = true;
+            }
+            FieldKind::Default => {
+                field_inits
+                    .push(quote! { #field_name: ::core::default::Default::default() });
+            }
+        }
+    }
+
+    if has_config {
+        dep_type_ids.push(
+            quote! { (std::any::TypeId::of::<#krate::config::R2eConfig>(), std::any::type_name::<#krate::config::R2eConfig>()) },
+        );
+        dep_types.push(quote! { #krate::config::R2eConfig });
+    }
+    if has_live_config {
+        let live_ty = live_config_registry_ty(krate);
+        dep_type_ids.push(
+            quote! { (std::any::TypeId::of::<#live_ty>(), std::any::type_name::<#live_ty>()) },
+        );
+        dep_types.push(live_ty);
+    }
+
+    ResolvedStructFields {
+        dep_type_ids,
+        dep_types,
+        field_inits,
+        config_key_entries,
+        config_section_entries,
+        has_config,
+        has_live_config,
+    }
+}

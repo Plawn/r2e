@@ -620,11 +620,18 @@ pub fn parse(item: syn::ItemImpl) -> syn::Result<RoutesImplDef> {
                     });
                 } else if let Some(config) = extract_scheduled(&all_attrs)? {
                     let intercept_fns = extract_intercept_fns(&all_attrs)?;
+                    let has_self = matches!(method.sig.inputs.first(), Some(syn::FnArg::Receiver(_)));
                     let has_extra_params = method
                         .sig
                         .inputs
                         .iter()
                         .any(|arg| matches!(arg, syn::FnArg::Typed(_)));
+                    if !has_self {
+                        return Err(syn::Error::new(
+                            method.sig.ident.span(),
+                            "scheduled methods must take `&self`",
+                        ));
+                    }
                     if has_extra_params {
                         return Err(syn::Error::new(
                             method.sig.ident.span(),

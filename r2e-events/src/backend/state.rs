@@ -107,6 +107,14 @@ pub struct BackendState {
     pub topic_registry: std::sync::RwLock<TopicRegistry>,
     /// Cancellation tokens for background pollers, keyed by TypeId.
     pub poller_cancels: Mutex<HashMap<TypeId, CancelToken>>,
+    /// Cancellation tokens for request-reply responder consumers, keyed by
+    /// request `TypeId` (kept separate from `poller_cancels` so subscribing
+    /// and responding to the same type never collide).
+    pub responder_cancels: Mutex<HashMap<TypeId, CancelToken>>,
+    /// Sticky shutdown token cancelled by [`begin_shutdown`](Self::begin_shutdown)
+    /// so in-flight requesters awaiting a reply fail fast with
+    /// [`EventBusError::Shutdown`] instead of waiting out their timeout.
+    pub request_cancel: CancelToken,
     /// Number of handlers currently executing.
     pub in_flight: AtomicUsize,
     /// Notified when `in_flight` drops to zero.
@@ -197,6 +205,8 @@ impl BackendState {
             handlers: RwLock::new(HashMap::new()),
             topic_registry: std::sync::RwLock::new(topic_registry),
             poller_cancels: Mutex::new(HashMap::new()),
+            responder_cancels: Mutex::new(HashMap::new()),
+            request_cancel: CancelToken::new(),
             in_flight: AtomicUsize::new(0),
             in_flight_zero: Notify::new(),
             ensured_topics: std::sync::RwLock::new(HashSet::new()),
@@ -242,6 +252,63 @@ impl BackendState {
             .unwrap_or_else(|e| e.into_inner())
             .insert(type_id, cancel.clone());
         cancel
+    }
+
+    /// Register a cancellation token for a request-reply responder consumer.
+    ///
+    /// Stored separately from [`poller_cancels`](Self::poller_cancels) so
+    /// calling both `subscribe::<T>` and `respond::<T>` for the same type `T`
+    /// never overwrites or cancels the other's consumer.
+    pub fn register_responder_cancel(&self, type_id: TypeId) -> CancelToken {
+        let cancel = CancelToken::new();
+        self.responder_cancels
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(type_id, cancel.clone());
+        cancel
+    }
+
+    /// Build a [`ResponderHandle`](crate::ResponderHandle) that cancels the
+    /// responder's consumer token and unregisters the responder on the control
+    /// plane when dropped or explicitly unregistered.
+    pub fn build_responder_handle(
+        self: &Arc<Self>,
+        type_id: TypeId,
+        type_name: &'static str,
+    ) -> crate::ResponderHandle {
+        let state = self.clone();
+        crate::ResponderHandle::new(type_name, move || {
+            if let Some(cancel) = state
+                .responder_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&type_id)
+            {
+                cancel.cancel();
+            }
+            let state = state.clone();
+            // Unregister may be triggered from a request handler, so route to
+            // the control plane in sharded mode.
+            r2e_core::rt::spawn_ctl(async move {
+                state.unregister_responder(type_id).await;
+            });
+        })
+    }
+
+    /// Acquire a handler concurrency permit and an [`InFlightGuard`] before
+    /// spawning a request-reply responder task, applying the same backpressure
+    /// and graceful shutdown drain tracking as event dispatch.
+    pub async fn acquire_responder_slot(
+        self: &Arc<Self>,
+    ) -> (rt::sync::OwnedSemaphorePermit, InFlightGuard) {
+        let permit = self
+            .handler_semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .expect("semaphore closed");
+        let guard = self.acquire_in_flight();
+        (permit, guard)
     }
 
     /// Resolve the topic name for an event type.
@@ -788,6 +855,37 @@ impl BackendState {
         for cancel in cancels.into_values() {
             cancel.cancel();
         }
+    }
+
+    /// Cancel all request-reply responder consumers.
+    pub fn cancel_all_responders(&self) {
+        let cancels = std::mem::take(
+            &mut *self
+                .responder_cancels
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+        );
+        for cancel in cancels.into_values() {
+            cancel.cancel();
+        }
+    }
+
+    /// Cancel all event pollers and responder consumers and clear all
+    /// registered handlers and responders (`EventBus::clear` semantics).
+    pub async fn clear_all(&self) {
+        self.cancel_all_pollers();
+        self.cancel_all_responders();
+        self.responders.write().await.clear();
+        self.handlers.write().await.clear();
+    }
+
+    /// Mark the bus as shutting down and cancel every poller, responder
+    /// consumer, and pending requester wait.
+    pub fn begin_shutdown(&self) {
+        self.shutdown.store(true, Ordering::Release);
+        self.cancel_all_pollers();
+        self.cancel_all_responders();
+        self.request_cancel.cancel();
     }
 
     /// Wait for all in-flight handlers to complete, with timeout.

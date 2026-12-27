@@ -9,7 +9,7 @@ use futures_util::{Sink, Stream};
 use serde::{de::DeserializeOwned, Serialize};
 
 use super::stream::{
-    bound_close_reason, too_big_close_reason, TooBigReason, WsError, WsStream, CLOSE_GOING_AWAY,
+    bound_close_reason, too_big_close_reason, TooBigReason, WsError, CLOSE_GOING_AWAY,
     CLOSE_HANDSHAKE_TIMEOUT, CLOSE_MESSAGE_TOO_BIG, SHUTDOWN_CLOSE_HANDSHAKE_TIMEOUT,
 };
 
@@ -629,37 +629,6 @@ impl WsReader {
 impl Drop for WsReader {
     fn drop(&mut self) {
         self.shared.end_read(READ_ABANDONED);
-    }
-}
-
-/// `Sink<Message>` bridge: `poll_ready`/`start_send` queue, `poll_flush`
-/// writes, `poll_close` flushes then closes — the same semantics as the
-/// inherent `feed`/`flush`/`close`, exposed for `SinkExt` combinators.
-impl Sink<Message> for WsStream {
-    type Error = WsError;
-
-    fn poll_ready(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
-        Pin::new(&mut self.inner)
-            .poll_ready(cx)
-            .map_err(WsError::Send)
-    }
-
-    fn start_send(mut self: Pin<&mut Self>, item: Message) -> Result<(), WsError> {
-        Pin::new(&mut self.inner)
-            .start_send(item)
-            .map_err(WsError::Send)
-    }
-
-    fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
-        Pin::new(&mut self.inner)
-            .poll_flush(cx)
-            .map_err(WsError::Send)
-    }
-
-    fn poll_close(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Result<(), WsError>> {
-        Pin::new(&mut self.inner)
-            .poll_close(cx)
-            .map_err(WsError::Send)
     }
 }
 

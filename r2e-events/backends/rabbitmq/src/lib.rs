@@ -60,6 +60,8 @@ pub use builder::RabbitMqEventBusBuilder;
 pub use bus::RabbitMqEventBus;
 pub use config::{RabbitMqConfig, RabbitMqConfigBuilder};
 pub use error::map_lapin_error;
+#[doc(hidden)]
+pub use error::require_publisher_ack;
 pub use r2e_events::backend::sanitize_topic_name;
 
 pub mod prelude {

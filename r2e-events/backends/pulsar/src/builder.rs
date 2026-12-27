@@ -92,7 +92,6 @@ impl PulsarEventBusBuilder {
                 reply_topic_full: std::sync::OnceLock::new(),
                 pending: Arc::new(PendingRequests::new()),
                 reply_consumer: std::sync::OnceLock::new(),
-                responder_cancels: std::sync::Mutex::new(HashMap::new()),
             }
         });
 

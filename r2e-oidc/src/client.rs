@@ -1,11 +1,9 @@
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
-use argon2::password_hash::rand_core::OsRng;
-use argon2::password_hash::SaltString;
-use argon2::{Argon2, PasswordHash, PasswordHasher, PasswordVerifier};
 use url::Host;
 
+use crate::secret::{hash_secret, verify_secret_async};
 use crate::store::UserStoreError;
 use crate::token::valid_scope_token;
 
@@ -208,11 +206,7 @@ impl ClientRegistry {
         hash_str: String,
         client_secret: String,
     ) -> Result<bool, UserStoreError> {
-        r2e_core::rt::spawn_blocking(move || verify_secret(&hash_str, &client_secret))
-            .await
-            .map_err(|e| {
-                UserStoreError::new(format!("client secret verification task failed: {e}"))
-            })?
+        verify_secret_async(hash_str, client_secret, "client secret").await
     }
 
     /// Validate client credentials asynchronously.
@@ -286,21 +280,4 @@ fn is_loopback_host(host: Option<Host<&str>>) -> bool {
         Some(Host::Ipv6(addr)) => addr == Ipv6Addr::LOCALHOST,
         None => false,
     }
-}
-
-fn hash_secret(secret: &str) -> Result<String, UserStoreError> {
-    let salt = SaltString::generate(&mut OsRng);
-    let argon2 = Argon2::default();
-    argon2
-        .hash_password(secret.as_bytes(), &salt)
-        .map(|hash| hash.to_string())
-        .map_err(|e| UserStoreError::new(format!("failed to hash secret: {e}")))
-}
-
-fn verify_secret(hash_str: &str, secret: &str) -> Result<bool, UserStoreError> {
-    let parsed = PasswordHash::new(hash_str)
-        .map_err(|e| UserStoreError::new(format!("invalid stored client secret hash: {e}")))?;
-    Ok(Argon2::default()
-        .verify_password(secret.as_bytes(), &parsed)
-        .is_ok())
 }

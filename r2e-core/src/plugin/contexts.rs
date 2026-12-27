@@ -329,6 +329,44 @@ pub(crate) struct EffectSet {
     pub(crate) post_drain_async_hooks: Vec<super::AsyncShutdownHook>,
 }
 
+impl EffectSet {
+    /// Replay every buffered effect into `dctx`.
+    ///
+    /// Cleanup hooks (`shutdown_hooks`, `async_shutdown_hooks`,
+    /// `post_drain_async_hooks`) always apply; surface/routes/finalize effects
+    /// are dropped when `enabled` is `false`.
+    pub(crate) fn apply_into(
+        self,
+        enabled: bool,
+        name: &str,
+        prefix: Option<&str>,
+        dctx: &mut DeferredContext<'_>,
+    ) {
+        dctx.shutdown_hooks.extend(self.shutdown_hooks);
+        dctx.async_shutdown_hooks.extend(self.async_shutdown_hooks);
+        dctx.post_drain_async_hooks
+            .extend(self.post_drain_async_hooks);
+        if !enabled {
+            tracing::info!(
+                plugin = name,
+                "plugin disabled via `{}.enabled = false`; effects skipped (its beans remain in the graph, its cleanup hooks still run)",
+                prefix.unwrap_or(name),
+            );
+            return;
+        }
+        dctx.layers.extend(self.layers);
+        for (tid, data) in self.plugin_data {
+            dctx.plugin_data.insert(tid, data);
+        }
+        dctx.serve_hooks.extend(self.serve_hooks);
+        for op in self.surface {
+            op(dctx);
+        }
+        dctx.routes_effects.extend(self.routes);
+        dctx.router_wraps.extend(self.finalize);
+    }
+}
+
 impl PluginBuildContext {
     pub(crate) fn new(
         enabled: bool,

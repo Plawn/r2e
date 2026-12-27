@@ -553,3 +553,23 @@ async fn a_token_without_a_kid_is_refused_as_missing_kid() {
     assert_eq!(error.kind(), SecurityErrorKind::MissingKid, "{error}");
     assert_eq!(server.hits(), 1, "no refresh for a missing kid");
 }
+
+
+#[test]
+fn cached_key_reuses_prebuilt_decoding_key() {
+    let cached = r2e_security::jwks::CachedKey::new(CachedJwk {
+        kty: "RSA".into(),
+        alg: Some("RS256".into()),
+        key_use: Some("sig".into()),
+        key_ops: Some(vec!["verify".into()]),
+        n: Some("AQ".into()),
+        e: Some("AQAB".into()),
+        x: None,
+        y: None,
+    });
+
+    let first = cached.decoding_key_checked(Algorithm::RS256).unwrap();
+    let second = cached.decoding_key_checked(Algorithm::RS256).unwrap();
+
+    assert!(std::sync::Arc::ptr_eq(&first, &second));
+}

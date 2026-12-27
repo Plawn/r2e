@@ -141,3 +141,50 @@ pub fn install(opts: &TracingOptions, layers: Vec<BoxedLayer>) -> Result<(), Alr
     }
     Ok(())
 }
+
+/// Format the one-line summary describing the effective subscriber options
+/// applied by [`install`].
+///
+/// Keeps `RUST_LOG` precedence, invalid-filter fallback, terminal ANSI
+/// auto-detection, and `SpanEvents` naming in the same crate that owns
+/// [`install`].
+pub fn install_summary(options: &TracingOptions, contributed: usize, source: &str) -> String {
+    use crate::options::{LogFormat, SpanEvents};
+    use std::io::IsTerminal;
+
+    let format = match options.effective_format() {
+        LogFormat::Json if options.json.flatten => "json(flat)",
+        LogFormat::Json => "json",
+        LogFormat::Pretty => "pretty",
+    };
+    let filter = match std::env::var("RUST_LOG") {
+        Ok(env) if EnvFilter::try_from_default_env().is_ok() => format!("{env:?} (RUST_LOG)"),
+        _ if EnvFilter::try_new(&options.filter).is_err() => {
+            format!("\"info\" (invalid {:?})", options.filter)
+        }
+        _ => format!("{:?}", options.filter),
+    };
+    let ansi = match options.ansi {
+        Some(true) => "on",
+        Some(false) => "off",
+        None if std::io::stdout().is_terminal() => "auto:on",
+        None => "auto:off",
+    };
+    let span_events = options
+        .span_events
+        .as_ref()
+        .unwrap_or(&SpanEvents::Close)
+        .as_str();
+    let mut line = format!(
+        "r2e: tracing installed: format={format} filter={filter} ansi={ansi} \
+         span_events={span_events}"
+    );
+    if !options.console {
+        line.push_str(" console=off");
+    }
+    if contributed > 0 {
+        line.push_str(&format!(" layers={contributed}"));
+    }
+    line.push_str(&format!(" source={source}"));
+    line
+}

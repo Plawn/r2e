@@ -24,10 +24,9 @@ mod service_impl;
 mod trait_impl;
 
 use proc_macro2::TokenStream;
-use quote::{format_ident, quote, quote_spanned};
-use syn::spanned::Spanned;
+use quote::{format_ident, quote};
 
-use crate::codegen::decorators::{spec_type_of, MemberDecoSets};
+use crate::codegen::decorators::MemberDecoSets;
 use crate::codegen::registration::Witness;
 use crate::parsing::grpc_routes_parsing::{GrpcMethod, GrpcRoutesImplDef};
 use crate::util::crate_path::r2e_core_path;
@@ -78,12 +77,7 @@ pub(crate) fn controller_items(controller_name: &syn::Ident) -> ControllerItems 
 /// `Option<I>`.
 pub(crate) fn identity_declared_ty(method: &GrpcMethod) -> Option<TokenStream> {
     let p = method.member.identity_param.as_ref()?;
-    let ty = &p.ty;
-    Some(if p.is_optional {
-        quote_spanned! {ty.span()=> ::core::option::Option<#ty> }
-    } else {
-        quote! { #ty }
-    })
+    Some(crate::codegen::identity_path::declared_identity_ty(p))
 }
 
 /// The witness of the service: the request-data marker plus one opaque
@@ -198,24 +192,17 @@ fn generate_identity_asserts(def: &GrpcRoutesImplDef) -> TokenStream {
         } else {
             quote! { #meta_mod::HAS_STRUCT_IDENTITY }
         };
-        for expr in def
-            .controller_guards
-            .iter()
-            .chain(method.member.decorators.guard_fns.iter())
-        {
-            let Ok((spec_ty, _)) = spec_type_of(expr) else {
-                continue;
-            };
-            let span = expr.span();
-            asserts.push(quote_spanned! { span =>
-                const _: () = ::core::assert!(
-                    !<#spec_ty as #krate::DecoratorSpec>::REQUIRES_IDENTITY || #cond,
-                    "this #[guard] requires an authenticated identity, but the gRPC method can \
-                     never provide one: add a struct-level `#[inject(identity)]` field on the \
-                     #[controller] struct or an `#[inject(identity)]` parameter on the method"
-                );
-            });
-        }
+        crate::codegen::identity_path::emit_identity_requirement_asserts(
+            &mut asserts,
+            def.controller_guards
+                .iter()
+                .chain(method.member.decorators.guard_fns.iter()),
+            &cond,
+            &krate,
+            "this #[guard] requires an authenticated identity, but the gRPC method can \
+             never provide one: add a struct-level `#[inject(identity)]` field on the \
+             #[controller] struct or an `#[inject(identity)]` parameter on the method",
+        );
     }
     quote! { #(#asserts)* }
 }
@@ -259,10 +246,12 @@ fn generate_impl_block(def: &GrpcRoutesImplDef) -> TokenStream {
         })
         .chain(def.facade_helpers.iter().map(|f| quote! { #f }))
         .collect();
+    let impl_attrs = &def.impl_attrs;
     let facade_impl = if facade_methods.is_empty() {
         quote! {}
     } else {
         quote! {
+            #(#impl_attrs)*
             impl #facade_name {
                 #(#facade_methods)*
             }
@@ -273,6 +262,7 @@ fn generate_impl_block(def: &GrpcRoutesImplDef) -> TokenStream {
         quote! {}
     } else {
         quote! {
+            #(#impl_attrs)*
             impl #controller_name {
                 #(#other_items)*
             }

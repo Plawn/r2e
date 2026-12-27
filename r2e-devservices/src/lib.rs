@@ -98,3 +98,17 @@ pub use openfga::DevOpenFga;
 mod keycloak;
 #[cfg(feature = "keycloak")]
 pub use keycloak::{DevKeycloak, DEFAULT_REALM_JSON};
+
+#[doc(hidden)]
+pub mod __testing {
+    pub const SCOPE_LABEL: &str = crate::common::SCOPE_LABEL;
+
+    pub fn shared_identity_parts(service: &str, configuration: &str) -> (String, String) {
+        let id = crate::common::SharedIdentity::new(service, configuration);
+        (id.name().to_string(), id.fingerprint().to_string())
+    }
+
+    pub fn fingerprint(value: &str) -> String {
+        crate::common::fingerprint(value)
+    }
+}
