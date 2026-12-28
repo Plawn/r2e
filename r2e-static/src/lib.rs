@@ -81,9 +81,11 @@ impl<E: rust_embed::Embed + Send + Sync + 'static> FileServer for EmbedAdapter<E
 
 // ── Configuration & Builder ────────────────────────────────────────────────
 
-/// Plugin that serves embedded static files as an Axum fallback handler.
+/// Plugin that serves embedded static files: as the application's fallback,
+/// or nested under a [`base_path`](EmbeddedFrontendBuilder::base_path).
 ///
-/// See module-level docs for usage.
+/// See module-level docs for usage, and [`StaticFiles`] to serve the same
+/// files from a controller (guards, interceptors, identity).
 pub struct EmbeddedFrontend {
     file_server: Box<dyn FileServer>,
     config: StaticConfig,
@@ -223,9 +225,7 @@ impl EmbeddedFrontendBuilder {
     /// added and trailing ones are dropped; `"/"` (or `""`) mounts at the root,
     /// as if no base path were set.
     pub fn base_path(mut self, path: impl Into<String>) -> Self {
-        let path = path.into();
-        let trimmed = path.trim_matches('/');
-        self.config.base_path = (!trimmed.is_empty()).then(|| format!("/{trimmed}"));
+        self.config.base_path = normalize_base_path(&path.into());
         self
     }
 
@@ -236,6 +236,12 @@ impl EmbeddedFrontendBuilder {
             config: self.config,
         }
     }
+}
+
+/// `/segment[/segment]`, or `None` for the root (`"/"`, `""`).
+fn normalize_base_path(path: &str) -> Option<String> {
+    let trimmed = path.trim_matches('/');
+    (!trimmed.is_empty()).then(|| format!("/{trimmed}"))
 }
 
 // ── Static file handler ────────────────────────────────────────────────────
@@ -426,28 +432,173 @@ fn range_not_satisfiable(file_size: u64) -> Response {
         .into_response()
 }
 
+// ── Injectable bean ────────────────────────────────────────────────────────
+
+/// The embedded files of `E` as a bean: what a controller injects to serve a
+/// frontend from its own routes, with its own guards and interceptors.
+///
+/// [`EmbeddedFrontend`] is the short path for a frontend nobody guards. As
+/// soon as the pages need a guard built from beans, a per-route interceptor or
+/// an identity, serve them from a controller instead:
+///
+/// ```ignore
+/// #[controller(path = "/console")]
+/// pub struct ConsoleController {
+///     #[inject] files: StaticFiles<Assets>,
+/// }
+///
+/// #[routes]
+/// #[guard(ConsoleEnabled::spec())]            // a guard with `#[inject]` fields
+/// impl ConsoleController {
+///     #[get("/")]
+///     async fn index(&self, headers: HeaderMap) -> Response {
+///         self.files.serve("", &headers)
+///     }
+///
+///     #[get("/{*path}")]
+///     async fn file(&self, Path(path): Path<String>, headers: HeaderMap) -> Response {
+///         self.files.serve(&path, &headers)
+///     }
+/// }
+///
+/// AppBuilder::new()
+///     .provide(StaticFiles::<Assets>::new())
+///     .build_state().await
+///     .register_controller::<ConsoleController>()
+/// ```
+///
+/// Like any controller prefix, `/console` is matched and `/console/` is not:
+/// install the `NormalizePath` plugin so that the trailing slash reaches the
+/// `"/"` route.
+///
+/// The type parameter is what tells two frontends apart in the bean graph:
+/// `StaticFiles<Console>` and `StaticFiles<Docs>` are two beans. Cloning is
+/// one `Arc` clone.
+pub struct StaticFiles<E> {
+    handler: Arc<StaticFileHandler>,
+    _assets: std::marker::PhantomData<fn() -> E>,
+}
+
+impl<E> Clone for StaticFiles<E> {
+    fn clone(&self) -> Self {
+        Self {
+            handler: self.handler.clone(),
+            _assets: std::marker::PhantomData,
+        }
+    }
+}
+
+impl<E: rust_embed::Embed + Send + Sync + 'static> Default for StaticFiles<E> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<E: rust_embed::Embed + Send + Sync + 'static> StaticFiles<E> {
+    /// The files of `E` with the default settings of [`EmbeddedFrontend::new`].
+    pub fn new() -> Self {
+        Self::configured(|builder| builder)
+    }
+
+    /// The files of `E` with custom settings — the options of
+    /// [`EmbeddedFrontendBuilder`]:
+    ///
+    /// ```ignore
+    /// StaticFiles::<Assets>::configured(|files| files.spa_fallback(false))
+    /// ```
+    ///
+    /// `base_path` has no effect here: the prefix is the controller's.
+    pub fn configured(
+        configure: impl FnOnce(EmbeddedFrontendBuilder) -> EmbeddedFrontendBuilder,
+    ) -> Self {
+        let frontend = configure(EmbeddedFrontend::builder::<E>()).build();
+        Self {
+            handler: Arc::new(frontend.into_handler()),
+            _assets: std::marker::PhantomData,
+        }
+    }
+
+    /// Answer a request for `path`, relative to where the files are mounted
+    /// (a leading `/` is ignored; `""` is the index).
+    ///
+    /// `headers` are the request's: they drive `304 Not Modified`
+    /// (`If-None-Match`), `206 Partial Content` (`Range`) and the choice of a
+    /// pre-compressed variant (`Accept-Encoding`). A file that does not exist
+    /// is the SPA fallback when it is on, a `404` otherwise.
+    pub fn serve(&self, path: &str, headers: &HeaderMap) -> Response {
+        self.handler.serve(path, headers)
+    }
+}
+
 // ── Nestable Routes ────────────────────────────────────────────────────────
 
 impl EmbeddedFrontend {
-    /// Produce a standalone [`Routes`](r2e_core::http::Routes) that can be
-    /// nested under a sub-path via `Routes::nest("/ui", frontend.into_routes())`.
+    /// Produce a standalone [`Routes`](r2e_core::http::Routes) whose fallback
+    /// serves the files, for a caller that mounts it by hand.
     ///
     /// SPA fallback, ETag, cache headers, and MIME detection all work in nested
     /// mode. The `base_path` config is ignored — path stripping is handled by
-    /// Axum's `nest`.
+    /// `Routes::nest`.
+    ///
+    /// `Routes::nest("/ui", frontend.into_routes())` answers `/ui` and
+    /// `/ui/...` but **not** `/ui/`: a nested router is never handed the bare
+    /// trailing slash. Use [`mount`](Self::mount), which routes it too.
     pub fn into_routes(self) -> r2e_core::http::Routes {
-        let handler = Arc::new(StaticFileHandler {
+        fallback_routes(Arc::new(self.into_handler()))
+    }
+
+    /// The files mounted under `prefix`, as a fragment for
+    /// `register_routes` (or a plugin's `RoutesContext::register_routes`):
+    /// `<prefix>`, `<prefix>/` and everything below are served, nothing
+    /// outside the prefix is touched, and the application's fallback stays
+    /// free.
+    ///
+    /// `prefix` is normalized like [`base_path`](EmbeddedFrontendBuilder::base_path),
+    /// which this call overrides; `"/"` gives [`into_routes`](Self::into_routes).
+    /// This is what the plugin installs when a `base_path` is set.
+    pub fn mount(self, prefix: &str) -> r2e_core::http::Routes {
+        let handler = Arc::new(self.into_handler());
+        match normalize_base_path(prefix) {
+            Some(prefix) => mounted_routes(&prefix, handler),
+            None => fallback_routes(handler),
+        }
+    }
+
+    fn into_handler(self) -> StaticFileHandler {
+        StaticFileHandler {
             file_server: self.file_server,
             config: self.config,
-        });
-
-        r2e_core::http::Routes::new().fallback(
-            move |_: (), req: r2e_core::http::Request| async move {
-                let path = req.uri().path().to_string();
-                handler.serve(&path, req.headers())
-            },
-        )
+        }
     }
+}
+
+/// A router whose only content is a fallback serving `handler`. Nested under
+/// a prefix, the fallback stays local to that prefix; merged at the root, it
+/// is the application's.
+fn fallback_routes(handler: Arc<StaticFileHandler>) -> r2e_core::http::Routes {
+    r2e_core::http::Routes::new().fallback(
+        move |_: (), req: r2e_core::http::Request| async move {
+            handler.serve(req.uri().path(), req.headers())
+        },
+    )
+}
+
+/// `handler` under `prefix` (normalized: `/segment[/segment]`).
+///
+/// A nested router receives `<prefix>` and `<prefix>/...`, but not the bare
+/// `<prefix>/` — the address a browser shows for the index — so that one is
+/// routed explicitly.
+fn mounted_routes(prefix: &str, handler: Arc<StaticFileHandler>) -> r2e_core::http::Routes {
+    let index = handler.clone();
+    r2e_core::http::Routes::new()
+        .route(
+            &format!("{prefix}/"),
+            r2e_core::http::routing::any(move |_: (), req: r2e_core::http::Request| {
+                let index = index.clone();
+                async move { index.serve("", req.headers()) }
+            }),
+        )
+        .nest(prefix, fallback_routes(handler))
 }
 
 // ── Plugin implementation ──────────────────────────────────────────────────
@@ -458,43 +609,26 @@ impl r2e_core::plugin::Plugin for EmbeddedFrontend {
     type Config = ();
     type Controllers = ();
 
-    /// Installs the SPA fallback as a Routes-stage router effect.
-    ///
-    /// The fallback is merged into the application router **inside** the layer
-    /// stack, so static responses go through the same tracing, metrics and
+    /// Mounts the files as a Routes-stage router effect, **inside** the layer
+    /// stack: static responses go through the same tracing, metrics and
     /// catch-panic layers controller routes do, whatever the install order.
-    /// The router allows a single fallback: combining this plugin with a
-    /// controller `#[fallback]` is a boot-time panic.
+    ///
+    /// - Without a `base_path`, the files are the application's fallback. The
+    ///   router allows a single one: combining the plugin with a controller
+    ///   `#[fallback]` is a boot-time panic.
+    /// - With a `base_path`, the files are nested under it and nothing else is
+    ///   touched: a request outside the prefix keeps the framework `404` (and
+    ///   the application's error envelope), and a controller `#[fallback]`
+    ///   can live next to the plugin.
     async fn build(
         self,
         _deps: Self::Deps,
         _config: Option<Self::Config>,
         ctx: &mut r2e_core::plugin::PluginBuildContext,
     ) -> Result<Self::Provided, r2e_core::plugin::PluginBuildError> {
-        let handler = Arc::new(StaticFileHandler {
-            file_server: self.file_server,
-            config: self.config,
-        });
-
-        ctx.after_routes(move |routes| {
-            let fallback = r2e_core::http::Routes::new().fallback(
-                move |_, req: r2e_core::http::Request| async move {
-                    let path = req.uri().path().to_string();
-
-                    let effective_path = if let Some(ref base) = handler.config.base_path {
-                        match path.strip_prefix(base.as_str()) {
-                            Some(rest) if rest.is_empty() || rest.starts_with('/') => rest,
-                            _ => return not_found(),
-                        }
-                    } else {
-                        &path
-                    };
-
-                    handler.serve(effective_path, req.headers())
-                },
-            );
-            routes.register_routes(fallback);
-        });
+        let base_path = self.config.base_path.clone().unwrap_or_default();
+        let files = self.mount(&base_path);
+        ctx.after_routes(move |routes| routes.register_routes(files));
 
         Ok(())
     }

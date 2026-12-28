@@ -4,6 +4,7 @@
 //! Each probe layer records its name when the request enters it, so the log
 //! reads outermost → innermost.
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use r2e_core::builder::AppBuilder;
@@ -289,4 +290,75 @@ async fn the_request_id_plugin_is_in_the_trace_band() {
     let resp = raw(router, "GET", "/health", &[], Body::empty()).await;
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     assert!(header(&resp, "x-request-id").is_some());
+}
+
+// ── A gate built from a bean ────────────────────────────────────────────────
+
+/// Stands for the application's settings: a bean of the graph, not a value
+/// the app can name before `build_state()`.
+#[derive(Clone)]
+struct Settings {
+    read_only: Arc<AtomicBool>,
+}
+
+/// Refuses writes while the app is read-only. The settings come in through
+/// `Deps` — no hand-built state, no `OnceLock` — and the layer goes in the
+/// `Auth` band, so it covers every route of the app, merged ones included.
+struct RefuseWrites;
+
+impl Plugin for RefuseWrites {
+    type Provided = ();
+    type Deps = (Settings,);
+    type Config = ();
+    type Controllers = ();
+
+    async fn build(
+        self,
+        (settings,): Self::Deps,
+        _config: Option<Self::Config>,
+        ctx: &mut PluginBuildContext,
+    ) -> Result<Self::Provided, PluginBuildError> {
+        ctx.add_layer_in(LayerSlot::Auth, move |routes| {
+            routes.middleware_fn_with_state(settings, refuse_writes)
+        });
+        Ok(())
+    }
+}
+
+async fn refuse_writes(settings: Settings, req: Request, next: Next) -> Response {
+    let write = !matches!(req.method().as_str(), "GET" | "HEAD" | "OPTIONS");
+    if write && settings.read_only.load(Ordering::SeqCst) {
+        return r2e_core::http::IntoResponse::into_response(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    next.run(req).await
+}
+
+#[r2e_core::test]
+async fn a_plugin_builds_an_app_wide_gate_from_a_bean() {
+    let settings = Settings {
+        read_only: Arc::new(AtomicBool::new(true)),
+    };
+    // Installed before the bean is provided: `Deps` are order-independent.
+    let router = AppBuilder::new()
+        .plugin(RefuseWrites)
+        .plugin(Health)
+        .provide(settings.clone())
+        .build_state()
+        .await
+        .register_routes(Routes::new().route(
+            "/things",
+            r2e_core::http::routing::post(|_, _: Request| async { StatusCode::CREATED }),
+        ))
+        .build();
+
+    let (status, _) = send_get(router.clone(), "/health").await;
+    assert_eq!(status, StatusCode::OK);
+
+    let resp = raw(router.clone(), "POST", "/things", &[], Body::empty()).await;
+    assert_eq!(resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+    // The gate reads the bean on every request.
+    settings.read_only.store(false, Ordering::SeqCst);
+    let resp = raw(router, "POST", "/things", &[], Body::empty()).await;
+    assert_eq!(resp.status(), StatusCode::CREATED);
 }

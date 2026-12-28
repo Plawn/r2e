@@ -67,11 +67,11 @@ AppBuilder::new()
 | `default_cache_control(impl Into<String>)` | `"public, max-age=3600"` | The `Cache-Control` header value for all other files. |
 | `fallback_cache_control(impl Into<String>)` | `"no-cache"` | The `Cache-Control` header value for SPA fallback responses. The fallback file references hashed assets, so it should not be cached aggressively. |
 | `compression(bool)` | `true` | When enabled, serves pre-compressed `.br` (Brotli) / `.gz` (gzip) variants of a file when the client's `Accept-Encoding` allows. |
-| `base_path(impl Into<String>)` | None | Mount static files under a sub-path (e.g. `"/docs"`). The base path is stripped before looking up files. |
+| `base_path(impl Into<String>)` | None | Mount static files under a sub-path (e.g. `"/docs"`). The frontend then answers only under that prefix and no longer is the application's fallback. |
 
 ## How it works
 
-`EmbeddedFrontend` installs itself as a **fallback handler** on the Axum router. This means your API routes always take priority -- the static file handler only runs when no other route matches.
+`EmbeddedFrontend` installs itself as the application's **fallback handler** (or, with a `base_path`, as the fallback of that prefix only). This means your API routes always take priority -- the static file handler only runs when no other route matches.
 
 The request resolution order is:
 
@@ -111,7 +111,7 @@ In debug mode, `rust_embed` reads files from disk (so you get live reloading of 
 
 ## Mounting under a sub-path
 
-Use `base_path` to serve your frontend from a sub-path. The base path is stripped before looking up files in the embedded assets:
+Use `base_path` to serve your frontend from a sub-path. The frontend is nested under that prefix, which is stripped before looking up files in the embedded assets:
 
 ```rust
 EmbeddedFrontend::builder::<Assets>()
@@ -120,9 +120,78 @@ EmbeddedFrontend::builder::<Assets>()
 ```
 
 With this configuration:
-- `GET /app/` serves `index.html`
+- `GET /app` and `GET /app/` serve `index.html`
 - `GET /app/assets/main.js` serves `assets/main.js`
-- `GET /other` returns 404 (does not match the base path)
+- `GET /other` is not the frontend's: it gets the application's 404, or its `#[fallback]` if it has one
+
+## Behind a guard: serving from a controller
+
+A frontend that needs a gate -- an admin console that can be switched off, a
+back-office behind a role -- is a group of routes like any other. Provide the
+files as a bean, `StaticFiles<Assets>`, and serve them from a controller; the
+guards, roles and interceptors of the controller then apply to every file:
+
+```rust
+use r2e::prelude::*;
+use r2e::r2e_static::StaticFiles;
+
+/// 404 while the console is switched off. `ConsoleSettings` is a bean,
+/// injected when the controller is registered.
+#[derive(DecoratorBean)]
+pub struct ConsoleEnabled {
+    #[inject]
+    settings: ConsoleSettings,
+}
+
+impl<I: Identity> Guard<I> for ConsoleEnabled {
+    async fn check(&self, _ctx: &GuardContext<'_, I>) -> Result<(), Rejection> {
+        if self.settings.console_enabled() {
+            Ok(())
+        } else {
+            Err(GuardError::new(StatusCode::NOT_FOUND, "not found").into())
+        }
+    }
+}
+
+#[controller(path = "/console")]
+pub struct ConsoleController {
+    #[inject]
+    files: StaticFiles<Assets>,
+}
+
+#[routes]
+#[guard(ConsoleEnabled::spec())]
+impl ConsoleController {
+    #[get("/")]
+    async fn index(&self, headers: HeaderMap) -> Response {
+        self.files.serve("", &headers)
+    }
+
+    #[get("/{*path}")]
+    async fn file(&self, Path(path): Path<String>, headers: HeaderMap) -> Response {
+        self.files.serve(&path, &headers)
+    }
+}
+
+AppBuilder::new()
+    .plugin(NormalizePath)                          // "/console/" reaches the "/" route
+    .provide(ConsoleSettings::load())
+    .provide(StaticFiles::<Assets>::new())
+    .build_state()
+    .await
+    .register_controller::<ConsoleController>()
+```
+
+`serve` does what the plugin does -- file lookup, SPA fallback, cache headers,
+`ETag`/304, range requests, pre-compressed variants. Pass the options of the
+builder with `StaticFiles::<Assets>::configured(|files| files.spa_fallback(false))`.
+The asset type tells two frontends apart, so an app can provide several.
+
+There is no need for `with_layer_fn` or for a state built by hand: the
+controller's prefix scopes the routes, and the guard gets its beans from the
+graph. For raw `Routes` (to pass to `register_routes`),
+`EmbeddedFrontend::builder::<Assets>().build().mount("/console")` returns the
+frontend under a prefix, `/console/` included.
 
 ## Disabling SPA fallback
 
@@ -167,4 +236,4 @@ async fn main() {
 }
 ```
 
-> **Note:** `EmbeddedFrontend` mounts its SPA fallback as a **Routes**-stage effect, inside the layer stack — static responses go through the same tracing, metrics and panic-catching layers your controllers do, whatever the plugin install order. The router allows a single fallback, so combining the plugin with a controller `#[fallback]` panics at boot.
+> **Note:** `EmbeddedFrontend` mounts its routes as a **Routes**-stage effect, inside the layer stack — static responses go through the same tracing, metrics and panic-catching layers your controllers do, whatever the plugin install order. The router allows a single fallback, so combining a root frontend (no `base_path`) with a controller `#[fallback]` panics at boot.

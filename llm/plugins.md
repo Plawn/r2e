@@ -1,7 +1,7 @@
 ---
 topic: plugins
 features: core
-tokens: ~3600
+tokens: ~3900
 requires: di-beans
 ---
 
@@ -138,6 +138,39 @@ ctx.add_layer_in(LayerSlot::Auth, move |routes| {
 // App-level layer in a band (hand-built CORS layer, …):
 AppBuilder::new().with_layer_in(LayerSlot::Cors, my_cors_layer)
 ```
+
+**An app-wide middleware that needs a bean is a plugin with `Deps`** — never a
+`with_layer_fn` closure over a state built by hand or a `OnceLock`:
+
+```rust
+pub struct RefuseWrites;
+
+impl Plugin for RefuseWrites {
+    type Provided = ();
+    type Deps = (Settings,);                       // any bean, order-independent
+    type Config = ();
+    type Controllers = ();
+
+    async fn build(self, (settings,): Self::Deps, _c: Option<()>,
+                   ctx: &mut PluginBuildContext) -> Result<(), PluginBuildError> {
+        ctx.add_layer_in(LayerSlot::Auth, move |routes| {
+            routes.middleware_fn_with_state(settings, refuse_writes)
+        });
+        Ok(())
+    }
+}
+
+async fn refuse_writes(settings: Settings, req: Request, next: Next) -> Response {
+    if settings.read_only && req.method() != "GET" {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    next.run(req).await
+}
+# fn main() {}
+```
+
+A gate around ONE group of routes is not a layer: make the group a controller
+and put `#[guard(..)]` on it (embedded frontend: `llm/static-files.md`).
 
 `ctx.add_layer(f)` is `add_layer_in(LayerSlot::App, f)`. Within one band a
 later install is the outer one. The list of bands is closed: there is no

@@ -985,7 +985,7 @@ Bucket keys are `<module::path::ControllerName>:<handler>:<kind>` (module-qualif
 
 ## Static File Serving (r2e-static)
 
-`EmbeddedFrontend` — plugin that serves static files embedded in the binary via `rust_embed`, with SPA fallback support. Installs as a fallback handler on the Axum router.
+`EmbeddedFrontend` — plugin that serves static files embedded in the binary via `rust_embed`, with SPA fallback support. At the root it is the application's fallback; with a `base_path` it is nested under that prefix and leaves the fallback alone. `StaticFiles<E>` — the same files as a bean, served from a controller.
 
 - **Quick start:** `builder.plugin(EmbeddedFrontend::new::<Assets>())` — serves files from a `#[derive(Embed)]` struct with sensible defaults (SPA on, `api/` excluded, `assets/` immutable).
 - **Builder API:** `EmbeddedFrontend::builder::<Assets>()` for custom configuration. Builder methods:
@@ -996,13 +996,15 @@ Bucket keys are `<module::path::ControllerName>:<handler>:<kind>` (module-qualif
   - `immutable_prefix(impl Into<Option<String>>)` — prefix for immutable cache headers (default `Some("assets/")`). Pass `None` to disable.
   - `immutable_cache_control(impl Into<String>)` — `Cache-Control` for immutable files (default `"public, max-age=31536000, immutable"`).
   - `default_cache_control(impl Into<String>)` — `Cache-Control` for other files (default `"public, max-age=3600"`).
-  - `base_path(impl Into<String>)` — mount under a sub-path (e.g., `"/docs"`); the base path is stripped before file lookup.
+  - `base_path(impl Into<String>)` — mount under a sub-path (e.g., `"/docs"`): `/docs`, `/docs/` and everything below are served, requests outside it get the application's 404, and the app keeps its fallback.
   - `.build()` — finalize and return the plugin.
 - **FileServer trait** — object-safe abstraction over `rust_embed::Embed`. `EmbedAdapter<E>` wraps any `Embed` type.
 - **Handler logic:** check excluded prefixes → exact file match → directory index (`foo/` → `foo/index.html`) → SPA fallback → 404.
 - **Cache headers:** files under `immutable_prefix` (default `assets/`) get `Cache-Control: public, max-age=31536000, immutable`. Others get `public, max-age=3600`.
 - **ETag:** SHA-256 hash from `rust_embed` metadata, served as `ETag` header.
-- **Install it after the other router plugins** — its SPA fallback is a Graph-stage effect, and Graph effects apply in install order, so a later fallback would shadow it.
+- **Install order is irrelevant** — the routes are mounted from a Routes-stage effect (`after_routes` + `register_routes`), inside the layer stack. A root frontend is the app's one fallback: combining it with a controller `#[fallback]` panics at boot.
+- **`StaticFiles<E>` bean** — `.provide(StaticFiles::<Assets>::new())` (or `::configured(|b| b.spa_fallback(false))`), then `#[inject] files: StaticFiles<Assets>` in a `#[controller(path = "/console")]` with `#[get("/")]` → `files.serve("", &headers)` and `#[get("/{*path}")]` → `files.serve(&path, &headers)`. This is the way to put a guard, roles or an interceptor around a frontend (`#[guard(..)]` on the impl; guard beans through `#[derive(DecoratorBean)]`) — not `with_layer_fn` + hand-built state. `E` tells two frontends apart in the graph. `/console/` needs the `NormalizePath` plugin, as for any controller prefix. `base_path` is ignored by `serve` (the controller owns the prefix).
+- **`EmbeddedFrontend::mount(prefix)`** — raw `Routes` under a prefix (`<prefix>/` routed explicitly: a nested axum fallback does not receive it), for `register_routes`. `into_routes()` is the root form (fallback only).
 - **Feature flag:** `r2e = { features = ["static"] }` or depend on `r2e-static` directly.
 
 ## Testing (r2e-test)

@@ -665,6 +665,17 @@ impl<T: Clone + Send + Sync + 'static, P, R, Mods> AppBuilder<T, P, R, Mods> {
     }
 
     /// Apply a custom transformation to the assembled routes (in [`LayerSlot::App`]).
+    ///
+    /// The closure runs before the bean graph is resolved, so it can only use
+    /// what it captures. Two things that look like a job for it are not:
+    ///
+    /// - a middleware that needs a **bean** (settings, a pool) — write a
+    ///   [`Plugin`](crate::plugin::Plugin) that lists the bean in `Deps` and
+    ///   installs the layer with
+    ///   [`add_layer_in`](crate::plugin::PluginBuildContext::add_layer_in);
+    /// - a group of routes behind a gate (an admin console, an embedded
+    ///   frontend under a prefix) — make them a controller and put a
+    ///   `#[guard(..)]` on its `#[routes]` impl.
     pub fn with_layer_fn<F>(self, f: F) -> Self
     where
         F: FnOnce(crate::http::Routes) -> crate::http::Routes + Send + 'static,

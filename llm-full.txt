@@ -1503,6 +1503,39 @@ ctx.add_layer_in(LayerSlot::Auth, move |routes| {
 AppBuilder::new().with_layer_in(LayerSlot::Cors, my_cors_layer)
 ```
 
+**An app-wide middleware that needs a bean is a plugin with `Deps`** — never a
+`with_layer_fn` closure over a state built by hand or a `OnceLock`:
+
+```rust
+pub struct RefuseWrites;
+
+impl Plugin for RefuseWrites {
+    type Provided = ();
+    type Deps = (Settings,);                       // any bean, order-independent
+    type Config = ();
+    type Controllers = ();
+
+    async fn build(self, (settings,): Self::Deps, _c: Option<()>,
+                   ctx: &mut PluginBuildContext) -> Result<(), PluginBuildError> {
+        ctx.add_layer_in(LayerSlot::Auth, move |routes| {
+            routes.middleware_fn_with_state(settings, refuse_writes)
+        });
+        Ok(())
+    }
+}
+
+async fn refuse_writes(settings: Settings, req: Request, next: Next) -> Response {
+    if settings.read_only && req.method() != "GET" {
+        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+    }
+    next.run(req).await
+}
+# fn main() {}
+```
+
+A gate around ONE group of routes is not a layer: make the group a controller
+and put `#[guard(..)]` on it (embedded frontend: `llm/static-files.md`).
+
 `ctx.add_layer(f)` is `add_layer_in(LayerSlot::App, f)`. Within one band a
 later install is the outer one. The list of bands is closed: there is no
 numeric priority and no "before plugin X" — pick the band that says what the
@@ -6415,8 +6448,9 @@ Raw `Multipart` extractor also available.
 
 - Requires feature `static`; install with `.plugin(EmbeddedFrontend::new::<Assets>())` over a `rust_embed` asset type.
 - Defaults are already on: SPA fallback, `api/` excluded, `assets/` immutable, ETag/304, range requests, `.br`/`.gz` negotiation.
-- Install it AFTER the other router plugins — its SPA fallback is a Graph-stage effect applied in install order, so a later fallback would shadow it.
-- Use `EmbeddedFrontend::builder::<Assets>()` to change prefixes, cache-control, or `base_path`; `.into_routes()` is the escape hatch.
+- Install order is irrelevant (Routes-stage effect). At the root the plugin IS the app's one fallback — do not add a controller `#[fallback]`; with `base_path("/docs")` it only answers under `/docs` and the fallback stays free.
+- Use `EmbeddedFrontend::builder::<Assets>()` to change prefixes, cache-control, or `base_path`.
+- A frontend behind a guard / role / interceptor: provide `StaticFiles::<Assets>::new()` and serve it from a controller. Never `with_layer_fn` + hand-built state for that.
 
 Requires feature: `static`. Serves `rust_embed` assets with SPA fallback,
 ETag/304 conditional requests, range requests, and pre-compressed (`.br`/`.gz`)
@@ -6428,21 +6462,70 @@ use r2e::r2e_static::EmbeddedFrontend;
 # fn __doc(b: AppBuilder) -> impl Sized { b
 .plugin(EmbeddedFrontend::new::<Assets>())        // SPA on, api/ excluded, assets/ immutable
 # }
-// its SPA fallback is a Graph-stage effect applied in install order — install it
-// AFTER the other router plugins so no later fallback shadows it
 // custom:
 # fn __doc2() -> EmbeddedFrontend {
 EmbeddedFrontend::builder::<Assets>()
     .spa_fallback(true)                            // serve index.html for unmatched routes
     .exclude_prefix("api/")                        // paths that should 404, not fall back
     .compression(true)                             // negotiate .br/.gz precompressed files
-    .base_path("/docs")                            // mount under a sub-path (stripped on lookup)
+    .base_path("/docs")                            // serve /docs, /docs/ and below only; app keeps its fallback
     .immutable_prefix("assets/".to_string())       // long-lived immutable cache (takes Into<Option<String>>)
     .immutable_cache_control("public, max-age=31536000, immutable")
     .fallback_cache_control("no-cache")            // cache-control for the SPA fallback file
     .build()
 # }
-// escape hatch: EmbeddedFrontend::...build().into_routes() -> r2e_core::http::Routes
+// raw Routes for register_routes: EmbeddedFrontend::...build().mount("/ui")
+```
+
+### Guarded frontend (controller + `StaticFiles` bean)
+
+The files as a bean: the frontend becomes ordinary controller routes, so
+`#[guard] / `#[roles]` / `#[intercept]` / struct identity apply to every file.
+`serve` = same lookup, SPA fallback, cache headers, ETag/304, range, `.br`/`.gz`.
+
+```rust
+use r2e::r2e_static::StaticFiles;
+
+#[derive(DecoratorBean)]
+pub struct ConsoleEnabled {
+    #[inject] settings: ConsoleSettings,           // any bean
+}
+
+impl<I: Identity> Guard<I> for ConsoleEnabled {
+    async fn check(&self, _ctx: &GuardContext<'_, I>) -> Result<(), Rejection> {
+        if self.settings.console_enabled { Ok(()) }
+        else { Err(GuardError::new(StatusCode::NOT_FOUND, "not found").into()) }
+    }
+}
+
+#[controller(path = "/console")]
+pub struct ConsoleController {
+    #[inject] files: StaticFiles<Assets>,
+}
+
+#[routes]
+#[guard(ConsoleEnabled::spec())]
+impl ConsoleController {
+    #[get("/")]
+    async fn index(&self, headers: HeaderMap) -> Response {
+        self.files.serve("", &headers)
+    }
+
+    #[get("/{*path}")]
+    async fn file(&self, Path(path): Path<String>, headers: HeaderMap) -> Response {
+        self.files.serve(&path, &headers)
+    }
+}
+
+# async fn __doc3() -> impl Sized {
+AppBuilder::new()
+    .plugin(NormalizePath)                         // "/console/" -> the "/" route
+    .provide(ConsoleSettings { console_enabled: true })
+    .provide(StaticFiles::<Assets>::new())         // or ::configured(|f| f.spa_fallback(false))
+    .build_state().await
+    .register_controller::<ConsoleController>()
+# }
+# fn main() {}
 ```
 
 ---
