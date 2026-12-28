@@ -5,7 +5,7 @@ use tower::ServiceExt;
 
 #[derive(rust_embed::Embed, Clone)]
 #[folder = "tests/fixtures"]
-struct TestAssets;
+pub struct TestAssets;
 
 async fn get(app: Routes, path: &str) -> (StatusCode, HeaderMap, String) {
     get_with_headers(app, path, &[]).await
@@ -234,6 +234,86 @@ async fn base_path_matches_whole_segments_only() {
     assert_eq!(status, StatusCode::NOT_FOUND);
     let (status, _, _) = get(app, "/docsx").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
+}
+
+/// With a base path the plugin is nested under it instead of being the
+/// application's fallback: `<base>` and `<base>/` are the index, and a
+/// request outside the prefix is the framework's 404, not the plugin's.
+#[r2e_core::test]
+async fn base_path_serves_the_prefix_with_and_without_trailing_slash() {
+    let app = make_app(
+        EmbeddedFrontend::builder::<TestAssets>()
+            .base_path("/docs")
+            .build(),
+    )
+    .await;
+
+    for path in ["/docs", "/docs/"] {
+        let (status, _, body) = get(app.clone(), path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(body.contains("<h1>Hello</h1>"), "{path}");
+    }
+    let (status, _, body) = get(app.clone(), "/docs/deep/link").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(body.contains("<h1>Hello</h1>"));
+    let (status, _, body) = get(app.clone(), "/docs/assets/app.abc123.js").await;
+    assert_eq!(status, StatusCode::OK);
+    assert!(!body.contains("<h1>Hello</h1>"));
+
+    let (status, _, body) = get(app, "/elsewhere").await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_ne!(body, "Not Found", "the 404 outside the prefix is not the plugin's");
+}
+
+/// A plugin with a base path does not take the application's fallback, so a
+/// second fallback can be registered next to it (it used to panic at boot).
+#[r2e_core::test]
+async fn base_path_leaves_the_application_fallback_free() {
+    let app = r2e_core::AppBuilder::new()
+        .plugin(
+            EmbeddedFrontend::builder::<TestAssets>()
+                .base_path("/docs")
+                .build(),
+        )
+        .build_state()
+        .await
+        .register_routes(Routes::new().fallback(
+            |_, _: Request| async { (StatusCode::IM_A_TEAPOT, "mine") },
+        ))
+        .build();
+
+    let (status, _, _) = get(app.clone(), "/docs/style.css").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, body) = get(app, "/elsewhere").await;
+    assert_eq!(status, StatusCode::IM_A_TEAPOT);
+    assert_eq!(body, "mine");
+}
+
+/// `mount` answers `<prefix>` and `<prefix>/`: no second route is needed for
+/// the trailing slash, which a hand-nested `into_routes` does not receive.
+#[r2e_core::test]
+async fn mount_serves_the_prefix_with_and_without_trailing_slash() {
+    let nested = Routes::new().nest(
+        "/ui",
+        EmbeddedFrontend::new::<TestAssets>().into_routes(),
+    );
+    let (status, _, _) = get(nested.clone(), "/ui").await;
+    assert_eq!(status, StatusCode::OK);
+    let (status, _, _) = get(nested, "/ui/").await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the limit `mount` exists for"
+    );
+
+    let app = EmbeddedFrontend::new::<TestAssets>().mount("ui/");
+    for path in ["/ui", "/ui/", "/ui/deep/link"] {
+        let (status, _, body) = get(app.clone(), path).await;
+        assert_eq!(status, StatusCode::OK, "{path}");
+        assert!(body.contains("<h1>Hello</h1>"), "{path}");
+    }
+    let (status, _, _) = get(app, "/ui/assets/app.abc123.js").await;
+    assert_eq!(status, StatusCode::OK);
 }
 
 /// `into_routes` serves the same files when nested under a sub-path.
@@ -682,4 +762,164 @@ async fn positive_quality_encoding_accepted() {
         headers.get("content-encoding").unwrap().to_str().unwrap(),
         "br",
     );
+}
+
+
+// ── Served from a controller (`StaticFiles` bean) ───────────────────────────
+
+mod guarded {
+    use std::future::Future;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    use r2e_core::http::extract::Path;
+    use r2e_core::http::header::{HeaderValue, X_FRAME_OPTIONS};
+    use r2e_core::http::{HeaderMap, Response, Routes, StatusCode};
+    use r2e_core::prelude::*;
+    use r2e_core::{AppBuilder, GuardContext, Identity};
+    use r2e_static::StaticFiles;
+
+    use super::{get, get_with_headers, TestAssets};
+
+    /// Stands for the application's settings: a bean, known once the graph is
+    /// resolved.
+    #[derive(Clone)]
+    pub struct ConsoleSettings {
+        enabled: Arc<AtomicBool>,
+    }
+
+    /// 404 while the console is switched off. Its bean is a field, injected
+    /// when the controller is registered.
+    #[derive(DecoratorBean)]
+    pub struct ConsoleEnabled {
+        #[inject]
+        settings: ConsoleSettings,
+    }
+
+    impl<I: Identity> Guard<I> for ConsoleEnabled {
+        async fn check(&self, _ctx: &GuardContext<'_, I>) -> Result<(), Rejection> {
+            if self.settings.enabled.load(Ordering::SeqCst) {
+                Ok(())
+            } else {
+                Err(GuardError::new(StatusCode::NOT_FOUND, "console disabled").into())
+            }
+        }
+    }
+
+    /// Response headers of every page, as an interceptor.
+    pub struct FrameDeny;
+
+    impl SelfBuilt for FrameDeny {}
+
+    impl Interceptor<Response> for FrameDeny {
+        fn around<F, Fut>(
+            &self,
+            _ctx: InterceptorContext,
+            next: F,
+        ) -> impl Future<Output = Response> + Send
+        where
+            F: FnOnce() -> Fut + Send,
+            Fut: Future<Output = Response> + Send,
+        {
+            async move {
+                let mut response = next().await;
+                response
+                    .headers_mut()
+                    .insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
+                response
+            }
+        }
+    }
+
+    #[controller(path = "/console")]
+    pub struct ConsoleController {
+        #[inject]
+        files: StaticFiles<TestAssets>,
+    }
+
+    #[routes]
+    #[guard(ConsoleEnabled::spec())]
+    #[intercept(FrameDeny)]
+    impl ConsoleController {
+        #[get("/")]
+        async fn index(&self, headers: HeaderMap) -> Response {
+            self.files.serve("", &headers)
+        }
+
+        #[get("/{*path}")]
+        async fn file(&self, Path(path): Path<String>, headers: HeaderMap) -> Response {
+            self.files.serve(&path, &headers)
+        }
+    }
+
+    /// `NormalizePath` is what makes `/console/` reach the `"/"` route: a
+    /// controller prefix alone answers `/console`, like any other controller.
+    async fn app(enabled: bool) -> (Routes, ConsoleSettings) {
+        let settings = ConsoleSettings {
+            enabled: Arc::new(AtomicBool::new(enabled)),
+        };
+        let routes = AppBuilder::new()
+            .plugin(r2e_core::builtins::NormalizePath)
+            .provide(settings.clone())
+            .provide(StaticFiles::<TestAssets>::new())
+            .build_state()
+            .await
+            .register_controller::<ConsoleController>()
+            .build();
+        (routes, settings)
+    }
+
+    #[r2e_core::test]
+    async fn a_controller_serves_the_files_under_its_prefix() {
+        let (app, _) = app(true).await;
+
+        for path in ["/console", "/console/", "/console/deep/link"] {
+            let (status, headers, body) = get(app.clone(), path).await;
+            assert_eq!(status, StatusCode::OK, "{path}");
+            assert!(body.contains("<h1>Hello</h1>"), "{path}");
+            assert_eq!(headers.get("x-frame-options").unwrap(), "DENY", "{path}");
+        }
+
+        let (status, headers, body) = get(app.clone(), "/console/style.css").await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(body.contains("body { margin: 0; }"));
+        assert_eq!(headers.get("content-type").unwrap(), "text/css");
+        assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
+
+        // Conditional requests go through the same code as the plugin's.
+        let etag = headers.get("etag").unwrap().to_str().unwrap().to_owned();
+        let (status, headers, _) =
+            get_with_headers(app.clone(), "/console/style.css", &[("if-none-match", &etag)]).await;
+        assert_eq!(status, StatusCode::NOT_MODIFIED);
+        assert_eq!(headers.get("x-frame-options").unwrap(), "DENY");
+
+        // Nothing outside the prefix: the application's 404 is untouched.
+        let (status, _, body) = get(app, "/elsewhere").await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        assert!(!body.contains("<h1>Hello</h1>"));
+    }
+
+    #[r2e_core::test]
+    async fn the_guard_reads_its_bean_on_every_request() {
+        let (app, settings) = app(false).await;
+
+        for path in ["/console", "/console/", "/console/style.css"] {
+            let (status, _, body) = get(app.clone(), path).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "{path}");
+            assert!(!body.contains("Hello") && !body.contains("margin"), "{path}");
+        }
+
+        settings.enabled.store(true, Ordering::SeqCst);
+        let (status, _, _) = get(app, "/console/style.css").await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[r2e_core::test]
+    async fn configured_takes_the_builder_options() {
+        let files = StaticFiles::<TestAssets>::configured(|files| files.spa_fallback(false));
+        let headers = HeaderMap::new();
+        assert_eq!(files.serve("missing.css", &headers).status(), StatusCode::NOT_FOUND);
+        assert_eq!(files.serve("/style.css", &headers).status(), StatusCode::OK);
+        assert_eq!(files.serve("", &headers).status(), StatusCode::OK);
+    }
 }

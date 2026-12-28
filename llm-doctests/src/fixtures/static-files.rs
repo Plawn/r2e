@@ -7,3 +7,9 @@ use r2e::r2e_static::rust_embed;
 #[derive(rust_embed::Embed)]
 #[folder = "migrations"]
 pub struct Assets;
+
+/// The settings bean the guard of the guarded-frontend snippet reads.
+#[derive(Clone)]
+pub struct ConsoleSettings {
+    pub console_enabled: bool,
+}

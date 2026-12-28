@@ -15,6 +15,28 @@ in the root [`CHANGELOG.md`](../CHANGELOG.md).
 
 ## [Unreleased]
 
+### Added
+
+- `StaticFiles<E>` — the embedded files as a **bean**. Provide it
+  (`.provide(StaticFiles::<Assets>::new())`), inject it in a controller and
+  answer with `files.serve(path, &headers)`: the frontend is then an ordinary
+  group of routes under the controller's prefix, so `#[guard]`, `#[intercept]`
+  and `#[roles]` apply to it. Same lookup, SPA fallback, cache headers,
+  ETag/304, range and `.br`/`.gz` negotiation as the plugin;
+  `StaticFiles::configured(|files| ..)` takes the builder options. This
+  replaces nesting `into_routes()` inside `with_layer_fn` to put a gate around
+  a frontend.
+- `EmbeddedFrontend::mount(prefix)` — the routes of the frontend under a
+  prefix, `<prefix>/` included, without an application fallback.
+
+### Fixed
+
+- `EmbeddedFrontend` with a `base_path` no longer takes the application's
+  fallback: it is mounted under the prefix. Requests outside the prefix get
+  the application's own 404 (and its error envelope) instead of the plugin's,
+  and the app can declare a `#[fallback]` next to it — that combination used
+  to panic at boot. Without a `base_path` nothing changes.
+
 ## [0.14.0] - 2026-12-27
 
 ### Changed

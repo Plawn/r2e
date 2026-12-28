@@ -103,6 +103,15 @@ for more control:
 | 3 | `with_layer_fn(\|router\| ..)` | the final router, to add layers or nest apps | the `State` extractor (runs after state is applied) |
 | 4 | `r2e::http::axum_compat` | the raw axum API | R2E's API stability promise |
 
+Before reaching for level 3, check that the need is not one of these two:
+
+- **A gate around a group of routes** (an admin console, an [embedded frontend
+  under a prefix](./static-files.md#behind-a-guard-serving-from-a-controller))
+  is level 1: a controller with the prefix and a `#[guard(..)]`.
+- **An app-wide middleware that needs a bean** is a
+  [plugin](./custom-plugins.md) with the bean in `Deps`, which installs the
+  layer with `ctx.add_layer_in(..)`.
+
 ## Testing
 
 ```rust

@@ -43,3 +43,9 @@ impl HealthIndicator for PingIndicator {
 pub async fn my_server(shutdown: rt::CancelToken) {
     shutdown.cancelled().await;
 }
+
+/// The settings bean the `RefuseWrites` gate reads.
+#[derive(Clone)]
+pub struct Settings {
+    pub read_only: bool,
+}
